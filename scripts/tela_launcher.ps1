@@ -172,8 +172,8 @@ if (-not $cfg) {
             $loraName = $loraFiles[[int]$lpick - 1].Name
             $strength = (Read-Host "强度（回车默认 0.75）").Trim()
             if ($strength -eq "") { $strength = "0.75" }
-            $defMode = if ($tpDevices -ne "") { "branch" } else { "fold" }
-            $mode = (Read-Host "模式 [branch=最高画质(推荐双卡) / fold=省显存]，回车默认 $defMode").Trim().ToLower()
+            $defMode = "branch"
+            $mode = (Read-Host "模式 [branch=BF16无损旁路(默认) / fold=INT8折叠省显存]，回车默认 $defMode").Trim().ToLower()
             if ($mode -ne "branch" -and $mode -ne "fold") { $mode = $defMode }
             $loraSpec = "${loraName}:${strength}:${mode}"
         }

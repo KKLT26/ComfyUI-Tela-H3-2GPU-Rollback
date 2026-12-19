@@ -28,7 +28,7 @@
 | `tela_url` | `http://127.0.0.1:8765` | `tela serve` 服务地址。 |
 | `auto_launch` | `True` | `backend = tela` 且指向本机地址时自动托管 `bin/tela.exe` 生命周期。 |
 | `tp_devices` | `auto` / `0,1` / `0` / `emulate2` | GPU 设备拓扑；`auto` 在多卡环境下默认启用 `0,1`。 |
-| `lora_mode` | `auto` / `branch` / `fold` | `auto` 在双卡 TP 下选择 `:branch`（BF16），单卡下选择 `:fold`。 |
+| `lora_mode` | `branch` / `fold` / `auto` | 默认 `branch`（保留完整 BF16 LoRA 精度且 `/free` 不占用私有系统内存）；显存受限时可手动切换 `fold`。 |
 | `spark` | `auto` / `on` / `off` | Spark 稀疏注意力开关。 |
 | `auto_free_vram` | `True` | 采样结束后调用 `POST /free` 释放引擎侧显存。 |
 
