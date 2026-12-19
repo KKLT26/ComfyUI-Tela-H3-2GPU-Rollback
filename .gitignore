@@ -1,0 +1,16 @@
+# User-generated local config from tela_launcher.ps1
+scripts/tela_user_config.json
+
+# Prebuilt binaries & build artifacts (publish binaries via GitHub Releases, not git commits)
+*.exe
+*.dll
+*.so
+*.tar.gz
+*.zip
+build/
+build_*/
+dist/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,57 @@
+name: Build Precompiled Tela 2-GPU TP Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "Semicolon-separated CUDA SM architectures (e.g. 75;86;89;120)"
+        required: false
+        default: "75;86;89;120"
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-linux:
+    name: Linux x64 (CUDA sm_${{ inputs.cuda_archs || '75;86;89;120' }})
+    runs-on: ubuntu-22.04
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    steps:
+      - name: Checkout release repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq git cmake ninja-build curl
+
+      - name: Clone upstream sfumato-ai/tela and apply 2-GPU TP + eval patch
+        run: |
+          git clone https://github.com/sfumato-ai/tela.git tela-src
+          git -C tela-src checkout 3fe81c80b3816c9b7093b0194d58de0f2c18cdc5
+          git -C tela-src apply --check "$GITHUB_WORKSPACE/tela-patch/tela_2gpu_tp_eval.patch"
+          git -C tela-src apply "$GITHUB_WORKSPACE/tela-patch/tela_2gpu_tp_eval.patch"
+
+      - name: Build tela CLI, libtela.so, and p2p-bench
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs || '75;86;89;120' }}
+        run: |
+          cmake -S tela-src/native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DTELA_TESTS=OFF
+          cmake --build build --target tela tela-cli p2p-bench -j"$(nproc)"
+
+      - name: Package Linux artifact
+        run: |
+          mkdir -p dist/tela-2gpu-tp-linux-x64
+          cp build/tela build/libtela.so build/p2p-bench dist/tela-2gpu-tp-linux-x64/
+          cp tela-patch/LICENSE-BUSL-1.1 tela-patch/NOTICE.md dist/tela-2gpu-tp-linux-x64/
+          tar -czf dist/tela-2gpu-tp-linux-x64.tar.gz -C dist tela-2gpu-tp-linux-x64
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tela-2gpu-tp-linux-x64
+          path: dist/tela-2gpu-tp-linux-x64.tar.gz

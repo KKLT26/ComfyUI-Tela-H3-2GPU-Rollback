@@ -1,0 +1,1106 @@
+"""Zero-VRAM MiniMax H3 DiT bridge to persistent `tela serve` (1-GPU & 2-GPU Zero-NCCL TP)."""
+
+from __future__ import annotations
+
+import atexit
+import http.client
+import json
+import logging
+import os
+import subprocess
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+from safetensors.torch import load as st_load_bytes
+from safetensors.torch import save as st_save_bytes
+
+import comfy.ldm.common_dit
+import comfy.ldm.minimax.model as h3_model
+import comfy.model_base
+import comfy.model_management
+import comfy.model_patcher
+import comfy.patcher_extension
+import comfy.supported_models
+import folder_paths
+
+logger = logging.getLogger("ComfyUI-Tela-H3-Bridge")
+
+_SEG_KIND_ID = {
+    "text": 0,
+    "cond": 1,
+    "cond_audio": 2,
+    "ref_img": 3,
+    "ref_audio": 4,
+    "audio": 5,
+    "video": 6,
+}
+
+_ACTIVE_CLIENTS_LOCK = threading.Lock()
+_ACTIVE_CLIENTS: dict[str, "TelaClient"] = {}
+_ORIG_FREE_MEMORY = None
+_FREE_MEMORY_HOOK_INSTALLED = False
+
+
+class TelaClient:
+    """Persistent HTTP keep-alive client for one `tela serve` instance."""
+
+    def __init__(self, base_url: str, timeout_s: float = 600.0, auto_free_vram: bool = True):
+        self.base_url = base_url.rstrip("/")
+        parsed = urllib.parse.urlparse(self.base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid tela_url: {base_url!r}")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self.timeout_s = float(timeout_s)
+        self.auto_free_vram = bool(auto_free_vram)
+        self.is_resident = True
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _get_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self.scheme == "https":
+                self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout_s)
+            else:
+                self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+        return self._conn
+
+    def _reset_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        full_path = f"{self.base_path}{path}"
+        hdrs = {"Connection": "keep-alive"}
+        if headers:
+            hdrs.update(headers)
+        last_err: Exception | None = None
+        for attempt in range(2):
+            conn = self._get_conn()
+            try:
+                conn.request(method, full_path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                data = resp.read()
+                return resp.status, data
+            except (http.client.HTTPException, OSError) as exc:
+                last_err = exc
+                self._reset_conn()
+                if attempt == 0:
+                    continue
+        raise RuntimeError(f"tela serve ({self.base_url}{path}) connection failed: {last_err}") from last_err
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            status, data = self._request("GET", "/health")
+        if status != 200:
+            raise RuntimeError(f"tela serve /health returned HTTP {status}: {data[:256]!r}")
+        return json.loads(data.decode("utf-8"))
+
+    def free_vram(self) -> bool:
+        with self._lock:
+            try:
+                status, data = self._request("POST", "/free", body=b"")
+            except Exception as exc:
+                logger.warning("[TelaBridge] POST /free to %s failed: %s", self.base_url, exc)
+                return False
+            self.is_resident = False
+            if status == 200:
+                try:
+                    info = json.loads(data.decode("utf-8"))
+                    logger.info(
+                        "[TelaBridge] Parked tela serve VRAM (%s): free=%s MiB / total=%s MiB",
+                        self.base_url,
+                        info.get("vram_free_mb"),
+                        info.get("vram_total_mb"),
+                    )
+                except Exception:
+                    logger.info("[TelaBridge] Parked tela serve VRAM (%s)", self.base_url)
+                return True
+            logger.warning("[TelaBridge] POST /free returned HTTP %d: %s", status, data[:256])
+            return False
+
+    def eval_step(self, req_bytes: bytes) -> bytes:
+        with self._lock:
+            status, data = self._request(
+                "POST",
+                "/v1/h3/eval",
+                body=req_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            if status != 200:
+                msg = data.decode("utf-8", errors="replace")[:512]
+                raise RuntimeError(f"tela serve /v1/h3/eval HTTP {status}: {msg}")
+            self.is_resident = True
+            return data
+
+
+def _register_client(client: TelaClient) -> TelaClient:
+    with _ACTIVE_CLIENTS_LOCK:
+        existing = _ACTIVE_CLIENTS.get(client.base_url)
+        if existing is not None:
+            existing.timeout_s = client.timeout_s
+            existing.auto_free_vram = client.auto_free_vram
+            return existing
+        _ACTIVE_CLIENTS[client.base_url] = client
+    _install_free_memory_hook()
+    return client
+
+
+def _install_free_memory_hook() -> None:
+    global _ORIG_FREE_MEMORY, _FREE_MEMORY_HOOK_INSTALLED
+    if _FREE_MEMORY_HOOK_INSTALLED:
+        return
+    _ORIG_FREE_MEMORY = comfy.model_management.free_memory
+
+    # 4 GiB CUDA headroom floor prevents dynamic-VRAM thrashing on single-GPU while
+    # allowing Dual-GPU TP (~10.5 GiB free on GPU 0) to stay resident without parking.
+    _MIN_NON_TELA_FREE_BYTES = 4 * (1024 ** 3)
+
+    def _wrapped_free_memory(
+        memory_required,
+        device,
+        keep_loaded=[],
+        for_dynamic=False,
+        pins_required=0,
+        ram_required=0,
+    ):
+        unloaded = _ORIG_FREE_MEMORY(
+            memory_required,
+            device,
+            keep_loaded=keep_loaded,
+            for_dynamic=for_dynamic,
+            pins_required=pins_required,
+            ram_required=ram_required,
+        )
+        if device is not None and getattr(device, "type", None) == "cuda":
+            keep_models = {getattr(m, "model", m) for m in (keep_loaded or [])}
+            keep_tela = any(isinstance(m, TelaRemoteModelPatcher) for m in keep_models)
+            if not keep_tela:
+                try:
+                    real_free = torch.cuda.mem_get_info(device)[0]
+                except Exception:
+                    real_free = comfy.model_management.get_free_memory(device)
+                target = max(int(memory_required), _MIN_NON_TELA_FREE_BYTES)
+                if real_free < target:
+                    with _ACTIVE_CLIENTS_LOCK:
+                        clients = list(_ACTIVE_CLIENTS.values())
+                    for cli in clients:
+                        if cli.auto_free_vram and cli.is_resident:
+                            cli.free_vram()
+                            comfy.model_management.soft_empty_cache()
+                            try:
+                                if torch.cuda.mem_get_info(device)[0] >= target:
+                                    break
+                            except Exception:
+                                break
+        return unloaded
+
+    comfy.model_management.free_memory = _wrapped_free_memory
+    _FREE_MEMORY_HOOK_INSTALLED = True
+
+
+def _build_segments_table(
+    layout: h3_model.PackedLayout,
+    payload: dict[str, Any],
+    latent_t: int,
+    lat_h: int,
+    lat_w: int,
+) -> torch.Tensor:
+    kf_video_shapes: list[tuple[int, int, int]] = []
+    for kf in payload.get("keyframes") or ():
+        vlat = kf.get("latent")
+        if vlat is not None:
+            kf_video_shapes.append((int(vlat.shape[2]), lat_h // 2, lat_w // 2))
+
+    ref_img_shapes: list[tuple[int, int, int]] = []
+    for blk in payload.get("refs") or ():
+        kind = blk.get("kind")
+        if kind == "image":
+            ref_img_shapes.append((1, int(blk["latent_h"]) // 2, int(blk["latent_w"]) // 2))
+        elif kind in ("video", "video_audio"):
+            ref_img_shapes.append((int(blk["latent_t"]), int(blk["latent_h"]) // 2, int(blk["latent_w"]) // 2))
+
+    kf_idx = 0
+    ref_idx = 0
+    rows: list[list[int]] = []
+    for begin, end, kind in layout.segments:
+        kind_id = _SEG_KIND_ID[kind]
+        n = int(end - begin)
+        if kind == "cond":
+            if kf_idx >= len(kf_video_shapes):
+                raise RuntimeError("TelaBridge: PackedLayout cond segments out of sync with keyframes")
+            t, h, w = kf_video_shapes[kf_idx]
+            kf_idx += 1
+        elif kind == "ref_img":
+            if ref_idx >= len(ref_img_shapes):
+                raise RuntimeError("TelaBridge: PackedLayout ref_img segments out of sync with refs")
+            t, h, w = ref_img_shapes[ref_idx]
+            ref_idx += 1
+        elif kind == "video":
+            t, h, w = int(latent_t), int(lat_h // 2), int(lat_w // 2)
+        else:
+            t, h, w = 0, 0, 0
+        if kind in ("cond", "ref_img", "video") and t * h * w != n:
+            raise RuntimeError(f"TelaBridge: segment '{kind}' grid {t}x{h}x{w}={t * h * w} != {n} rows")
+        rows.append([int(begin), int(end), kind_id, t, h, w])
+    return torch.tensor(rows, dtype=torch.int32)
+
+
+def _cond_video_rows_cpu(payload: dict[str, Any], patch_size=(1, 2, 2)) -> torch.Tensor | None:
+    latents = payload.get("cond_video_latents") or []
+    if not latents:
+        return None
+    aug = float(payload.get("visual_cond_noise_aug", h3_model.VISUAL_COND_TIMESTEP))
+    seed = int(payload.get("seed", 0))
+    rows = []
+    for z in latents:
+        r = h3_model.patchify_video(z.detach().to(device="cpu", dtype=torch.float32), patch_size)
+        if aug < 1.0:
+            gen = torch.Generator("cpu").manual_seed(seed)
+            noise = torch.randn(r.shape, generator=gen, dtype=torch.float32)
+            r = aug * r + (1.0 - aug) * noise
+        rows.append(r)
+    return torch.cat(rows, dim=0).contiguous()
+
+
+def _cond_audio_rows_cpu(payload: dict[str, Any]) -> torch.Tensor | None:
+    latents = payload.get("cond_audio_latents") or []
+    if not latents:
+        return None
+    aug = float(payload.get("audio_cond_noise_aug", h3_model.AUDIO_COND_TIMESTEP))
+    seed = int(payload.get("seed", 0)) + 1
+    rows = []
+    for z in latents:
+        r = h3_model.pack_audio(z.detach().to(device="cpu", dtype=torch.float32))
+        if aug < 1.0:
+            gen = torch.Generator("cpu").manual_seed(seed)
+            noise = torch.randn(r.shape, generator=gen, dtype=torch.float32)
+            r = aug * r + (1.0 - aug) * noise
+        rows.append(r)
+    return torch.cat(rows, dim=0).contiguous()
+
+
+class TelaRemoteMiniMaxH3Model(nn.Module):
+    """Zero-VRAM MiniMax H3 diffusion_model delegating _forward to `tela serve`."""
+
+    def __init__(
+        self,
+        hidden_size: int = 5376,
+        latents_dim: int = 24,
+        audio_latents_dim: int = 32,
+        patch_size: tuple[int, int, int] = (1, 2, 2),
+        text_dim: int = 5120,
+        sigma_shift_video: float = 12.0,
+        sigma_shift_audio: float = 3.0,
+        dtype: torch.dtype | None = torch.bfloat16,
+        device: Any = None,
+        operations: Any = None,
+        **kwargs: Any,
+    ):
+        super().__init__()
+        self.dtype = dtype if dtype is not None else torch.bfloat16
+        self.hidden_size = hidden_size
+        self.patch_size = tuple(patch_size)
+        self.latents_dim = latents_dim
+        self.audio_latents_dim = audio_latents_dim
+        self.text_dim = text_dim
+        self.sigma_shift_video = float(sigma_shift_video)
+        self.sigma_shift_audio = float(sigma_shift_audio)
+        self._tela_dummy = nn.Parameter(torch.zeros(1, dtype=self.dtype), requires_grad=False)
+        self._tela_client: TelaClient | None = None
+        self._tela_spark: str = "auto"
+        self._cond_cache_key: tuple[Any, ...] | None = None
+        self._cond_cache_val: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None)
+
+    def preprocess_text_embeds(self, text_states: torch.Tensor) -> torch.Tensor:
+        return text_states
+
+    def _get_cond_rows(self, payload: dict[str, Any]) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        cv_list = payload.get("cond_video_latents") or []
+        ca_list = payload.get("cond_audio_latents") or []
+        key = (
+            tuple((id(z), tuple(z.shape)) for z in cv_list),
+            tuple((id(z), tuple(z.shape)) for z in ca_list),
+            float(payload.get("visual_cond_noise_aug", h3_model.VISUAL_COND_TIMESTEP)),
+            float(payload.get("audio_cond_noise_aug", h3_model.AUDIO_COND_TIMESTEP)),
+            int(payload.get("seed", 0)),
+        )
+        if self._cond_cache_key == key:
+            return self._cond_cache_val
+        val = (_cond_video_rows_cpu(payload, self.patch_size), _cond_audio_rows_cpu(payload))
+        self._cond_cache_key = key
+        self._cond_cache_val = val
+        return val
+
+    def forward(
+        self,
+        x,
+        timestep,
+        context,
+        transformer_options={},
+        minimax_payload=None,
+        denoise_mask=None,
+        audio_denoise_mask=None,
+        **kwargs,
+    ):
+        scale = float((minimax_payload or {}).get("audio_scale", 1.0))
+        audio_src = x[1]
+        if scale != 1.0:
+            shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", self.sigma_shift_video))
+            shift_a = float(transformer_options.get("minimax_h3_sigma_shift_audio", self.sigma_shift_audio))
+            sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
+            sigma_a = h3_model.time_shift_sigma(sigma_v, shift_v, shift_a)
+            carry = (sigma_a / sigma_v).to(audio_src.dtype)
+            x = [x[0], audio_src * carry]
+
+        out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
+            self._forward,
+            self,
+            comfy.patcher_extension.get_all_wrappers(
+                comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options
+            ),
+        ).execute(
+            x,
+            timestep,
+            context,
+            transformer_options,
+            minimax_payload=minimax_payload,
+            denoise_mask=denoise_mask,
+            audio_denoise_mask=audio_denoise_mask,
+            **kwargs,
+        )
+
+        if denoise_mask is not None:
+            out[0] = out[0] * denoise_mask
+        if audio_denoise_mask is not None:
+            out[1] = out[1] * audio_denoise_mask
+
+        if scale != 1.0:
+            out[1] = (
+                (1.0 - scale) * (audio_src * carry)
+                + (1.0 + (scale - 1.0) * sigma_a).to(out[1].dtype) * out[1]
+            )
+        return out
+
+    def _forward(
+        self,
+        x,
+        timestep,
+        context,
+        transformer_options={},
+        minimax_payload=None,
+        denoise_mask=None,
+        audio_denoise_mask=None,
+        **kwargs,
+    ):
+        if self._tela_client is None:
+            raise RuntimeError("TelaRemoteMiniMaxH3Model has no TelaClient attached")
+
+        video_x, audio_x = x[0], x[1]
+        orig_t, orig_h, orig_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
+        video_x_pad = comfy.ldm.common_dit.pad_to_patch_size(video_x, self.patch_size)
+        if video_x_pad.shape[0] != 1:
+            raise ValueError("MiniMax H3 supports batch size 1")
+
+        payload = minimax_payload or {}
+        device = video_x.device
+        latent_t, lat_h, lat_w = video_x_pad.shape[2], video_x_pad.shape[3], video_x_pad.shape[4]
+        audio_t = int(audio_x.shape[-1]) if audio_x is not None else 0
+        text_len = int(context.shape[1])
+
+        layout = payload.get("layout")
+        if layout is None or layout.signature != (text_len, latent_t, lat_h, lat_w, audio_t):
+            layout = h3_model.PackedLayout(
+                text_len,
+                latent_t,
+                lat_h,
+                lat_w,
+                audio_t,
+                keyframes=payload.get("keyframes"),
+                refs=payload.get("refs"),
+            )
+        transformer_options["minimax_h3_layout"] = layout
+
+        shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", self.sigma_shift_video))
+        shift_a = float(transformer_options.get("minimax_h3_sigma_shift_audio", self.sigma_shift_audio))
+        sigma_v = float((timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6).item())
+
+        sample_sigmas = transformer_options.get("sample_sigmas")
+        if sample_sigmas is not None and sample_sigmas.numel() >= 2:
+            ss = sample_sigmas.detach().float().cpu()
+            step_idx = int((ss - sigma_v).abs().argmin().item())
+            total_steps = max(1, int(ss.numel()) - 1)
+            step_idx = min(step_idx, total_steps - 1)
+            sigma_next = float(ss[min(step_idx + 1, int(ss.numel()) - 1)].item())
+        else:
+            step_idx = 0
+            total_steps = 1
+            sigma_next = 0.0
+
+        t_v = 1.0 - sigma_v
+        t_a = 1.0 - float(h3_model.time_shift_sigma(sigma_v, shift_v, shift_a))
+        t_pin_v = max(t_v, h3_model.VISUAL_COND_TIMESTEP)
+        t_pin_a = max(t_a, h3_model.AUDIO_COND_TIMESTEP)
+
+        video_rows_t = None
+        if denoise_mask is not None:
+            m = h3_model.mask_row_values(denoise_mask[0, 0].to(torch.float32), latent_t, lat_h, lat_w)
+            if m is not None:
+                video_rows_t = (1.0 - m * sigma_v).clamp(max=t_pin_v).detach().cpu().contiguous()
+
+        audio_rows_t = None
+        if audio_denoise_mask is not None:
+            m = audio_denoise_mask[0, 0].to(torch.float32).reshape(-1)
+            if not bool((m >= 1.0 - 1e-3).all()):
+                sigma_a = 1.0 - t_a
+                audio_rows_t = (1.0 - m * sigma_a).clamp(max=t_pin_a).detach().cpu().contiguous()
+
+        text_tags = payload.get("text_token_tags")
+        if text_tags is not None:
+            tags_u8 = text_tags.detach().to(device="cpu", dtype=torch.uint8).reshape(-1)[:text_len].contiguous()
+            if tags_u8.numel() < text_len:
+                pad = torch.ones(text_len - tags_u8.numel(), dtype=torch.uint8)
+                tags_u8 = torch.cat([tags_u8, pad], dim=0).contiguous()
+        else:
+            tags_u8 = torch.ones(text_len, dtype=torch.uint8)
+
+        segments = _build_segments_table(layout, payload, latent_t, lat_h, lat_w)
+        positions = layout.position_ids.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        cond_video, cond_audio = self._get_cond_rows(payload)
+
+        tensors: dict[str, torch.Tensor] = {
+            "video_x": video_x_pad[0].detach().to(device="cpu", dtype=torch.float32).contiguous(),
+            "text": context[0].detach().to(device="cpu", dtype=torch.bfloat16).contiguous(),
+            "segments": segments,
+            "positions": positions,
+            "tags": tags_u8,
+        }
+        if audio_x is not None and audio_t > 0:
+            tensors["audio_x"] = audio_x[0].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if cond_video is not None and cond_video.numel() > 0:
+            tensors["cond_video"] = cond_video
+        if cond_audio is not None and cond_audio.numel() > 0:
+            tensors["cond_audio"] = cond_audio
+        if video_rows_t is not None and video_rows_t.numel() > 0:
+            tensors["video_rows_t"] = video_rows_t
+        if audio_rows_t is not None and audio_rows_t.numel() > 0:
+            tensors["audio_rows_t"] = audio_rows_t
+
+        metadata = {
+            "sigma_v": f"{sigma_v:.8g}",
+            "sigma_next": f"{sigma_next:.8g}",
+            "shift_v": f"{shift_v:.8g}",
+            "shift_a": f"{shift_a:.8g}",
+            "visual_aug": f"{float(payload.get('visual_cond_noise_aug', h3_model.VISUAL_COND_TIMESTEP)):.8g}",
+            "audio_aug": f"{float(payload.get('audio_cond_noise_aug', h3_model.AUDIO_COND_TIMESTEP)):.8g}",
+            "step_idx": str(step_idx),
+            "total_steps": str(total_steps),
+            "spark": self._tela_spark,
+        }
+
+        t0 = time.perf_counter()
+        req_bytes = st_save_bytes(tensors, metadata=metadata)
+        resp_bytes = self._tela_client.eval_step(req_bytes)
+        resp = st_load_bytes(resp_bytes)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+
+        logger.info(
+            "[TelaBridge] step=%d/%d sigma=%.4f->%.4f shape=%dx%dx%d rows=%d wall=%.1fms",
+            step_idx + 1,
+            total_steps,
+            sigma_v,
+            sigma_next,
+            latent_t,
+            lat_h,
+            lat_w,
+            layout.seq_len,
+            wall_ms,
+        )
+
+        v_out = resp["video_out"].unsqueeze(0)[:, :, :orig_t, :orig_h, :orig_w].to(device=device, dtype=video_x.dtype)
+        if audio_x is not None and audio_t > 0:
+            a_out = resp["audio_out"].unsqueeze(0).to(device=device, dtype=audio_x.dtype)
+        else:
+            a_out = torch.zeros_like(audio_x) if audio_x is not None else None
+        return [v_out, a_out]
+
+
+class TelaRemoteModelPatcher(comfy.model_patcher.ModelPatcher):
+    """Zero-VRAM ModelPatcher coordinating ComfyUI VRAM eviction and tela serve /free."""
+
+    def _get_client(self) -> TelaClient | None:
+        dm = getattr(self.model, "diffusion_model", None)
+        return getattr(dm, "_tela_client", None)
+
+    def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
+        return 0
+
+    def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
+        cli = self._get_client()
+        if cli is not None and cli.auto_free_vram and device_to is not None and getattr(device_to, "type", None) == "cuda":
+            need_evict = not cli.is_resident
+            if not need_evict:
+                try:
+                    need_evict = comfy.model_management.get_free_memory(device_to) < (2 * (1024 ** 3))
+                except Exception:
+                    need_evict = True
+            if need_evict:
+                keep = [
+                    m
+                    for m in comfy.model_management.current_loaded_models
+                    if m.model is self or self.is_clone(m.model)
+                ]
+                fn = _ORIG_FREE_MEMORY or comfy.model_management.free_memory
+                fn(1 << 40, device_to, keep_loaded=keep)
+                comfy.model_management.soft_empty_cache()
+        return super().partially_load(device_to, extra_memory, force_patch_weights=force_patch_weights)
+
+    def detach(self, unpatch_all=True):
+        out = super().detach(unpatch_all=unpatch_all)
+        if unpatch_all:
+            cli = self._get_client()
+            if cli is not None and cli.auto_free_vram and cli.is_resident:
+                cli.free_vram()
+        return out
+
+
+_MANAGED_SERVERS_LOCK = threading.Lock()
+_MANAGED_SERVERS: dict[str, dict[str, Any]] = {}
+_ATEXIT_REGISTERED = False
+
+
+def _is_tela_ready(tela_url: str, timeout_s: float = 0.6) -> bool:
+    """Fast non-throwing health probe for `backend='auto'` lazy switching."""
+    try:
+        parsed = urllib.parse.urlparse(tela_url.rstrip("/"))
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(parsed.hostname, port, timeout=timeout_s)
+        try:
+            conn.request("GET", f"{base_path}/health")
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200:
+                return bool(json.loads(raw.decode("utf-8")).get("ready", False))
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    return False
+
+
+def _find_tela_binary() -> Path | None:
+    exe_name = "tela.exe" if os.name == "nt" else "tela"
+    plugin_dir = Path(__file__).resolve().parent
+    cands: list[Path] = []
+    env_bin = os.environ.get("TELA_EXE", "").strip().strip('"')
+    if env_bin:
+        cands.append(Path(env_bin))
+    cands.extend(
+        [
+            plugin_dir / "bin" / exe_name,
+            plugin_dir / exe_name,
+            Path(folder_paths.base_path) / "tela" / exe_name,
+        ]
+    )
+    for c in cands:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
+def _build_tela_child_env(exe_path: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    extra_dirs: list[str] = [str(exe_path.parent)]
+    if os.name == "nt":
+        try:
+            torch_lib = Path(torch.__file__).resolve().parent / "lib"
+            if torch_lib.is_dir():
+                extra_dirs.append(str(torch_lib))
+        except Exception:
+            pass
+        for key in ("CUDA_BIN_DIR", "CUDA_PATH", "CUDA_HOME"):
+            val = env.get(key)
+            if not val:
+                continue
+            p = Path(val)
+            for cand in (p, p / "bin" / "x64", p / "bin"):
+                if cand.is_dir():
+                    extra_dirs.append(str(cand))
+        cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+        if cuda_root.is_dir():
+            for ver in sorted(cuda_root.iterdir(), reverse=True):
+                for cand in (ver / "bin" / "x64", ver / "bin"):
+                    if cand.is_dir():
+                        extra_dirs.append(str(cand))
+        env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _extract_upstream_model_and_loras(
+    prompt: dict[str, Any] | None, unique_id: Any
+) -> tuple[str | None, list[tuple[str, float, str | None]]]:
+    """Walk upstream `native_model` graph without executing it to inherit UNETLoader + active LoRAs."""
+    if not isinstance(prompt, dict) or unique_id is None:
+        return None, []
+    start = prompt.get(str(unique_id), {}).get("inputs", {}).get("native_model")
+    cur_id = str(start[0]) if isinstance(start, list) and start else None
+    checkpoint: str | None = None
+    loras_rev: list[tuple[str, float, str | None]] = []
+    visited: set[str] = set()
+
+    while cur_id and cur_id not in visited:
+        visited.add(cur_id)
+        node = prompt.get(cur_id)
+        if not isinstance(node, dict):
+            break
+        ctype = str(node.get("class_type") or "")
+        inp = node.get("inputs") or {}
+
+        if ctype in ("UNETLoader", "DiffusionModelLoader") and isinstance(inp.get("unet_name"), str):
+            checkpoint = inp["unet_name"]
+            break
+        if ctype in ("LoraLoaderModelOnly", "LoraLoader", "MiniMaxH3LoraLoader"):
+            lname = inp.get("lora_name")
+            if isinstance(lname, str) and lname:
+                strength = float(inp.get("strength_model", 1.0))
+                amode = inp.get("apply_mode") if isinstance(inp.get("apply_mode"), str) else None
+                if abs(strength) > 1e-6:
+                    loras_rev.append((lname, strength, amode))
+
+        nxt = inp.get("model")
+        cur_id = str(nxt[0]) if isinstance(nxt, list) and nxt else None
+
+    loras_rev.reverse()
+    return checkpoint, loras_rev
+
+
+def _stop_managed_server(base_url: str) -> None:
+    entry = _MANAGED_SERVERS.pop(base_url, None)
+    if not entry:
+        return
+    proc = entry.get("proc")
+    if proc is not None and proc.poll() is None:
+        logger.info("[TelaBridge] Stopping managed tela serve (%s)...", base_url)
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    log_f = entry.get("log_file")
+    if log_f is not None:
+        try:
+            log_f.close()
+        except Exception:
+            pass
+
+
+def _shutdown_all_managed_servers() -> None:
+    with _MANAGED_SERVERS_LOCK:
+        for url in list(_MANAGED_SERVERS.keys()):
+            _stop_managed_server(url)
+
+
+def _ensure_managed_tela_serve(
+    tela_url: str,
+    tp_devices: str,
+    lora_mode: str,
+    spark: str,
+    auto_free_vram: bool,
+    prompt: dict[str, Any] | None,
+    unique_id: Any,
+) -> None:
+    """Silently launch `tela.exe serve` in the background (CREATE_NO_WINDOW) if not already running."""
+    global _ATEXIT_REGISTERED
+    base_url = tela_url.rstrip("/")
+    parsed = urllib.parse.urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8765
+    is_local = host in ("127.0.0.1", "localhost", "::1")
+
+    exe = _find_tela_binary()
+    ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
+
+    # Resolve GPU topology & LoRA mode
+    gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 1
+    if tp_devices == "auto":
+        resolved_tp = "0,1" if gpu_count >= 2 else "0"
+    else:
+        resolved_tp = tp_devices
+    is_tp2 = resolved_tp in ("0,1", "emulate2") or ("," in resolved_tp)
+
+    resolved_ckpt = ""
+    if ckpt:
+        resolved_ckpt = (
+            folder_paths.get_full_path("diffusion_models", ckpt)
+            or folder_paths.get_full_path("unet", ckpt)
+            or ckpt
+        )
+
+    lora_specs: list[str] = []
+    for lname, strength, explicit_mode in loras:
+        if lora_mode != "auto":
+            mode = lora_mode
+        elif explicit_mode in ("branch", "fold"):
+            mode = explicit_mode
+        else:
+            mode = "branch" if is_tp2 else "fold"
+        resolved_lora = folder_paths.get_full_path("loras", lname) or lname
+        lora_specs.append(f"{resolved_lora}:{strength:g}:{mode}")
+
+    models_dir = str(Path(folder_paths.models_dir).resolve())
+    desired_cfg = (str(exe) if exe else "", models_dir, resolved_ckpt, tuple(lora_specs), resolved_tp, spark)
+
+    with _MANAGED_SERVERS_LOCK:
+        existing = _MANAGED_SERVERS.get(base_url)
+        if existing is not None:
+            proc = existing.get("proc")
+            if proc is not None and proc.poll() is None and existing.get("cfg") == desired_cfg and _is_tela_ready(base_url, 1.0):
+                return  # Already running with exact same checkpoint/LoRA/TP config!
+            _stop_managed_server(base_url)
+
+        # If an external manually started tela serve is already running at base_url, reuse it untouched.
+        if _is_tela_ready(base_url, 0.8):
+            return
+
+        if not is_local:
+            raise RuntimeError(f"Remote tela serve at {base_url} is unreachable (auto-launch only applies to localhost).")
+        if exe is None:
+            raise RuntimeError(
+                "tela serve is not running and `tela.exe` was not found for auto-launch. "
+                "Place `tela.exe` in `ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe` "
+                "(or set TELA_EXE), or start `tela serve` manually."
+            )
+        if not resolved_ckpt:
+            raise RuntimeError(
+                "Auto-launch needs a MiniMax H3 checkpoint name: wire `UNETLoader` to `native_model` "
+                "(it will NOT be loaded into PyTorch RAM/VRAM when backend='tela')."
+            )
+
+        # Free ComfyUI VRAM so tela serve loads 50/50 blocks cleanly on GPU 0
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache()
+
+        listen = f"{host}:{port}"
+        cmd = [
+            str(exe),
+            "serve",
+            "--listen",
+            listen,
+            "--models",
+            models_dir,
+            "--checkpoint",
+            resolved_ckpt,
+            "--preload-codecs",
+            "off",
+        ]
+        for spec in lora_specs:
+            cmd += ["--lora", spec]
+        if resolved_tp == "emulate2":
+            cmd += ["--tp-emulate", "2"]
+        elif "," in resolved_tp:
+            cmd += ["--tp-devices", resolved_tp]
+        elif resolved_tp and resolved_tp != "0":
+            cmd += ["--device", resolved_tp]
+
+        if spark == "off":
+            cmd += ["--spark", "off", "--quant", "attn-dense=f16"]
+        elif spark == "on":
+            cmd += ["--spark", "on"]
+
+        log_dir = Path(folder_paths.get_temp_directory())
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"tela_serve_managed_{port}.log"
+        log_f = open(log_path, "wb")
+
+        logger.info("[TelaBridge] Auto-launching background tela serve (no window): %s", " ".join(cmd))
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(exe.parent),
+            env=_build_tela_child_env(exe),
+            stdout=subprocess.DEVNULL,
+            stderr=log_f,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_shutdown_all_managed_servers)
+            _ATEXIT_REGISTERED = True
+
+        _MANAGED_SERVERS[base_url] = {"proc": proc, "cfg": desired_cfg, "log_file": log_f, "log_path": log_path}
+
+    # Wait until ready=true (outside lock so /free doesn't deadlock)
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < 240.0:
+        if proc.poll() is not None:
+            log_f.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
+            with _MANAGED_SERVERS_LOCK:
+                _stop_managed_server(base_url)
+            raise RuntimeError(
+                f"Auto-launched tela serve exited with code {proc.returncode}. Log tail:\n" + "\n".join(tail)
+            )
+        if _is_tela_ready(base_url, 1.0):
+            logger.info("[TelaBridge] Managed tela serve ready in %.1fs (%s)", time.perf_counter() - t0, base_url)
+            if auto_free_vram:
+                # Park immediately so Qwen3-VL encodes with full GPU 0 VRAM on the first prompt (~470ms restore).
+                TelaClient(base_url, timeout_s=30.0, auto_free_vram=True).free_vram()
+            return
+        time.sleep(0.5)
+
+    with _MANAGED_SERVERS_LOCK:
+        _stop_managed_server(base_url)
+    raise RuntimeError(f"Auto-launched tela serve timed out after 240s. Check log: {log_path}")
+
+
+class TelaH3RemoteModelLoader:
+    """Single-node backend switch (`auto` / `tela` / `native`) with lazy UNet loading and zero-window auto-launch.
+
+    - `tela`: Uses `tela serve` (1-GPU or 2-GPU TP); if not running and `auto_launch=True`, silently launches
+      `bin/tela.exe` in the background inheriting the checkpoint & LoRAs from wired `native_model` (0 PyTorch VRAM).
+    - `native`: Always passes through wired `native_model` (local ComfyUI UNet/LoRA/CK/Sparse); never touches Tela.
+    - `auto`: Uses `tela serve` when already online (skipping `native_model`), otherwise falls back lazily to `native_model`.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "backend": (
+                    ["auto", "tela", "native"],
+                    {
+                        "default": "auto",
+                        "tooltip": "auto: use tela serve if already running, else lazy native; tela: use Tela (auto-launching bin/tela.exe in background if needed); native: always use local ComfyUI UNet.",
+                    },
+                ),
+                "tela_url": ("STRING", {"default": "http://127.0.0.1:8765"}),
+                "auto_launch": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "When backend='tela' and tela serve is not running, silently launch bin/tela.exe in background (no console window), inheriting checkpoint & active LoRAs from wired native_model.",
+                    },
+                ),
+                "tp_devices": (
+                    ["auto", "0,1", "0", "emulate2"],
+                    {
+                        "default": "auto",
+                        "tooltip": "GPU topology for auto-launched tela serve: auto (0,1 if >=2 GPUs else 0), 0,1 (2-GPU TP), 0 (single GPU), emulate2 (single-GPU TP emulation).",
+                    },
+                ),
+                "lora_mode": (
+                    ["auto", "branch", "fold"],
+                    {
+                        "default": "auto",
+                        "tooltip": "LoRA mode for auto-launched tela serve: auto (branch on 2-GPU TP, fold on 1-GPU), branch (BF16 TP bypass), fold (fused INT8).",
+                    },
+                ),
+                "spark": (["auto", "on", "off"], {"default": "auto"}),
+                "auto_free_vram": ("BOOLEAN", {"default": True}),
+                "sigma_shift_video": ("FLOAT", {"default": 12.0, "min": 0.1, "max": 30.0, "step": 0.5}),
+                "sigma_shift_audio": ("FLOAT", {"default": 3.0, "min": 0.1, "max": 30.0, "step": 0.5}),
+                "timeout_s": ("FLOAT", {"default": 600.0, "min": 10.0, "max": 3600.0, "step": 10.0}),
+            },
+            "optional": {
+                "native_model": ("MODEL", {"lazy": True}),
+            },
+            "hidden": {
+                "prompt": "PROMPT",
+                "unique_id": "UNIQUE_ID",
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "STRING")
+    RETURN_NAMES = ("model", "active_backend")
+    FUNCTION = "load"
+    CATEGORY = "MiniMax H3 / Tela Bridge"
+
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        backend: str = "auto",
+        tela_url: str = "http://127.0.0.1:8765",
+        auto_launch: bool = True,
+        tp_devices: str = "auto",
+        lora_mode: str = "auto",
+        spark: str = "auto",
+        auto_free_vram: bool = True,
+        sigma_shift_video: float = 12.0,
+        sigma_shift_audio: float = 3.0,
+        timeout_s: float = 600.0,
+        native_model=None,
+        prompt=None,
+        unique_id=None,
+    ):
+        ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
+        if backend == "auto":
+            return (backend, tela_url, _is_tela_ready(tela_url, timeout_s=0.6), spark, auto_free_vram)
+        if backend == "tela":
+            return (backend, tela_url, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras))
+        return (backend, sigma_shift_video, sigma_shift_audio)
+
+    def check_lazy_status(
+        self,
+        backend: str = "auto",
+        tela_url: str = "http://127.0.0.1:8765",
+        auto_launch: bool = True,
+        tp_devices: str = "auto",
+        lora_mode: str = "auto",
+        spark: str = "auto",
+        auto_free_vram: bool = True,
+        sigma_shift_video: float = 12.0,
+        sigma_shift_audio: float = 3.0,
+        timeout_s: float = 600.0,
+        native_model=None,
+        prompt=None,
+        unique_id=None,
+    ):
+        has_native_link = bool(
+            prompt
+            and unique_id is not None
+            and "native_model" in (prompt.get(str(unique_id), {}).get("inputs") or {})
+        )
+        if backend == "native":
+            return ["native_model"] if (native_model is None and has_native_link) else []
+        if backend == "auto":
+            if not _is_tela_ready(tela_url, timeout_s=0.6):
+                return ["native_model"] if (native_model is None and has_native_link) else []
+        return []
+
+    def load(
+        self,
+        backend: str = "auto",
+        tela_url: str = "http://127.0.0.1:8765",
+        auto_launch: bool = True,
+        tp_devices: str = "auto",
+        lora_mode: str = "auto",
+        spark: str = "auto",
+        auto_free_vram: bool = True,
+        sigma_shift_video: float = 12.0,
+        sigma_shift_audio: float = 3.0,
+        timeout_s: float = 600.0,
+        native_model=None,
+        prompt=None,
+        unique_id=None,
+    ):
+        try:
+            from .rollback_17f import _install_timeline_director_hooks
+            _install_timeline_director_hooks(strict=False)
+        except Exception:
+            pass
+
+        use_native = backend == "native" or (backend == "auto" and not _is_tela_ready(tela_url, timeout_s=0.6))
+        if use_native:
+            if backend == "native":
+                with _MANAGED_SERVERS_LOCK:
+                    if tela_url.rstrip("/") in _MANAGED_SERVERS:
+                        _stop_managed_server(tela_url.rstrip("/"))
+            if native_model is None:
+                raise RuntimeError(
+                    f"Backend resolved to 'native' (backend={backend!r}, tela_url={tela_url!r} unreachable), "
+                    "but `native_model` is not connected. Wire UNETLoader (+ LoRA/Attention) to `native_model`, "
+                    "or switch `backend='tela'` with `auto_launch=True`."
+                )
+            logger.info("[TelaBridge] Active backend: NATIVE ComfyUI MODEL (backend=%s)", backend)
+            return (native_model, f"native (mode={backend})")
+
+        if auto_launch:
+            _ensure_managed_tela_serve(
+                tela_url=tela_url,
+                tp_devices=tp_devices,
+                lora_mode=lora_mode,
+                spark=spark,
+                auto_free_vram=auto_free_vram,
+                prompt=prompt,
+                unique_id=unique_id,
+            )
+
+        client = _register_client(TelaClient(tela_url, timeout_s=timeout_s, auto_free_vram=auto_free_vram))
+        info = client.health()
+        if not info.get("ready", False):
+            raise RuntimeError(f"tela serve at {tela_url} is not ready yet: {info}")
+        logger.info(
+            "[TelaBridge] Active backend: TELA %s (model=%s, gpu=%s, vram_free=%s/%s MiB, spark=%s, auto_free=%s)",
+            tela_url,
+            info.get("default_model") or info.get("model"),
+            info.get("gpu"),
+            info.get("vram_free_mb"),
+            info.get("vram_total_mb"),
+            spark,
+            auto_free_vram,
+        )
+
+        load_device = comfy.model_management.get_torch_device()
+        offload_device = comfy.model_management.unet_offload_device()
+
+        model_config = comfy.supported_models.MiniMaxH3(
+            {
+                "image_model": "minimax_h3",
+                "sigma_shift_video": float(sigma_shift_video),
+                "sigma_shift_audio": float(sigma_shift_audio),
+            }
+        )
+        model_config.sampling_settings = {
+            "shift": float(sigma_shift_video),
+            "audio_shift": float(sigma_shift_audio),
+        }
+        model_config.set_inference_dtype(torch.bfloat16, None)
+
+        base_model = comfy.model_base.MiniMaxH3(
+            model_config,
+            device=offload_device,
+            unet_model=TelaRemoteMiniMaxH3Model,
+        )
+        base_model.diffusion_model._tela_client = client
+        base_model.diffusion_model._tela_spark = spark
+
+        patcher = TelaRemoteModelPatcher(base_model, load_device=load_device, offload_device=offload_device)
+        label = f"tela ({info.get('gpu') or tela_url}, tp={tp_devices}, spark={spark})"
+        return (patcher, label)
+
+
+class TelaBridgeFreeVRAM:
+    """Explicitly park `tela serve` VRAM via POST /free (renamed to avoid upstream collision)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "tela_url": ("STRING", {"default": "http://127.0.0.1:8765"}),
+            },
+            "optional": {
+                "passthrough": ("*",),
+            },
+        }
+
+    RETURN_TYPES = ("*",)
+    RETURN_NAMES = ("passthrough",)
+    FUNCTION = "free"
+    CATEGORY = "MiniMax H3 / Tela Bridge"
+
+    def free(self, tela_url: str, passthrough=None):
+        cli = _register_client(TelaClient(tela_url))
+        cli.free_vram()
+        return (passthrough,)

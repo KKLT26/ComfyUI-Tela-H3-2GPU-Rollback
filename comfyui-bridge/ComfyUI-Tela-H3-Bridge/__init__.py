@@ -1,0 +1,35 @@
+"""ComfyUI-Tela-H3-Bridge: Zero-VRAM Dual-GPU Tela Model Bridge + Native 17-Frame Lossless Rollback.
+
+Works cleanly with unmodified upstream `Songssx/ComfyUI-MiniMaxH3-TimelineDirector`
+and standard ComfyUI MiniMax H3 workflows.
+"""
+
+from .rollback_17f import (
+    MiniMaxH3Archive17F,
+    MiniMaxH3Rollback17F,
+    MiniMaxH3RollbackContinuePlan,
+    register_http_rollback_route,
+)
+from .tela_bridge import TelaBridgeFreeVRAM, TelaH3RemoteModelLoader
+
+register_http_rollback_route()
+
+NODE_CLASS_MAPPINGS = {
+    "TelaH3RemoteModelLoader": TelaH3RemoteModelLoader,
+    "TelaBridgeFreeVRAM": TelaBridgeFreeVRAM,
+    "MiniMaxH3Archive17F": MiniMaxH3Archive17F,
+    "MiniMaxH3Rollback17F": MiniMaxH3Rollback17F,
+    "MiniMaxH3RollbackContinuePlan": MiniMaxH3RollbackContinuePlan,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "TelaH3RemoteModelLoader": "MiniMax H3 Backend Switch (Auto / Tela 2-GPU TP / Native)",
+    "TelaBridgeFreeVRAM": "Tela Bridge Free VRAM (/free)",
+    "MiniMaxH3Archive17F": "MiniMax H3 Full-Latent Archive (17f Rollback)",
+    "MiniMaxH3Rollback17F": "MiniMax H3 17-Frame Lossless Rollback",
+    "MiniMaxH3RollbackContinuePlan": "MiniMax H3 Inject Rollback Latent -> Director Plan",
+}
+
+WEB_DIRECTORY = "./js"
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

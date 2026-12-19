@@ -1,0 +1,11 @@
+# Licensing Overview
+
+This repository contains two components under separate licenses:
+
+1. **`tela-patch/` (`tela_2gpu_tp_eval.patch`) — Business Source License 1.1 (BUSL-1.1)**
+   - Derived from upstream `sfumato-ai/tela` (https://github.com/sfumato-ai/tela, commit `3fe81c80b3816c9b7093b0194d58de0f2c18cdc5`).
+   - Governed by `tela-patch/LICENSE-BUSL-1.1` (ScrapeGraphAI Inc.; Change Date `2030-12-07` → Apache-2.0).
+
+2. **`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`, `examples/`, `scripts/`, `kaggle/`, `.github/`, and documentation — MIT License**
+   - Standalone ComfyUI bridge, 17-frame lossless rollback nodes, workflow example, launcher scripts, Kaggle notebook, CI workflow, and documentation.
+   - See `comfyui-bridge/ComfyUI-Tela-H3-Bridge/LICENSE` for the full MIT text.

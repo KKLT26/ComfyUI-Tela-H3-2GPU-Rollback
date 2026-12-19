@@ -1,0 +1,151 @@
+# ComfyUI-Tela-H3-2GPU-Rollback
+
+[中文文档](./README_CN.md) · [Usage Guide (ZH)](./docs/USAGE_CN.md) · [Kaggle 2× T4 Evaluation](./kaggle/README.md)
+
+Zero-NCCL 2-GPU Megatron tensor parallelism for [sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.24`, `sm_75 / 86 / 89 / 120`) and a standalone ComfyUI bridge (`ComfyUI-Tela-H3-Bridge`) supporting pure-latent DiT execution (`POST /v1/h3/eval`), 17-frame lossless latent rollback, and multi-segment continuation for [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
+
+---
+
+## Overview
+
+| Workflow Graph (Backend Switch & Rollback Branch) | Rollback Node (Inline Preview & Trimmed MP4 Export) |
+| :---: | :---: |
+| ![Workflow](./docs/images/workflow_overview.png) | ![Rollback Node](./docs/images/rollback_inline_export.png) |
+
+| 3-Shot Continuation (`107f + 102f + 102f = 311f`, `12.96 s`) | Boundary Continuity (Shot 1 `f104–f106` / Shot 2 `f107–f109`) |
+| :---: | :---: |
+| ![3-Shot Overview](./docs/images/demo_3shots_13s_overview.png) | ![Boundary Frames](./docs/images/rollback_seam_6frames.png) |
+
+---
+
+## Architecture
+
+```text
+ComfyUI (Stock Songssx/ComfyUI-MiniMaxH3-TimelineDirector)
+├── [UNETLoader -> LoRA -> Attention] ──(lazy)──> [TelaH3RemoteModelLoader]
+│                                                        │
+│                                                        v
+│                                         MiniMaxH3FiniteSegmentVideoSampler
+│                                                        │
+│                                                        v
+│                                               [MiniMaxH3Archive17F] ──> SaveVideo
+│                                                        │
+│                                                (optional -17f * k)
+│                                                        v
+│                                               [MiniMaxH3Rollback17F]
+│                                                 ├── Trimmed MP4 + Cut Cache
+│                                                 └── LATENT ──> [RollbackContinuePlan]
+│
+│  HTTP 127.0.0.1:8765  (POST /v1/h3/eval, safetensors payload)
+v
+tela serve --tp-devices 0,1 --preload-codecs off
+├── GPU 0: 28 attn heads, 7168 FFN, :branch LoRA (~10.5 GB weights)
+├── GPU 1: 28 attn heads, 7168 FFN, :branch LoRA (~10.5 GB weights)
+└── PeerChannel AllReduce (CUDA P2P / NVLink -> Pinned Host Bounce fallback)
+```
+
+---
+
+## Technical Specifications
+
+### Tensor Parallel Engine (`tela-patch/`)
+- **Transport (`PeerChannel`)**: Cross-platform Windows/Linux AllReduce without NCCL (`native/src/kernels/common/peer_comm.{h,cu}`). Automatically selects direct CUDA P2P when supported and falls back to pinned host memory bounce on non-P2P topologies.
+- **Model Sharding**: Partitions attention heads (`56 -> 28`) and FFN hidden width (`14336 -> 7168`) across 2 GPUs, reducing per-GPU DiT weight footprint from ~21 GB to ~10.5 GB (`50/50` block residency on `2× 16 GB–24 GB` devices).
+- **LoRA Parallelism**: Supports sharded `:branch` BF16 LoRA evaluation (`dit_branch.cpp`) alongside `:fold`.
+- **Pure-Latent RPC (`POST /v1/h3/eval`)**: Single-step velocity evaluation over local HTTP (`--preload-codecs off`). Supports 1-GPU CUDA Graph and 2-GPU TP execution, Drift-Control per-row timesteps (`video_rows_t` / `audio_rows_t`), PDD, and HorizonBasis heads while keeping Qwen3-VL and VAEs in ComfyUI.
+- **Activation**: `--tp-devices 0,1`, `TELA_TP_DEVICES=0,1`, and `TELA_TP_EMULATE=2` (CLI, HTTP server, and C API).
+
+### ComfyUI Bridge & Rollback Nodes (`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`)
+- **Lazy Backend Dispatch (`TelaH3RemoteModelLoader`)**: Switches among `auto`, `tela`, and `native`. Under `tela`, ComfyUI lazy input evaluation skips upstream PyTorch UNet allocation (`0 VRAM`), reads upstream `UNETLoader` / active `LoraLoaderModelOnly` metadata, manages a background `bin/tela.exe` subprocess (`CREATE_NO_WINDOW`), and calls `/free` between runs.
+- **Latent Archival (`MiniMaxH3Archive17F`)**: Persists full video/audio/SelfLift latents to `ComfyUI/user/h3_full_latents/` for both single-segment and multi-segment TimelineDirector outputs (`h3_multi_seg_v1`).
+- **17-Frame Lossless Rollback (`MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`)**:
+  - Slices archived latents at `17 × k` frame boundaries without VAE re-encoding; injects directly into `MiniMaxH3TimelinePlanner` (`Segment Plan`).
+  - Engine-agnostic: supports continuation across `tela <-> native` and `2-Pass <-> Single-Pass` provided spatial resolution and `lowres_scale` remain fixed.
+  - Uses `ExecutionBlocker` to bypass downstream preview `SaveVideo` when `enable = False` or `rollback_steps = 0`.
+  - Matches clips by H.264 packet-stream SHA-256 (`cut_stream_`) across renames and remuxing, and exports frame-accurate trimmed MP4 files to `ComfyUI/output/h3_director_cuts/`.
+
+---
+
+## Benchmarks
+
+### 1. Dual-GPU Tensor Parallelism (`2× Tesla T4`, 15 GB × 2, `sm_75`, Pinned Bounce)
+
+| Workload | `1× T4` | `2× T4 TP` | Speedup | Residency |
+| :--- | :---: | :---: | :---: | :---: |
+| `832×480`, `73f` DiT | `104.8 s` | `62.9 s` | `1.67×` | `31/50 -> 50/50` |
+| `1184×672`, `73f` DiT | `221.3 s` | `126.2 s` | `1.75×` | `31/50 -> 50/50` |
+| `tela serve` warm E2E (`:branch`, 8-step) | `225.8 s` | `113.2 s` | `2.00×` | `31/50 -> 50/50` |
+| `1184×672`, `124f` (`5.17 s`), `:branch` | — | `comm 14.9%` | — | `50/50` |
+
+- TP2 vs. 1-GPU output parity (`1184×672`, `73f`): PSNR `34.35 dB`, SSIM `0.950`.
+
+### 2. Pure-Latent Parity & Continuation (`RTX 2080 Ti 22 GB`)
+
+| Test Case | Video Cosine | Audio Cosine | Notes |
+| :--- | :---: | :---: | :--- |
+| T2VA 1-step (`--spark off`, `attn-dense=f16`) | `0.9981` | `0.9999` | `1,195 ms` vs. `3,355 ms` native |
+| Ref2VA + tags 1-step | `0.9926` | `0.9998` | — |
+| Drift-Control dynamic mask 1-step | `0.9881` | `0.9933` | — |
+| Pre- vs. post-`/free` determinism | `1.0000` | `1.0000` | `max_abs = 0.00000` |
+
+- **3-Shot Rollback Continuation (`1184×672`, 2-Pass `8+4`)**: Shot 1 (`124f` -> `-17f` -> `107f`) + Shot 2 C1 (`102f`) + Shot 3 C1 (`102f`, `steps = 0`) = `311f` (`12.96 s`), AV drift `< 0.03 ms`.
+- **Single-GPU 5 s Reference (`1184×672`, `124f`, 2-Pass `8+4`, Turbo LoRA `0.75`)**: ComfyUI native BF16 `227.4 s` E2E (`166.6 s` DiT) vs. Tela `:fold` Dense `201.7 s` / Spark `179.8 s` (Spark vs. Dense: PSNR `40.46 dB`, SSIM `0.9791`; `:fold` incurs INT8 re-quantization softening relative to native BF16).
+
+---
+
+## Hardware Support
+
+| Target | Supported Architectures | Excluded Architectures |
+| :--- | :--- | :--- |
+| Prebuilt `tela.exe` / `tela.dll` | `sm_75`, `sm_86`, `sm_89`, `sm_120` (RTX 20/30/40/50, T4, A5000, A40, L4, L40S) | `sm_70` (V100, lacks INT8 Tensor Cores), `sm_61` (P40), `sm_80` (A100, upstream gate) |
+| `ComfyUI-Tela-H3-Bridge` (`backend = native`) | All ComfyUI-supported CUDA GPUs | None (rollback and archival do not require `tela.exe`) |
+
+---
+
+## Installation
+
+1. Install upstream [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) into `ComfyUI/custom_nodes/`.
+2. Copy `comfyui-bridge/ComfyUI-Tela-H3-Bridge/` into `ComfyUI/custom_nodes/`.
+3. For dual-GPU / Tela execution, extract `tela.exe` from `tela-2gpu-tp-win64-sm75_86_89_120.zip` ([Releases](../../releases)) into:
+   ```text
+   ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
+   ```
+4. Restart ComfyUI and load [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json).
+
+Standalone server invocation (optional):
+```bash
+./tela serve --listen 127.0.0.1:8765 --models /path/to/ComfyUI/models --tp-devices 0,1 --preload-codecs off
+```
+
+---
+
+## Repository Layout
+
+```text
+├── README.md
+├── README_CN.md
+├── LICENSE
+├── .github/workflows/build-binaries.yml
+├── docs/
+│   ├── USAGE_CN.md
+│   └── images/
+├── tela-patch/
+│   ├── LICENSE-BUSL-1.1
+│   ├── NOTICE.md
+│   └── tela_2gpu_tp_eval.patch
+├── comfyui-bridge/ComfyUI-Tela-H3-Bridge/
+│   ├── __init__.py
+│   ├── tela_bridge.py
+│   ├── rollback_17f.py
+│   └── js/h3_rollback_picker.js
+├── examples/director_2pass_tela_rollback17f_workflow.json
+├── scripts/
+└── kaggle/
+```
+
+---
+
+## License
+
+- `tela-patch/` and precompiled binaries: **BUSL-1.1**, derived from [sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`3fe81c80`). See [`tela-patch/LICENSE-BUSL-1.1`](./tela-patch/LICENSE-BUSL-1.1).
+- `comfyui-bridge/`, `examples/`, `scripts/`, `kaggle/`, CI, and documentation: **MIT**. See [`comfyui-bridge/ComfyUI-Tela-H3-Bridge/LICENSE`](./comfyui-bridge/ComfyUI-Tela-H3-Bridge/LICENSE).

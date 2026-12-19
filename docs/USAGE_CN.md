@@ -1,0 +1,68 @@
+# 安装与参数说明
+
+## 1. 部署步骤
+
+1. 将上游原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) 安装至 `ComfyUI/custom_nodes/`。
+2. 将本仓库 `comfyui-bridge/ComfyUI-Tela-H3-Bridge/` 复制至 `ComfyUI/custom_nodes/`。
+3. 若启用 Tela 引擎，从 Releases 下载 `tela-2gpu-tp-win64-sm75_86_89_120.zip`，解压 `tela.exe` 至：
+   ```text
+   ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
+   ```
+   单卡环境仅使用 17 帧无损回退时可不放置 `tela.exe`，在工作流中选择 `backend = native`。
+4. 重启 ComfyUI，导入 [`examples/director_2pass_tela_rollback17f_workflow.json`](../examples/director_2pass_tela_rollback17f_workflow.json)。
+
+如需独立进程或远程节点方式运行，可将二进制放入 `scripts/` 后执行 `双击启动_双卡Tela.bat`，或手动运行：
+```bash
+./tela serve --listen 127.0.0.1:8765 --models /path/to/ComfyUI/models --tp-devices 0,1 --preload-codecs off
+```
+
+---
+
+## 2. 节点参数
+
+### `TelaH3RemoteModelLoader`（Backend Switch）
+
+| 参数 | 可选值 / 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `backend` | `auto` / `tela` / `native` | `tela` 走远程或托管子进程推理并跳过上游 PyTorch UNet 分配；`native` 执行原生链路；`auto` 在本地端口在线时优先使用 Tela，否则回退原生。 |
+| `tela_url` | `http://127.0.0.1:8765` | `tela serve` 服务地址。 |
+| `auto_launch` | `True` | `backend = tela` 且指向本机地址时自动托管 `bin/tela.exe` 生命周期。 |
+| `tp_devices` | `auto` / `0,1` / `0` / `emulate2` | GPU 设备拓扑；`auto` 在多卡环境下默认启用 `0,1`。 |
+| `lora_mode` | `auto` / `branch` / `fold` | `auto` 在双卡 TP 下选择 `:branch`（BF16），单卡下选择 `:fold`。 |
+| `spark` | `auto` / `on` / `off` | Spark 稀疏注意力开关。 |
+| `auto_free_vram` | `True` | 采样结束后调用 `POST /free` 释放引擎侧显存。 |
+
+### `MiniMaxH3Archive17F` / `MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`
+
+| 节点 / 参数 | 说明 |
+| :--- | :--- |
+| `MiniMaxH3Archive17F` | 串联在采样器与 `SaveVideo` 之间，归档单段及多段输出至 `ComfyUI/user/h3_full_latents/`。容量上限默认 `10 GiB`，可通过环境变量 `H3_FULL_LATENT_LIMIT_GB=0` 取消限制。 |
+| `MiniMaxH3Rollback17F.enable` | 设为 `False` 时经 `ExecutionBlocker` 跳过回退计算及下游预览保存。 |
+| `MiniMaxH3Rollback17F.rollback_steps` | 回退步数 `k`（步长 17 帧）。`0` 表示不裁切直接续接且不生成重复预览视频；支持对已裁切缓存继续回退。 |
+| `MiniMaxH3Rollback17F.history_clip` | 默认 `(latest archived shot)` 指向最新归档；可通过节点内历史图库选择任意原片或裁剪缓存，亦可经 `video_path_override` 或外部 `video` 端口输入。 |
+| `MiniMaxH3RollbackContinuePlan.enable` | 控制是否将回退潜空间注入下游 `Segment Plan`。 |
+
+### 跨模式续接约束
+
+在**分辨率**与 **`lowres_scale`** 保持一致的前提下，潜空间缓存支持跨引擎（`tela <-> native`）、跨采样模式（`2-Pass <-> 单采`）及更换底模、LoRA、步数与时长后的无损续接。
+
+---
+
+## 3. 缓存结构与本地 HTTP 接口
+
+- 完整归档：`ComfyUI/user/h3_full_latents/<stream_sha256>.pt`
+- 裁切缓存：`cut_<file_sha256>.pt`、`cut_stream_<stream_sha256>.pt`
+- 裁剪导出目录：`ComfyUI/output/h3_director_cuts/<name>_rb<steps>_<frames>f.mp4`
+- 路由端点（仅监听回环地址并校验路径边界）：`GET /h3-rollback/clips`、`GET /h3-rollback/media`、`POST /h3-rollback/export`、`POST /h3-canvas/rollback`
+
+---
+
+## 4. 故障排查
+
+| 错误 / 现象 | 原因 | 处理方式 |
+| :--- | :--- | :--- |
+| `tela.exe not found` | 未在默认目录找到可执行文件 | 将 `tela.exe` 置于插件 `bin/` 目录或配置环境变量 `TELA_EXE`。 |
+| `No full-latent archive found` | 输入视频未经 `MiniMaxH3Archive17F` 归档或已被有损重编码 | 选择经归档链路生成的原片或导出的无损裁剪视频。 |
+| 缺少 `cudart64_*.dll` | 系统缺少对应主版本 CUDA Runtime | 安装对应版本 CUDA Toolkit，或将运行时 DLL 置于 `tela.exe` 同目录。 |
+| `CUDA error: no kernel image` | 显卡计算能力不在 `sm_75/86/89/120` 范围内 | `sm_70`（V100）/ `sm_61`（P40）/ `sm_80`（A100）需切换 `backend = native`。 |
+| 独立启动器沿用旧配置 | 参数持久化于 `scripts/tela_user_config.json` | 重新执行启动脚本并输入 `r` 重置配置。 |
