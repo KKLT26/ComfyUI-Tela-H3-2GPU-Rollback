@@ -827,7 +827,7 @@ def _ensure_managed_tela_serve(
             cmd += ["--device", resolved_tp]
 
         if spark == "off":
-            cmd += ["--spark", "off", "--quant", "attn-dense=f16"]
+            cmd += ["--spark", "off"]
         elif spark == "on":
             cmd += ["--spark", "on"]
 
