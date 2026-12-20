@@ -71,7 +71,7 @@
         {"name": "active_backend", "type": "STRING", "links": []}
       ],
       "properties": {"Node name for S&R": "TelaH3RemoteModelLoader"},
-      "widgets_values": ["auto", "http://127.0.0.1:8765", true, "auto", "auto", "auto", true, 12.0, 3.0, 600.0]
+      "widgets_values": ["auto", "http://127.0.0.1:8765", true, "auto", "auto", "on", true, 12.0, 3.0, 600.0]
     },
     {
       "id": 2,

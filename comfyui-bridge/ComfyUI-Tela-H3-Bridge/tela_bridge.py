@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import gc
 import http.client
 import json
 import logging
 import os
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -327,7 +329,7 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
         self.sigma_shift_audio = float(sigma_shift_audio)
         self._tela_dummy = nn.Parameter(torch.zeros(1, dtype=self.dtype), requires_grad=False)
         self._tela_client: TelaClient | None = None
-        self._tela_spark: str = "auto"
+        self._tela_spark: str = "on"
         self._cond_cache_key: tuple[Any, ...] | None = None
         self._cond_cache_val: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None)
 
@@ -517,14 +519,27 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             "spark": self._tela_spark,
         }
 
+        if self._tela_client.auto_free_vram and not self._tela_client.is_resident:
+            need_pre_evict = True
+            if torch.cuda.is_available():
+                try:
+                    dev_idx = device.index if (getattr(device, "type", None) == "cuda" and device.index is not None) else torch.cuda.current_device()
+                    free_b, total_b = torch.cuda.mem_get_info(dev_idx)
+                    need_pre_evict = (total_b - free_b) > (2 * (1024 ** 3))
+                except Exception:
+                    need_pre_evict = True
+            if need_pre_evict:
+                _evict_comfy_vram_for_tela(device if getattr(device, "type", None) == "cuda" else None)
+
         t0 = time.perf_counter()
         req_bytes = st_save_bytes(tensors, metadata=metadata)
         resp_bytes = self._tela_client.eval_step(req_bytes)
+        resp_meta = _parse_safetensors_meta(resp_bytes)
         resp = st_load_bytes(resp_bytes)
         wall_ms = (time.perf_counter() - t0) * 1000.0
 
         logger.info(
-            "[TelaBridge] step=%d/%d sigma=%.4f->%.4f shape=%dx%dx%d rows=%d wall=%.1fms",
+            "[TelaBridge] step=%d/%d sigma=%.4f->%.4f shape=%dx%dx%d rows=%d wall=%.1fms (prep=%sms ref=%sms eval=%sms res=%s)",
             step_idx + 1,
             total_steps,
             sigma_v,
@@ -534,6 +549,10 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             lat_w,
             layout.seq_len,
             wall_ms,
+            resp_meta.get("prepare_ms", "?"),
+            resp_meta.get("refiner_ms", "?"),
+            resp_meta.get("eval_ms", "?"),
+            resp_meta.get("resident_blocks", "?"),
         )
 
         v_out = resp["video_out"].unsqueeze(0)[:, :, :orig_t, :orig_h, :orig_w].to(device=device, dtype=video_x.dtype)
@@ -542,6 +561,59 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
         else:
             a_out = torch.zeros_like(audio_x) if audio_x is not None else None
         return [v_out, a_out]
+
+
+def _parse_safetensors_meta(data: bytes) -> dict[str, Any]:
+    try:
+        if len(data) < 10:
+            return {}
+        hdr_len = struct.unpack("<Q", data[:8])[0]
+        if 8 + hdr_len > len(data):
+            return {}
+        hdr = json.loads(data[8 : 8 + hdr_len].decode("utf-8"))
+        meta = hdr.get("__metadata__")
+        return meta if isinstance(meta, dict) else {}
+    except Exception:
+        return {}
+
+
+def _evict_comfy_vram_for_tela(device_to=None, keep_patcher=None) -> None:
+    """Release ComfyUI loaded models, aimdo DynamicVRAM cast buffers, and CUDA cache before tela unparks."""
+    if device_to is None:
+        try:
+            device_to = comfy.model_management.get_torch_device()
+        except Exception:
+            device_to = None
+    keep = [
+        m
+        for m in comfy.model_management.current_loaded_models
+        if (keep_patcher is not None and (m.model is keep_patcher or keep_patcher.is_clone(m.model)))
+        or isinstance(m.model, TelaRemoteModelPatcher)
+    ]
+    fn = _ORIG_FREE_MEMORY or comfy.model_management.free_memory
+    if device_to is not None and getattr(device_to, "type", None) == "cuda":
+        fn(1 << 40, device_to, keep_loaded=keep)
+    else:
+        comfy.model_management.unload_all_models()
+    reset_fn = getattr(comfy.model_management, "reset_cast_buffers", None)
+    if callable(reset_fn):
+        try:
+            reset_fn()
+        except Exception as exc:
+            logger.debug("[TelaBridge] reset_cast_buffers skipped: %s", exc)
+    gc.collect()
+    comfy.model_management.soft_empty_cache()
+    if torch.cuda.is_available():
+        try:
+            dev_idx = device_to.index if (device_to is not None and getattr(device_to, "type", None) == "cuda" and device_to.index is not None) else torch.cuda.current_device()
+            free_b, total_b = torch.cuda.mem_get_info(dev_idx)
+            logger.info(
+                "[TelaBridge] Evicted ComfyUI VRAM/aimdo buffers before Tela eval: free=%d/%d MiB",
+                int(free_b // (1024 * 1024)),
+                int(total_b // (1024 * 1024)),
+            )
+        except Exception:
+            pass
 
 
 class TelaRemoteModelPatcher(comfy.model_patcher.ModelPatcher):
@@ -564,14 +636,7 @@ class TelaRemoteModelPatcher(comfy.model_patcher.ModelPatcher):
                 except Exception:
                     need_evict = True
             if need_evict:
-                keep = [
-                    m
-                    for m in comfy.model_management.current_loaded_models
-                    if m.model is self or self.is_clone(m.model)
-                ]
-                fn = _ORIG_FREE_MEMORY or comfy.model_management.free_memory
-                fn(1 << 40, device_to, keep_loaded=keep)
-                comfy.model_management.soft_empty_cache()
+                _evict_comfy_vram_for_tela(device_to, keep_patcher=self)
         return super().partially_load(device_to, extra_memory, force_patch_weights=force_patch_weights)
 
     def detach(self, unpatch_all=True):
@@ -884,9 +949,8 @@ def _ensure_managed_tela_serve(
                 "(it will NOT be loaded into PyTorch RAM/VRAM when backend='tela')."
             )
 
-        # Free ComfyUI VRAM so tela serve loads 50/50 blocks cleanly on GPU 0
-        comfy.model_management.unload_all_models()
-        comfy.model_management.soft_empty_cache()
+        # Free ComfyUI VRAM + aimdo cast buffers so tela serve loads 50/50 blocks cleanly on GPU 0
+        _evict_comfy_vram_for_tela()
 
         listen = f"{host}:{port}"
         cmd = [
@@ -1005,7 +1069,13 @@ class TelaH3RemoteModelLoader:
                         "tooltip": "LoRA mode for auto-launched tela serve: auto (branch on 2-GPU TP, fold on 1-GPU), branch (BF16 bypass), fold (fused INT8, lower VRAM).",
                     },
                 ),
-                "spark": (["auto", "on", "off"], {"default": "auto"}),
+                "spark": (
+                    ["on", "auto", "off"],
+                    {
+                        "default": "on",
+                        "tooltip": "Spark sparse attention: on (default, ~1.5x-1.8x faster attention across all checkpoints), auto (follow tela preset; dense on non-default checkpoints), off (pure dense mma_int8).",
+                    },
+                ),
                 "auto_free_vram": ("BOOLEAN", {"default": True}),
                 "sigma_shift_video": ("FLOAT", {"default": 12.0, "min": 0.1, "max": 30.0, "step": 0.5}),
                 "sigma_shift_audio": ("FLOAT", {"default": 3.0, "min": 0.1, "max": 30.0, "step": 0.5}),
@@ -1033,7 +1103,7 @@ class TelaH3RemoteModelLoader:
         auto_launch: bool = True,
         tp_devices: str = "auto",
         lora_mode: str = "auto",
-        spark: str = "auto",
+        spark: str = "on",
         auto_free_vram: bool = True,
         sigma_shift_video: float = 12.0,
         sigma_shift_audio: float = 3.0,
@@ -1056,7 +1126,7 @@ class TelaH3RemoteModelLoader:
         auto_launch: bool = True,
         tp_devices: str = "auto",
         lora_mode: str = "auto",
-        spark: str = "auto",
+        spark: str = "on",
         auto_free_vram: bool = True,
         sigma_shift_video: float = 12.0,
         sigma_shift_audio: float = 3.0,
@@ -1084,7 +1154,7 @@ class TelaH3RemoteModelLoader:
         auto_launch: bool = True,
         tp_devices: str = "auto",
         lora_mode: str = "auto",
-        spark: str = "auto",
+        spark: str = "on",
         auto_free_vram: bool = True,
         sigma_shift_video: float = 12.0,
         sigma_shift_audio: float = 3.0,

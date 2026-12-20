@@ -101,7 +101,7 @@ if (Test-Path $configPath) {
         Write-Host "  底模     : $($cfg.Checkpoint)"
         Write-Host "  LoRA     : $(if ($cfg.Lora) { $cfg.Lora } else { '(无)' })"
         Write-Host "  并行模式 : $(if ($cfg.Emulate2) { '单卡模拟双卡 (--tp-emulate 2)' } elseif ($cfg.TpDevices) { "双卡 TP (--tp-devices $($cfg.TpDevices))" } else { '单卡' })"
-        Write-Host "  注意力   : $(if ($cfg.Spark) { 'Spark 稀疏加速' } else { '无损 Dense (推荐)' })"
+        Write-Host "  注意力   : $(if ($cfg.Spark) { 'Spark 稀疏加速 (推荐)' } else { '无损 Dense (mma_int8)' })"
         $reuse = (Read-Host "直接按 [回车] 沿用上次配置，输入 r 回车重新选择").Trim().ToLower()
         if ($reuse -eq "r") { $cfg = $null }
     } catch { $cfg = $null }
@@ -179,8 +179,8 @@ if (-not $cfg) {
         }
     }
 
-    $spAns = (Read-Host "注意力模式 [1=无损 Dense(推荐) / 2=Spark 稀疏加速]，回车默认 1").Trim()
-    $useSpark = ($spAns -eq "2")
+    $spAns = (Read-Host "注意力模式 [1=Spark 稀疏加速(推荐) / 2=无损 Dense]，回车默认 1").Trim()
+    $useSpark = ($spAns -ne "2")
 
     $cfg = [PSCustomObject]@{
         TelaExe    = $telaExe
