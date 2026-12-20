@@ -841,7 +841,7 @@ def _ensure_managed_tela_serve(
         elif explicit_mode in ("branch", "fold"):
             mode = explicit_mode
         else:
-            mode = "branch"
+            mode = "branch" if is_tp2 else "fold"
         resolved_lora = folder_paths.get_full_path("loras", lname) or lname
         lora_specs.append(f"{resolved_lora}:{strength:g}:{mode}")
 
@@ -999,10 +999,10 @@ class TelaH3RemoteModelLoader:
                     },
                 ),
                 "lora_mode": (
-                    ["branch", "fold", "auto"],
+                    ["auto", "branch", "fold"],
                     {
-                        "default": "branch",
-                        "tooltip": "LoRA mode for auto-launched tela serve: branch (default, BF16 bypass, zero private RAM shadow on /free), fold (fused INT8, lower VRAM), auto (resolves to branch).",
+                        "default": "auto",
+                        "tooltip": "LoRA mode for auto-launched tela serve: auto (branch on 2-GPU TP, fold on 1-GPU), branch (BF16 bypass), fold (fused INT8, lower VRAM).",
                     },
                 ),
                 "spark": (["auto", "on", "off"], {"default": "auto"}),
