@@ -55,7 +55,7 @@
       "inputs": [{"name": "model", "type": "MODEL", "link": 16}],
       "outputs": [{"name": "MODEL", "type": "MODEL", "links": [17]}],
       "properties": {"cnr_id": "comfy-core", "Node name for S&R": "BlockSparseAttention"},
-      "widgets_values": ["sol-attn", 1.3, 0.2, 1.0, "", 12288, 256, "exact_kv_and_rows", true]
+      "widgets_values": ["spark-attn", 20.0, 0.2, 1.0, "", 12288, 256, "exact_kv_and_rows", true]
     },
     {
       "id": 1,
@@ -296,7 +296,7 @@
   ],
   "config": {},
   "extra": {
-    "notes": "Native chain (UNETLoader -> Turbo LoRA [enabled by default; bypass for pre-fused base] -> ModelAttentionBackend[comfy kitchen] -> BlockSparseAttention[sol-attn, tau=1.3]) connects lazily into TelaH3RemoteModelLoader (`backend=auto`): skipped completely (0 VRAM) when Tela is online, executed at full native speed when offline or `native`."
+    "notes": "Native chain (UNETLoader -> Turbo LoRA [enabled by default; bypass for pre-fused base] -> ModelAttentionBackend[comfy kitchen] -> BlockSparseAttention[spark-attn, keep_percent=20.0]) connects lazily into TelaH3RemoteModelLoader (`backend=auto`): skipped completely (0 VRAM) when Tela is online, executed at full native speed when offline or `native`."
   },
   "version": 0.4
 }
