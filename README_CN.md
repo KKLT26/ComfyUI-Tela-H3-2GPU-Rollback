@@ -56,7 +56,7 @@ tela serve --tp-devices 0,1 --preload-codecs off
 - **启用方式**：支持 `--tp-devices 0,1`、`TELA_TP_DEVICES=0,1` 与 `TELA_TP_EMULATE=2`（覆盖 CLI、HTTP 服务及 C API）。
 
 ### ComfyUI 桥接与无损回退插件（`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`）
-- **惰性后端调度（`TelaH3RemoteModelLoader`）**：支持 `auto` / `tela` / `native` 切换。在 `tela` 模式下通过 ComfyUI Lazy Input 跳过上游 PyTorch UNet 分配（`0 VRAM`），自动解析上游 `UNETLoader` 与启用中的 `LoraLoaderModelOnly`，托管后台 `bin/tela.exe` 子进程（`CREATE_NO_WINDOW`），并在推理间隔调用 `/free` 释放显存。
+- **惰性后端调度（`TelaH3RemoteModelLoader`）**：支持 `auto` / `tela` / `native` 切换。在默认 `auto` 模式下，只要本地服务在线或已放置 `bin/tela.exe`（且 `auto_launch=True`），即通过 ComfyUI Lazy Input 跳过上游 PyTorch UNet 分配（`0 VRAM`），自动解析上游 `UNETLoader` 与启用中的 `LoraLoaderModelOnly`，无窗口托管后台 `bin/tela.exe` 子进程，推理前自动清理 ComfyUI `comfy-aimdo` 显存缓冲，并在推理间隔调用 `/free` 释放显存；未放置 `tela.exe` 时零报错自动回退至原生 `spark-attn` 链路。
 - **全量潜空间归档（`MiniMaxH3Archive17F`）**：将单段与多段合并输出的视频、音频及 SelfLift 潜空间持久化至 `ComfyUI/user/h3_full_latents/`（`h3_multi_seg_v1`）。
 - **17 帧无损回退（`MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`）**：
   - 按 `17 × k` 帧边界直接裁切归档潜空间，绕过 VAE 重编码，直接注入 `MiniMaxH3TimelinePlanner`（`Segment Plan`）。

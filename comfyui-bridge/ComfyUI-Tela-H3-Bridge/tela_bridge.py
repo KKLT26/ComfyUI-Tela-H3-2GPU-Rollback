@@ -696,6 +696,19 @@ def _find_tela_binary() -> Path | None:
     return None
 
 
+def _can_auto_launch_tela(tela_url: str, auto_launch: bool) -> bool:
+    """Return True if `tela_url` points to localhost and a local `tela` binary is installed."""
+    if not auto_launch:
+        return False
+    parsed = urllib.parse.urlparse(tela_url.rstrip("/"))
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    return _find_tela_binary() is not None
+
+
 def _build_tela_child_env(exe_path: Path) -> dict[str, str]:
     env = os.environ.copy()
     extra_dirs: list[str] = [str(exe_path.parent)]
@@ -1033,7 +1046,8 @@ class TelaH3RemoteModelLoader:
     - `tela`: Uses `tela serve` (1-GPU or 2-GPU TP); if not running and `auto_launch=True`, silently launches
       `bin/tela.exe` in the background inheriting the checkpoint & LoRAs from wired `native_model` (0 PyTorch VRAM).
     - `native`: Always passes through wired `native_model` (local ComfyUI UNet/LoRA/CK/Sparse); never touches Tela.
-    - `auto`: Uses `tela serve` when already online (skipping `native_model`), otherwise falls back lazily to `native_model`.
+    - `auto`: Uses `tela serve` when already online OR when `auto_launch=True` and `bin/tela.exe` is installed on
+      localhost (skipping `native_model`); otherwise falls back lazily to `native_model` with zero errors.
     """
 
     @classmethod
@@ -1044,7 +1058,7 @@ class TelaH3RemoteModelLoader:
                     ["auto", "tela", "native"],
                     {
                         "default": "auto",
-                        "tooltip": "auto: use tela serve if already running, else lazy native; tela: use Tela (auto-launching bin/tela.exe in background if needed); native: always use local ComfyUI UNet.",
+                        "tooltip": "auto: use tela serve if online or if bin/tela.exe is installed (auto-launching in background), else fall back lazily to native ComfyUI; tela: force Tela; native: always use local ComfyUI UNet.",
                     },
                 ),
                 "tela_url": ("STRING", {"default": "http://127.0.0.1:8765"}),
@@ -1052,7 +1066,7 @@ class TelaH3RemoteModelLoader:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "When backend='tela' and tela serve is not running, silently launch bin/tela.exe in background (no console window), inheriting checkpoint & active LoRAs from wired native_model.",
+                        "tooltip": "When backend is 'auto' or 'tela' and tela serve is not running locally, silently launch bin/tela.exe in background (no console window), inheriting checkpoint & active LoRAs from wired native_model.",
                     },
                 ),
                 "tp_devices": (
@@ -1114,7 +1128,10 @@ class TelaH3RemoteModelLoader:
     ):
         ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
         if backend == "auto":
-            return (backend, tela_url, _is_tela_ready(tela_url, timeout_s=0.6), spark, auto_free_vram)
+            use_tela = _is_tela_ready(tela_url, timeout_s=0.6) or _can_auto_launch_tela(tela_url, auto_launch)
+            if use_tela:
+                return (backend, tela_url, True, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras))
+            return (backend, tela_url, False, auto_launch, sigma_shift_video, sigma_shift_audio)
         if backend == "tela":
             return (backend, tela_url, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras))
         return (backend, sigma_shift_video, sigma_shift_audio)
@@ -1143,7 +1160,8 @@ class TelaH3RemoteModelLoader:
         if backend == "native":
             return ["native_model"] if (native_model is None and has_native_link) else []
         if backend == "auto":
-            if not _is_tela_ready(tela_url, timeout_s=0.6):
+            use_tela = _is_tela_ready(tela_url, timeout_s=0.6) or _can_auto_launch_tela(tela_url, auto_launch)
+            if not use_tela:
                 return ["native_model"] if (native_model is None and has_native_link) else []
         return []
 
@@ -1169,7 +1187,12 @@ class TelaH3RemoteModelLoader:
         except Exception:
             pass
 
-        use_native = backend == "native" or (backend == "auto" and not _is_tela_ready(tela_url, timeout_s=0.6))
+        if backend == "native":
+            use_native = True
+        elif backend == "auto":
+            use_native = not (_is_tela_ready(tela_url, timeout_s=0.6) or _can_auto_launch_tela(tela_url, auto_launch))
+        else:
+            use_native = False
         if use_native:
             if backend == "native":
                 with _MANAGED_SERVERS_LOCK:

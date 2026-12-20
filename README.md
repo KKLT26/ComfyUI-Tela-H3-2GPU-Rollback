@@ -56,7 +56,7 @@ tela serve --tp-devices 0,1 --preload-codecs off
 - **Activation**: `--tp-devices 0,1`, `TELA_TP_DEVICES=0,1`, and `TELA_TP_EMULATE=2` (CLI, HTTP server, and C API).
 
 ### ComfyUI Bridge & Rollback Nodes (`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`)
-- **Lazy Backend Dispatch (`TelaH3RemoteModelLoader`)**: Switches among `auto`, `tela`, and `native`. Under `tela`, ComfyUI lazy input evaluation skips upstream PyTorch UNet allocation (`0 VRAM`), reads upstream `UNETLoader` / active `LoraLoaderModelOnly` metadata, manages a background `bin/tela.exe` subprocess (`CREATE_NO_WINDOW`), and calls `/free` between runs.
+- **Lazy Backend Dispatch (`TelaH3RemoteModelLoader`)**: Switches among `auto`, `tela`, and `native`. Under `auto` (default), if `tela serve` is online or `bin/tela.exe` is installed with `auto_launch=True`, ComfyUI lazy evaluation skips upstream PyTorch UNet allocation (`0 VRAM`), inherits upstream `UNETLoader` / active `LoraLoaderModelOnly` metadata, manages a background `bin/tela.exe` subprocess (`CREATE_NO_WINDOW`), flushes ComfyUI `comfy-aimdo` cast buffers before eval, and calls `/free` between runs; if no `tela` binary is present, it falls back cleanly to the native ComfyUI `spark-attn` chain.
 - **Latent Archival (`MiniMaxH3Archive17F`)**: Persists full video/audio/SelfLift latents to `ComfyUI/user/h3_full_latents/` for both single-segment and multi-segment TimelineDirector outputs (`h3_multi_seg_v1`).
 - **17-Frame Lossless Rollback (`MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`)**:
   - Slices archived latents at `17 × k` frame boundaries without VAE re-encoding; injects directly into `MiniMaxH3TimelinePlanner` (`Segment Plan`).

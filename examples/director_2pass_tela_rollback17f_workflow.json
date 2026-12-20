@@ -234,7 +234,7 @@
       "inputs": [{"name": "video", "type": "VIDEO", "link": 12}],
       "outputs": [],
       "properties": {"cnr_id": "comfy-core", "Node name for S&R": "SaveVideo"},
-      "widgets_values": ["h3_director_tela/shot", "mp4", "h264"]
+      "widgets_values": ["h3_director_tela/shot", "mp4", "h264", "auto", "auto"]
     },
     {
       "id": 13,
@@ -264,7 +264,7 @@
       "inputs": [{"name": "video", "type": "VIDEO", "link": 14}],
       "outputs": [],
       "properties": {"cnr_id": "comfy-core", "Node name for S&R": "SaveVideo"},
-      "widgets_values": ["h3_director_tela/shot_rollback", "mp4", "h264"]
+      "widgets_values": ["h3_director_tela/shot_rollback", "mp4", "h264", "auto", "auto"]
     }
   ],
   "links": [
@@ -296,7 +296,7 @@
   ],
   "config": {},
   "extra": {
-    "notes": "Native chain (UNETLoader -> Turbo LoRA [enabled by default; bypass for pre-fused base] -> ModelAttentionBackend[comfy kitchen] -> BlockSparseAttention[spark-attn, keep_percent=20.0]) connects lazily into TelaH3RemoteModelLoader (`backend=auto`): skipped completely (0 VRAM) when Tela is online, executed at full native speed when offline or `native`."
+    "notes": "Native chain (UNETLoader -> Turbo LoRA [enabled by default; bypass for pre-fused base] -> ModelAttentionBackend[comfy kitchen] -> BlockSparseAttention[spark-attn, keep_percent=20.0; requires ComfyUI v0.49+ & comfy-kitchen 0.2.44+]) connects lazily into TelaH3RemoteModelLoader (`backend=auto`): auto-launches bin/tela.exe with 0 PyTorch VRAM when installed (or connects if already running), and falls back cleanly to native ComfyUI when no tela binary is present or `backend=native`."
   },
   "version": 0.4
 }

@@ -24,9 +24,9 @@
 
 | 参数 | 可选值 / 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `backend` | `auto` / `tela` / `native` | `tela` 走远程或托管子进程推理并跳过上游 PyTorch UNet 分配；`native` 执行原生链路；`auto` 在本地端口在线时优先使用 Tela，否则回退原生。 |
+| `backend` | `auto` / `tela` / `native` | `auto`（默认）：本地服务在线或已放置 `bin/tela.exe`（且 `auto_launch=True`）时自动拉起 Tela 并跳过上游 PyTorch UNet 分配；未放置 `tela.exe` 时零报错自动回退原生链路（`spark-attn`，需 ComfyUI `v0.49.0+` 与 `comfy-kitchen 0.2.44+`；旧版可切 `sol-attn` 或旁路该节点）。`tela` 强制走 Tela；`native` 强制走原生并停掉托管进程。 |
 | `tela_url` | `http://127.0.0.1:8765` | `tela serve` 服务地址。 |
-| `auto_launch` | `True` | `backend = tela` 且指向本机地址时自动托管 `bin/tela.exe` 生命周期。 |
+| `auto_launch` | `True` | `backend` 为 `auto` 或 `tela` 且指向本机地址时，自动在后台无窗口托管 `bin/tela.exe` 生命周期。 |
 | `tp_devices` | `auto` / `0,1` / `0` / `emulate2` | GPU 设备拓扑；`auto` 在多卡环境下默认启用 `0,1`。 |
 | `lora_mode` | `auto` / `branch` / `fold` | 默认 `auto`：双卡 TP 下自动使用 `branch`（BF16 旁路），单卡下自动使用 `fold`（INT8 折叠省显存）；也可手动指定。 |
 | `spark` | `on` / `auto` / `off` | Spark 稀疏注意力开关，默认 `on`（所有底模均启用 Spark，Pass 2 单步提速约 `1.6x–1.8x`）；`auto` 遵循 `tela` 预设（非官方默认底模回退 Dense）；`off` 强制纯 Dense（`mma_int8`）。 |
