@@ -2,7 +2,7 @@
 
 [中文文档](./README_CN.md) · [Usage Guide (ZH)](./docs/USAGE_CN.md) · [Kaggle 2× T4 Evaluation](./kaggle/README.md)
 
-Zero-NCCL 2-GPU Megatron tensor parallelism for [sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.24`, `sm_75 / 86 / 89 / 120`) and a standalone ComfyUI bridge (`ComfyUI-Tela-H3-Bridge`) supporting pure-latent DiT execution (`POST /v1/h3/eval`), 17-frame lossless latent rollback, and multi-segment continuation for [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
+Zero-NCCL 2-GPU Megatron tensor parallelism for [sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.24`, `sm_75 / 86 / 89 / 120`) and a standalone ComfyUI bridge (`ComfyUI-Tela-H3-Bridge`) supporting pure-latent DiT execution (`POST /v1/h3/eval`), 17-frame latent rollback (bypassing VAE re-encoding), and multi-segment continuation for [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
 
 ---
 
@@ -58,8 +58,8 @@ tela serve --tp-devices 0,1 --preload-codecs off
 ### ComfyUI Bridge & Rollback Nodes (`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`)
 - **Lazy Backend Dispatch (`TelaH3RemoteModelLoader`)**: Switches among `auto`, `tela`, and `native`. Under `auto` (default), if `tela serve` is online or `bin/tela.exe` is installed with `auto_launch=True`, ComfyUI lazy evaluation skips upstream PyTorch UNet allocation (`0 VRAM`), inherits upstream `UNETLoader` / active `LoraLoaderModelOnly` metadata, manages a background `bin/tela.exe` subprocess (`CREATE_NO_WINDOW`), flushes ComfyUI `comfy-aimdo` cast buffers before eval, and calls `/free` between runs; if no `tela` binary is present, it falls back cleanly to the native ComfyUI `spark-attn` chain.
 - **Latent Archival (`MiniMaxH3Archive17F`)**: Persists full video/audio/SelfLift latents to `ComfyUI/user/h3_full_latents/` for both single-segment and multi-segment TimelineDirector outputs (`h3_multi_seg_v1`).
-- **17-Frame Lossless Rollback (`MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`)**:
-  - Slices archived latents at `17 × k` frame boundaries without VAE re-encoding; injects directly into `MiniMaxH3TimelinePlanner` (`Segment Plan`).
+- **17-Frame Latent Rollback (`MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`)**:
+  - Slices archived latents at `17 × k` frame boundaries while bypassing VAE re-encoding; injects directly into `MiniMaxH3TimelinePlanner` (`Segment Plan`).
   - Engine-agnostic: supports continuation across `tela <-> native` and `2-Pass <-> Single-Pass` provided spatial resolution and `lowres_scale` remain fixed.
   - Uses `ExecutionBlocker` to bypass downstream preview `SaveVideo` when `enable = False` or `rollback_steps = 0`.
   - Matches clips by H.264 packet-stream SHA-256 (`cut_stream_`) across renames and remuxing, and exports frame-accurate trimmed MP4 files to `ComfyUI/output/h3_director_cuts/`.
@@ -89,11 +89,17 @@ tela serve --tp-devices 0,1 --preload-codecs off
 | Pre- vs. post-`/free` determinism | `1.0000` | `1.0000` | `max_abs = 0.00000` |
 
 - **3-Shot Rollback Continuation (`1184×672`, 2-Pass `8+4`)**: Shot 1 (`124f` -> `-17f` -> `107f`) + Shot 2 C1 (`102f`) + Shot 3 C1 (`102f`, `steps = 0`) = `311f` (`12.96 s`), AV drift `< 0.03 ms`.
+- **Single-GPU 10 s Cold-Start Reference (`RTX 2080 Ti 22 GB`, `1184×672`, `243f`, 2-Pass `8+4`, Turbo LoRA `0.75`)**:
+  - ComfyUI `v0.46.2` native (Dense): `7m 55s` (`475 s`) DiT, `12m 06s` cold E2E
+  - ComfyUI `v0.49.0` native (`spark-attn`): `6m 29s` (`389 s`) DiT (`-18%` vs. Dense)
+  - Tela bridge (`:fold` + `spark = on` + `auto_free_vram`): `5m 19s` (`319 s`) DiT (`1.49×` faster sampling), `7m 07s` cold E2E (`1.70×` faster E2E)
 - **Single-GPU 5 s Reference (`1184×672`, `124f`, 2-Pass `8+4`, Turbo LoRA `0.75`)**: ComfyUI native BF16 `227.4 s` E2E (`166.6 s` DiT) vs. Tela `:fold` Dense `201.7 s` / Spark `179.8 s` (Spark vs. Dense: PSNR `40.46 dB`, SSIM `0.9791`; `:fold` incurs INT8 re-quantization softening relative to native BF16).
 
 ---
 
 ## Hardware Support
+
+> **Dual-GPU Recommendation**: Two **matching GPU models** (same VRAM and compute speed) are recommended to avoid per-layer tensor-parallel synchronization bottlenecks.
 
 | Target | Supported Architectures | Excluded Architectures |
 | :--- | :--- | :--- |

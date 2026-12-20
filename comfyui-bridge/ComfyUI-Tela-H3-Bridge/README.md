@@ -1,6 +1,6 @@
 # ComfyUI-Tela-H3-Bridge
 
-Standalone MIT ComfyUI plugin providing pure-latent MiniMax H3 DiT execution (`POST /v1/h3/eval`) for 1-GPU / 2-GPU Zero-NCCL `tela serve`, along with 17-frame lossless latent rollback and multi-segment continuation for unmodified [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
+Standalone MIT ComfyUI plugin providing pure-latent MiniMax H3 DiT execution (`POST /v1/h3/eval`) for 1-GPU / 2-GPU Zero-NCCL `tela serve`, along with 17-frame latent rollback (bypassing VAE re-encoding) and multi-segment continuation for unmodified [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
 
 ## Nodes
 

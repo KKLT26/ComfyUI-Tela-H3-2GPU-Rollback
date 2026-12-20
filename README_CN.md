@@ -2,7 +2,7 @@
 
 [English README](./README.md) · [安装与参数文档](./docs/USAGE_CN.md) · [Kaggle 2× T4 评测](./kaggle/README.md)
 
-基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela)（`v0.5.24`，`sm_75 / 86 / 89 / 120`）的零 NCCL 双卡 Megatron 张量并行（TP）补丁与预编译包，配合独立 ComfyUI 插件 `ComfyUI-Tela-H3-Bridge`，为原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) 提供纯潜空间 DiT 推理桥接（`POST /v1/h3/eval`）、17 帧无损潜空间回退与多段连续续接能力。
+基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela)（`v0.5.24`，`sm_75 / 86 / 89 / 120`）的零 NCCL 双卡 Megatron 张量并行（TP）补丁与预编译包，配合独立 ComfyUI 插件 `ComfyUI-Tela-H3-Bridge`，为原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector)（H3 导演台，作者：拉拉拉的小黄瓜）提供纯潜空间 DiT 推理桥接（`POST /v1/h3/eval`）、17 帧潜空间回退（跳过 VAE 二次编码）与多段连续续接能力。
 
 ---
 
@@ -55,11 +55,11 @@ tela serve --tp-devices 0,1 --preload-codecs off
 - **纯潜空间单步接口（`POST /v1/h3/eval`）**：配合 `--preload-codecs off`，仅在引擎侧分配 DiT 权重，支持单卡 CUDA Graph 与双卡 TP、Drift-Control 逐行时间步（`video_rows_t` / `audio_rows_t`）、PDD 与 HorizonBasis，Qwen3-VL 与 VAE 仍由 ComfyUI 管理。
 - **启用方式**：支持 `--tp-devices 0,1`、`TELA_TP_DEVICES=0,1` 与 `TELA_TP_EMULATE=2`（覆盖 CLI、HTTP 服务及 C API）。
 
-### ComfyUI 桥接与无损回退插件（`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`）
+### ComfyUI 桥接与 17 帧潜空间回退插件（`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`）
 - **惰性后端调度（`TelaH3RemoteModelLoader`）**：支持 `auto` / `tela` / `native` 切换。在默认 `auto` 模式下，只要本地服务在线或已放置 `bin/tela.exe`（且 `auto_launch=True`），即通过 ComfyUI Lazy Input 跳过上游 PyTorch UNet 分配（`0 VRAM`），自动解析上游 `UNETLoader` 与启用中的 `LoraLoaderModelOnly`，无窗口托管后台 `bin/tela.exe` 子进程，推理前自动清理 ComfyUI `comfy-aimdo` 显存缓冲，并在推理间隔调用 `/free` 释放显存；未放置 `tela.exe` 时零报错自动回退至原生 `spark-attn` 链路。
 - **全量潜空间归档（`MiniMaxH3Archive17F`）**：将单段与多段合并输出的视频、音频及 SelfLift 潜空间持久化至 `ComfyUI/user/h3_full_latents/`（`h3_multi_seg_v1`）。
-- **17 帧无损回退（`MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`）**：
-  - 按 `17 × k` 帧边界直接裁切归档潜空间，绕过 VAE 重编码，直接注入 `MiniMaxH3TimelinePlanner`（`Segment Plan`）。
+- **17 帧潜空间回退（`MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`）**：
+  - 按 `17 × k` 帧边界直接裁切归档潜空间，跳过 VAE 二次编码，直接注入 `MiniMaxH3TimelinePlanner`（`Segment Plan`）。
   - 与推理引擎解耦：在分辨率与 `lowres_scale` 保持一致的条件下，支持 `tela <-> native` 与 `2-Pass <-> 单采` 跨模式续接。
   - 当 `enable = False` 或 `rollback_steps = 0` 时，通过 `ExecutionBlocker` 跳过下游预览保存，避免重复落盘。
   - 基于 H.264 裸流 SHA-256（`cut_stream_`）关联历史缓存，改名或重封装后仍可匹配，并支持将帧精确裁剪后的 MP4 导出至 `ComfyUI/output/h3_director_cuts/`。
@@ -89,11 +89,17 @@ tela serve --tp-devices 0,1 --preload-codecs off
 | `/free` 显存释放前后一致性 | `1.0000` | `1.0000` | `max_abs = 0.00000` |
 
 - **三镜连续续接（`1184×672`, 2-Pass `8+4`）**：第 1 镜（`124f` -> `-17f` -> `107f`）+ 第 2 镜 C1（`102f`）+ 第 3 镜 C1（`102f`, `steps = 0`）= `311f`（`12.96 s`），音画偏移 `< 0.03 ms`。
+- **单卡 10 s 冷启动参考（`RTX 2080 Ti 22 GB`, `1184×672`, `243f`, 2-Pass `8+4`, Turbo LoRA `0.75`）**：
+  - 旧版 ComfyUI `v0.46.2` 原生（Dense）：DiT 采样 `7m 55s`（`475 s`），冷启动总计 `12m 06s`
+  - 新版 ComfyUI `v0.49.0` 原生（`spark-attn`）：DiT 采样 `6m 29s`（`389 s`，比 Dense 快 `18%`）
+  - 本插件 Tela 节点（`:fold` + `spark = on` + 自动清显存）：DiT 采样 `5m 19s`（`319 s`，采样快 `1.49×`），冷启动总计 `7m 07s`（总计快 `1.70×`）
 - **单卡 5 s 参考（`1184×672`, `124f`, 2-Pass `8+4`, Turbo LoRA `0.75`）**：ComfyUI 原生 BF16 端到端 `227.4 s`（DiT `166.6 s`）；Tela `:fold` Dense `201.7 s` / Spark `179.8 s`（Spark 对比 Dense：PSNR `40.46 dB`，SSIM `0.9791`；`:fold` 存在 INT8 重定量化导致的细节软化）。
 
 ---
 
 ## 硬件支持矩阵
+
+> **双卡搭配建议**：建议使用**两张同型号显卡**（显存与算力一致），避免张量并行在每层同步时出现木桶效应。
 
 | 目标组件 | 支持架构 | 不支持架构 |
 | :--- | :--- | :--- |

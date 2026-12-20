@@ -2,13 +2,13 @@
 
 ## 1. 部署步骤
 
-1. 将上游原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) 安装至 `ComfyUI/custom_nodes/`。
+1. 将上游原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector)（H3 导演台，作者：拉拉拉的小黄瓜）安装至 `ComfyUI/custom_nodes/`。
 2. 将本仓库 `comfyui-bridge/ComfyUI-Tela-H3-Bridge/` 复制至 `ComfyUI/custom_nodes/`。
 3. 若启用 Tela 引擎，从 Releases 下载 `tela-2gpu-tp-win64-sm75_86_89_120.zip`，解压 `tela.exe` 至：
    ```text
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
-   单卡环境仅使用 17 帧无损回退时可不放置 `tela.exe`，在工作流中选择 `backend = native`。
+   若暂不放置 `tela.exe`，工作流默认 `backend = auto` 也会零报错自动回退原生 `spark-attn` 链路运行（或手动切到 `backend = native`）。双卡并行建议使用**两张同型号显卡**以避免木桶效应。
 4. 重启 ComfyUI，导入 [`examples/director_2pass_tela_rollback17f_workflow.json`](../examples/director_2pass_tela_rollback17f_workflow.json)。
 
 如需独立进程或远程节点方式运行，可将二进制放入 `scripts/` 后执行 `双击启动_双卡Tela.bat`，或手动运行：
@@ -44,7 +44,7 @@
 
 ### 跨模式续接约束
 
-在**分辨率**与 **`lowres_scale`** 保持一致的前提下，潜空间缓存支持跨引擎（`tela <-> native`）、跨采样模式（`2-Pass <-> 单采`）及更换底模、LoRA、步数与时长后的无损续接。
+在**分辨率**与 **`lowres_scale`** 保持一致的前提下，潜空间缓存支持跨引擎（`tela <-> native`）、跨采样模式（`2-Pass <-> 单采`）及更换底模、LoRA、步数与时长后的直接续接（跳过 VAE 二次编码）。
 
 ---
 
@@ -62,7 +62,7 @@
 | 错误 / 现象 | 原因 | 处理方式 |
 | :--- | :--- | :--- |
 | `tela.exe not found` | 未在默认目录找到可执行文件 | 将 `tela.exe` 置于插件 `bin/` 目录或配置环境变量 `TELA_EXE`。 |
-| `No full-latent archive found` | 输入视频未经 `MiniMaxH3Archive17F` 归档或已被有损重编码 | 选择经归档链路生成的原片或导出的无损裁剪视频。 |
+| `No full-latent archive found` | 输入视频未经 `MiniMaxH3Archive17F` 归档或已被重新编码 | 选择经归档链路生成的原片或由节点导出的裁剪视频。 |
 | 缺少 `cudart64_*.dll` | 系统缺少对应主版本 CUDA Runtime | 安装对应版本 CUDA Toolkit，或将运行时 DLL 置于 `tela.exe` 同目录。 |
 | `CUDA error: no kernel image` | 显卡计算能力不在 `sm_75/86/89/120` 范围内 | `sm_70`（V100）/ `sm_61`（P40）/ `sm_80`（A100）需切换 `backend = native`。 |
 | 独立启动器沿用旧配置 | 参数持久化于 `scripts/tela_user_config.json` | 重新执行启动脚本并输入 `r` 重置配置。 |
