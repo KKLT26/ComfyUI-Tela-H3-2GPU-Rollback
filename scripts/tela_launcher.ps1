@@ -239,7 +239,33 @@ if ($cfg.Emulate2) {
 if ($cfg.Spark) {
     $argsList += @("--spark", "on")
 } else {
-    $argsList += @("--spark", "off", "--quant", "attn-dense=f16")
+    $argsList += @("--spark", "off")
+}
+
+# Protect <=64 GiB hosts from dual-process RAM paging alongside ComfyUI Qwen3-VL
+if ($action -eq "1") {
+    $envRam = "$env:TELA_RAM_BUDGET".Trim()
+    $envSpill = "$env:TELA_SPILL_DIR".Trim().Trim('"')
+    $ramLow = $envRam.ToLowerInvariant()
+    if ($ramLow -notin @("off", "none", "0", "auto")) {
+        $spillDir = if ($envSpill) { $envSpill } else { Join-Path $rootDir "tela_spill" }
+        if ($envRam) {
+            New-Item -ItemType Directory -Force -Path $spillDir | Out-Null
+            $argsList += @("--ram-budget", $envRam, "--spill-dir", $spillDir)
+        } else {
+            try {
+                $totalRamGiB = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+                if ($totalRamGiB -gt 0 -and $totalRamGiB -le 72) {
+                    New-Item -ItemType Directory -Force -Path $spillDir | Out-Null
+                    $driveRoot = [System.IO.Path]::GetPathRoot((Resolve-Path $spillDir).Path)
+                    $freeGiB = ([System.IO.DriveInfo]::new($driveRoot)).AvailableFreeSpace / 1GB
+                    if ($freeGiB -ge 24) {
+                        $argsList += @("--ram-budget", "4gb", "--spill-dir", $spillDir)
+                    }
+                }
+            } catch {}
+        }
+    }
 }
 
 Write-Host ""

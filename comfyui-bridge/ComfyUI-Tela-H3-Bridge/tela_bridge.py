@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
 import http.client
 import json
 import logging
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -718,6 +720,78 @@ def _stop_managed_server(base_url: str) -> None:
             pass
 
 
+def _detect_host_ram_gib() -> float:
+    """Return total physical system RAM in GiB (0.0 if unknown)."""
+    try:
+        if os.name == "nt":
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStatusEx()
+            st.dwLength = ctypes.sizeof(_MemStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return float(st.ullTotalPhys) / (1024.0 ** 3)
+        else:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        return float(line.split()[1]) / (1024.0 ** 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _resolve_ram_budget_and_spill() -> tuple[str | None, str | None]:
+    """Protect <=64 GiB hosts from dual-process RAM paging (tela + ComfyUI Qwen3-VL).
+
+    When host RAM <= 72 GiB and spill disk has >= 24 GiB free, automatically pass
+    `--ram-budget 4gb --spill-dir <ComfyUI/temp/tela_spill>` so `/free` spills parked
+    DiT weights sequentially to NVMe instead of committing ~25 GiB private RAM.
+    Override via `TELA_RAM_BUDGET` (`off`/`auto`/e.g. `8gb`) and `TELA_SPILL_DIR`.
+    """
+    env_budget = os.environ.get("TELA_RAM_BUDGET", "").strip()
+    env_spill = os.environ.get("TELA_SPILL_DIR", "").strip().strip('"')
+    low = env_budget.lower()
+    if low in ("off", "none", "0", "auto"):
+        return None, (env_spill or None)
+
+    spill_dir = Path(env_spill) if env_spill else (Path(folder_paths.get_temp_directory()) / "tela_spill")
+    if env_budget:
+        try:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        return env_budget, str(spill_dir)
+
+    ram_gib = _detect_host_ram_gib()
+    if 0.0 < ram_gib <= 72.0:
+        try:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            free_gib = shutil.disk_usage(str(spill_dir)).free / (1024.0 ** 3)
+            if free_gib >= 24.0:
+                logger.info(
+                    "[TelaBridge] Host RAM %.1f GiB <= 72 GiB (spill disk %.1f GiB free): "
+                    "enabling --ram-budget 4gb --spill-dir %s",
+                    ram_gib,
+                    free_gib,
+                    spill_dir,
+                )
+                return "4gb", str(spill_dir)
+        except Exception as exc:
+            logger.warning("[TelaBridge] Could not prepare spill dir %s: %s", spill_dir, exc)
+    return None, (env_spill or None)
+
+
 def _shutdown_all_managed_servers() -> None:
     with _MANAGED_SERVERS_LOCK:
         for url in list(_MANAGED_SERVERS.keys()):
@@ -772,7 +846,17 @@ def _ensure_managed_tela_serve(
         lora_specs.append(f"{resolved_lora}:{strength:g}:{mode}")
 
     models_dir = str(Path(folder_paths.models_dir).resolve())
-    desired_cfg = (str(exe) if exe else "", models_dir, resolved_ckpt, tuple(lora_specs), resolved_tp, spark)
+    ram_budget_arg, spill_dir_arg = _resolve_ram_budget_and_spill()
+    desired_cfg = (
+        str(exe) if exe else "",
+        models_dir,
+        resolved_ckpt,
+        tuple(lora_specs),
+        resolved_tp,
+        spark,
+        ram_budget_arg or "",
+        spill_dir_arg or "",
+    )
 
     with _MANAGED_SERVERS_LOCK:
         existing = _MANAGED_SERVERS.get(base_url)
@@ -830,6 +914,10 @@ def _ensure_managed_tela_serve(
             cmd += ["--spark", "off"]
         elif spark == "on":
             cmd += ["--spark", "on"]
+        if ram_budget_arg:
+            cmd += ["--ram-budget", ram_budget_arg]
+        if spill_dir_arg:
+            cmd += ["--spill-dir", spill_dir_arg]
 
         log_dir = Path(folder_paths.get_temp_directory())
         log_dir.mkdir(parents=True, exist_ok=True)
