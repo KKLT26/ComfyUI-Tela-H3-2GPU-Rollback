@@ -13,7 +13,7 @@
 | 文件 | 用途 |
 | :--- | :--- |
 | `video_minimax_h3_director_2pass_tela_api.json` | 可直接在画布网页端导入的 ComfyUI API 工作流（内置 `TelaH3RemoteModelLoader` 默认 `backend=auto / spark=on`，以及 22 帧续接与 17 帧归档节点；底模默认 `minimax_h3_int8_convrot.safetensors`，可在节点 `127` 按需替换为 Cobijada 等任意 H3 INT8 ConvRot 底模） |
-| `infinite_canvas_tela_rollback17f.patch` | 基于上游 `ZhuYichuan/infinite-canvas` **`v0.26.0`**（`e5fcdf4`）制作的精简补丁（仅 10 个文件），一次性添加内置「**H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)**」模型档位与视频节点上的 **「✂ 17 帧回退」弹窗按钮** |
+| `infinite_canvas_tela_rollback17f.patch` | 基于上游 `ZhuYichuan/infinite-canvas` **`v0.26.0`**（`e5fcdf4`）制作的精简补丁（仅 11 个文件），一次性添加内置「**H3 导演台 2-Pass (Tela 单/双卡 · Spark · 8+4)**」模型档位、视频节点控制条 **✂ 回退按钮**，以及点击 **`＋`** 弹出的 **「✂ H3 潜空间回退」** 快捷连线菜单 |
 
 ---
 
@@ -41,8 +41,8 @@ git apply /path/to/ComfyUI-Tela-H3-2GPU-Rollback/integrations/infinite-canvas/in
 cd web && npm install && npm run dev
 ```
 打开 `http://localhost:3000` 即可：
-- 在模型列表中直接选用 **「H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)」**；
-- 生成任意 H3 视频后，点击视频控制条上的 **✂（H3 潜空间回退）** 按钮，滑动选择回退步数（`17 × k` 帧），点击「生成裁剪节点」即在右侧弹出独立截断视频节点（跳过 VAE 二次编码），拉线连给下一段视频节点即可继续拍。
+- 在模型列表中直接选用 **「H3 导演台 2-Pass (Tela 单/双卡 · Spark · 8+4)」**（单卡、双卡自动兼容）；
+- 生成任意 H3 视频后，直接点击节点右侧 **`＋`** 快捷按钮选择 **「视频」** 一键续接下一段，或选择 **「✂ H3 潜空间回退」**（也可直接点播放条上的 ✂ 按钮），滑动选择回退步数（`17 × k` 帧）即在右侧弹出带连线的独立截断视频节点（跳过 VAE 二次编码），再点 **`＋`** 就能接着拍。
 
 ### 方式三：接入你自己的其他开源画布（交给 AI 编程智能体）
 如果你使用的是其他开源 ComfyUI 画布（或自行魔改过的版本），可以直接把下面这段提示词连同本仓库地址发给 Cursor / Claude Code / Codex / Antigravity：

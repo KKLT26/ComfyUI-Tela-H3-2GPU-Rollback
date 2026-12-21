@@ -484,8 +484,58 @@ index 0000000..4bef41d
 +    }
 +  }
 +}
+diff --git a/web/src/components/canvas/canvas-create-menus.tsx b/web/src/components/canvas/canvas-create-menus.tsx
+index 4828d01..7daddbc 100644
+--- a/web/src/components/canvas/canvas-create-menus.tsx
++++ b/web/src/components/canvas/canvas-create-menus.tsx
+@@ -1,5 +1,5 @@
+ import { useEffect, useRef } from "react";
+-import { ImageIcon, List, Music2, Settings2, Video, X } from "lucide-react";
++import { ImageIcon, List, Music2, Scissors, Settings2, Video, X } from "lucide-react";
+ import { useTranslation } from "react-i18next";
+ 
+ import { canvasThemes } from "@/lib/canvas-theme";
+@@ -17,11 +17,13 @@ export function ConnectionCreateMenu({
+     pending,
+     viewport,
+     onCreate,
++    onH3Rollback,
+     onClose,
+ }: {
+     pending: PendingConnectionCreate;
+     viewport?: ViewportTransform;
+     onCreate: (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio) => void;
++    onH3Rollback?: () => void;
+     onClose: () => void;
+ }) {
+     const theme = canvasThemes[useThemeStore((state) => state.theme)];
+@@ -30,7 +32,7 @@ export function ConnectionCreateMenu({
+     const screenWidth = typeof window !== "undefined" ? window.innerWidth : 1920;
+     const screenHeight = typeof window !== "undefined" ? window.innerHeight : 1080;
+     const menuWidth = 300;
+-    const menuEstimatedHeight = 360;
++    const menuEstimatedHeight = onH3Rollback ? 440 : 360;
+ 
+     const screenX = viewport ? viewport.x + pending.position.x * viewport.k : pending.position.x;
+     const screenY = viewport ? viewport.y + pending.position.y * viewport.k : pending.position.y;
+@@ -56,6 +58,15 @@ export function ConnectionCreateMenu({
+                 </button>
+             </div>
+             <div className="grid gap-1">
++                {onH3Rollback ? (
++                    <ConnectionCreateOption
++                        theme={theme}
++                        icon={<Scissors className="size-5" />}
++                        title="H3 潜空间回退"
++                        description="按 17 帧裁剪并连线生成续接视频"
++                        onClick={onH3Rollback}
++                    />
++                ) : null}
+                 <ConnectionCreateOption theme={theme} icon={<List className="size-5" />} title={t("canvas.createMenu.text")} description={t("canvas.createMenu.textDescription")} onClick={() => onCreate(CanvasNodeType.Text)} />
+                 <ConnectionCreateOption theme={theme} icon={<ImageIcon className="size-5" />} title={t("canvas.createMenu.image")} onClick={() => onCreate(CanvasNodeType.Image)} />
+                 <ConnectionCreateOption theme={theme} icon={<Video className="size-5" />} title={t("canvas.createMenu.video")} onClick={() => onCreate(CanvasNodeType.Video)} />
 diff --git a/web/src/components/canvas/canvas-video-player.tsx b/web/src/components/canvas/canvas-video-player.tsx
-index eb7e91d..e903a49 100644
+index eb7e91d..a7a3142 100644
 --- a/web/src/components/canvas/canvas-video-player.tsx
 +++ b/web/src/components/canvas/canvas-video-player.tsx
 @@ -1,5 +1,5 @@
@@ -495,7 +545,11 @@ index eb7e91d..e903a49 100644
  import { useTranslation } from "react-i18next";
  
  type CanvasVideoPlayerProps = {
-@@ -97,7 +97,10 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
+@@ -94,10 +94,14 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
+                 loop
+                 muted={isMuted}
+                 playsInline
++                data-canvas-video={nodeId}
                  preload="metadata"
                  className="pointer-events-none h-full w-full object-contain"
                  onPlay={() => setIsPlaying(true)}
@@ -507,7 +561,7 @@ index eb7e91d..e903a49 100644
                  onTimeUpdate={() => {
                      if (!isScrubbing && videoRef.current) {
                          setCurrentTime(videoRef.current.currentTime);
-@@ -140,6 +143,8 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
+@@ -140,6 +144,8 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
                      min={0}
                      max={duration || 1}
                      step={0.01}
@@ -516,7 +570,7 @@ index eb7e91d..e903a49 100644
                      value={currentTime}
                      onChange={handleSeek}
                      onMouseDown={(e) => {
-@@ -172,6 +177,17 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
+@@ -172,6 +178,17 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
                      </div>
  
                      <div className="flex items-center gap-1">
@@ -652,7 +706,7 @@ index 0000000..2f83acb
 +    );
 +}
 diff --git a/web/src/pages/canvas/project.tsx b/web/src/pages/canvas/project.tsx
-index 08ca765..1c15273 100644
+index 08ca765..229c608 100644
 --- a/web/src/pages/canvas/project.tsx
 +++ b/web/src/pages/canvas/project.tsx
 @@ -1,3 +1,4 @@
@@ -677,24 +731,104 @@ index 08ca765..1c15273 100644
              position: { x: position.x - size.width / 2, y: position.y - size.height / 2 },
              width: size.width,
              height: size.height,
-@@ -5367,6 +5368,17 @@ function InfiniteCanvasPage() {
+@@ -2281,6 +2282,7 @@ function InfiniteCanvasPage() {
+         setSelectedNodeIds(new Set([id]));
+         setSelectedConnectionId(null);
+         setDialogNodeId(id);
++        return id;
+     }, []);
+ 
+     const createAudioFileNode = useCallback(async (file: File, position: Position) => {
+@@ -2435,6 +2437,31 @@ function InfiniteCanvasPage() {
+         [screenToCanvas, setConnecting],
+     );
+ 
++    const handleOpenH3RollbackFromNode = useCallback(
++        async (nodeId: string) => {
++            cancelPendingConnectionCreate();
++            const node = nodesRef.current.find((item) => item.id === nodeId);
++            if (!node || node.type !== CanvasNodeType.Video || (!node.metadata?.content && !node.metadata?.storageKey)) return;
++            const video = containerRef.current
++                ? Array.from(containerRef.current.querySelectorAll<HTMLVideoElement>("video[data-canvas-video]")).find((item) => item.dataset.canvasVideo === nodeId)
++                : undefined;
++            video?.pause();
++            const resolvedSrc = video?.currentSrc || (await resolveMediaUrl(node.metadata?.storageKey, node.metadata?.content || ""));
++            if (!resolvedSrc && !node.metadata?.storageKey) return;
++            window.dispatchEvent(
++                new CustomEvent("canvas:h3-rollback", {
++                    detail: {
++                        nodeId: node.id,
++                        src: resolvedSrc,
++                        storageKey: node.metadata?.storageKey,
++                        time: video?.currentTime ?? 0,
++                    },
++                }),
++            );
++        },
++        [cancelPendingConnectionCreate],
++    );
++
+     const handleConnectClick = useCallback(
+         (event: ReactMouseEvent, nodeId: string, handleType: "source") => {
+             event.stopPropagation();
+@@ -5367,6 +5394,25 @@ function InfiniteCanvasPage() {
                      />
                  ) : null}
  
 +                {!isViewer && <H3RollbackDialog key={projectId} onCreate={async (id, file, keep) => {
 +                    const original = nodesRef.current.find(n => n.id === id);
 +                    if (!original || isViewerRef.current) throw new Error("原节点已移除或画布只读");
-+                    const x = original.position.x + original.width + VIDEO_NODE_MAX_WIDTH / 2 + 48;
++                    const x = original.position.x + original.width + VIDEO_NODE_MAX_WIDTH / 2 + 96;
 +                    let y = original.position.y + original.height / 2;
 +                    while (nodesRef.current.some(n => Math.abs(n.position.x + n.width / 2 - x) < (n.width + VIDEO_NODE_MAX_WIDTH) / 2 &&
 +                        Math.abs(n.position.y + n.height / 2 - y) < (n.height + VIDEO_NODE_MAX_HEIGHT) / 2)) {
 +                        y += VIDEO_NODE_MAX_HEIGHT + 32;
 +                    }
-+                    await createVideoFileNode(file, { x, y }, original.title + " · H3 f" + (keep - 1));
++                    const childId = await createVideoFileNode(file, { x, y }, original.title + " · H3 f" + (keep - 1));
++                    const link: CanvasConnection = {
++                        id: nanoid(),
++                        fromNodeId: original.id,
++                        toNodeId: childId,
++                        kind: "lineage",
++                    };
++                    connectionsRef.current = [...connectionsRef.current, link];
++                    setConnections((prev) => [...prev, link]);
 +                }} />}
                  <InfiniteCanvas
                      containerRef={containerRef}
                      viewport={viewport}
+@@ -5534,12 +5580,25 @@ function InfiniteCanvasPage() {
+                 </InfiniteCanvas>
+ 
+                 {pendingConnectionCreate ? (
+-                    <ConnectionCreateMenu
+-                        pending={pendingConnectionCreate}
+-                        viewport={viewport}
+-                        onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)}
+-                        onClose={cancelPendingConnectionCreate}
+-                    />
++                    (() => {
++                        const pendingSourceIds = pendingConnectionCreate.sourceNodeIds?.length
++                            ? pendingConnectionCreate.sourceNodeIds
++                            : [pendingConnectionCreate.connection.nodeId];
++                        const rollbackSourceNode =
++                            !isViewer && pendingSourceIds.length === 1 ? nodeById.get(pendingSourceIds[0]) : undefined;
++                        const canH3Rollback =
++                            rollbackSourceNode?.type === CanvasNodeType.Video &&
++                            Boolean(rollbackSourceNode.metadata?.content || rollbackSourceNode.metadata?.storageKey);
++                        return (
++                            <ConnectionCreateMenu
++                                pending={pendingConnectionCreate}
++                                viewport={viewport}
++                                onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)}
++                                onH3Rollback={canH3Rollback && rollbackSourceNode ? () => void handleOpenH3RollbackFromNode(rollbackSourceNode.id) : undefined}
++                                onClose={cancelPendingConnectionCreate}
++                            />
++                        );
++                    })()
+                 ) : null}
+                 {nodeCreatePosition ? (
+                     <NodeCreateMenu
 diff --git a/web/src/services/api/__tests__/director-2pass-tela-workflow.test.ts b/web/src/services/api/__tests__/director-2pass-tela-workflow.test.ts
 new file mode 100644
 index 0000000..e36fdc7
@@ -822,7 +956,7 @@ index 0000000..e36fdc7
 +    });
 +});
 diff --git a/web/src/services/api/comfyui-default-workflows.ts b/web/src/services/api/comfyui-default-workflows.ts
-index 58a4452..ecfcc62 100644
+index 58a4452..0dcaf04 100644
 --- a/web/src/services/api/comfyui-default-workflows.ts
 +++ b/web/src/services/api/comfyui-default-workflows.ts
 @@ -8,6 +8,7 @@ import textQwen35Json from "@/assets/workflows/text_qwen3_5_api.json";
@@ -838,7 +972,7 @@ index 58a4452..ecfcc62 100644
  };
  
 +export const DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW: ComfyuiWorkflow = {
-+    name: "H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)",
++    name: "H3 导演台 2-Pass (Tela 单/双卡 · Spark · 8+4)",
 +    json: omniVideoDirector2PassTelaJson as Record<string, unknown>,
 +    createdAt: 0,
 +    isBuiltin: true,
@@ -862,13 +996,13 @@ index 58a4452..ecfcc62 100644
          },
 +        {
 +            id: `${prefix}-omni-video-minimax-h3-director-2pass-tela`,
-+            name: "H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)",
++            name: "H3 导演台 2-Pass (Tela 单/双卡 · Spark · 8+4)",
 +            category: "omniVideo",
 +            json: DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW.json,
 +            createdAt: 0,
 +            isBuiltin: true,
 +            isDefault: false,
-+            description: "Tela 双卡/单卡自动桥接 (backend=auto, spark=on) + 8+4 2-Pass (0.6x)，支持 0~9 图、0~3 音频、22 帧潜空间续接与 17 帧回退",
++            description: "Tela 单/双卡自动桥接 (backend=auto, spark=on) + 8+4 2-Pass (0.6x)，支持 0~9 图、0~3 音频、22 帧潜空间续接与 17 帧回退",
 +        },
          {
              id: `${prefix}-omni-video-minimax-h3-fp8-4step-pdmd`,
@@ -937,7 +1071,7 @@ index 00fddc4..c10d77f 100644
      videoMinimaxH3OmniInt8SelfLiftProfile,
      videoMinimaxH3FrameInt8SelfLiftProfile,
 diff --git a/web/src/services/api/models/video-minimax-h3-omni.ts b/web/src/services/api/models/video-minimax-h3-omni.ts
-index c3a934b..4d3f1ca 100644
+index c3a934b..6f69f35 100644
 --- a/web/src/services/api/models/video-minimax-h3-omni.ts
 +++ b/web/src/services/api/models/video-minimax-h3-omni.ts
 @@ -211,6 +211,27 @@ export const videoMinimaxH3OmniInt8SelfLiftProfile: WorkflowModelProfile = {
@@ -947,10 +1081,10 @@ index c3a934b..4d3f1ca 100644
 +export const videoMinimaxH3Director2PassTelaProfile: WorkflowModelProfile = {
 +    ...videoMinimaxH3OmniInt8SelfLiftProfile,
 +    id: "omni-video-minimax-h3-director-2pass-tela",
-+    name: "H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)",
-+    shortName: "H3 导演台 · Tela",
++    name: "H3 导演台 2-Pass (Tela 单/双卡 · Spark · 8+4)",
++    shortName: "H3 导演台 · Tela单/双卡",
 +    steps: 12,
-+    description: "基于 TelaH3RemoteModelLoader (backend=auto, spark=on, 单卡/双卡自动切换) + 8+4 2-Pass，支持 0~9 图、0~3 音频、22 帧潜空间续接与 17 帧潜空间回退。",
++    description: "基于 TelaH3RemoteModelLoader (backend=auto, spark=on, 单/双卡自动兼容) + 8+4 2-Pass，支持 0~9 图、0~3 音频、22 帧潜空间续接与 17 帧潜空间回退。",
 +    capabilityConfig: {
 +        ...videoMinimaxH3OmniInt8SelfLiftProfile.capabilityConfig,
 +        size: {

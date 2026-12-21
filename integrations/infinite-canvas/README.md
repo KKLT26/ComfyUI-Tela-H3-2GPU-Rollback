@@ -13,7 +13,7 @@ This directory provides ready-to-use files for integrating `ComfyUI-Tela-H3-2GPU
 | File | Description |
 | :--- | :--- |
 | `video_minimax_h3_director_2pass_tela_api.json` | ComfyUI API workflow JSON ready to upload in the canvas UI (`TelaH3RemoteModelLoader` with `backend=auto`, `spark=on`, `auto_free_vram=true`, plus `MiniMaxH3CanvasBridge` and `MiniMaxH3TailLatentCache`; defaults to official `minimax_h3_int8_convrot.safetensors` in node `127`, swappable to any H3 INT8 ConvRot checkpoint) |
-| `infinite_canvas_tela_rollback17f.patch` | Clean, minimal git patch against [ZhuYichuan/infinite-canvas](https://github.com/ZhuYichuan/infinite-canvas) **`v0.26.0`** (`e5fcdf4`) adding both the built-in Tela 2-Pass model profile and the in-canvas **Scissors (17-frame rollback)** preview dialog |
+| `infinite_canvas_tela_rollback17f.patch` | Clean, minimal git patch against [ZhuYichuan/infinite-canvas](https://github.com/ZhuYichuan/infinite-canvas) **`v0.26.0`** (`e5fcdf4`) adding the built-in Tela 1-GPU/2-GPU 2-Pass profile, video-bar **Scissors (17f rollback)** button, and **`+` quick-connect menu** rollback entry |
 
 ---
 
@@ -37,7 +37,7 @@ Inside a checkout of [ZhuYichuan/infinite-canvas](https://github.com/ZhuYichuan/
 git apply /path/to/ComfyUI-Tela-H3-2GPU-Rollback/integrations/infinite-canvas/infinite_canvas_tela_rollback17f.patch
 cd web && npm install && npm run dev
 ```
-Open `http://localhost:3000`, pick **`H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)`**, and click the **Scissors** button on any generated H3 video node to slice by `17 × k` frames into a new independent continuation node (bypassing VAE re-encoding).
+Open `http://localhost:3000`, pick **`H3 导演台 2-Pass (Tela 单/双卡 · Spark · 8+4)`** (works automatically on both 1-GPU and 2-GPU), and click **`+`** on any generated H3 video node to either continue directly (`Video`) or slice by `17 × k` frames (`H3 潜空间回退`, or click the Scissors icon on the player bar) into a linked continuation node bypassing VAE re-encoding.
 
 ### Option 3: Any Other Open-Source Canvas (AI Coding Agent)
 Point Cursor / Claude Code / Codex / Antigravity at this repository (`integrations/infinite-canvas/`) and ask it to:
