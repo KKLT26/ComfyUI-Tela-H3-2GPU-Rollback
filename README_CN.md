@@ -1,6 +1,6 @@
 # ComfyUI-Tela-H3-2GPU-Rollback
 
-[English README](./README.md) · [安装与参数文档](./docs/USAGE_CN.md) · [Kaggle 2× T4 评测](./kaggle/README.md)
+[English README](./README.md) · [安装与参数文档](./docs/USAGE_CN.md) · [无限画布接入（API + 补丁）](./integrations/infinite-canvas/README_CN.md) · [Kaggle 2× T4 评测](./kaggle/README.md)
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela)（`v0.5.24`，`sm_75 / 86 / 89 / 120`）的零 NCCL 双卡 Megatron 张量并行（TP）补丁与预编译包，配合独立 ComfyUI 插件 `ComfyUI-Tela-H3-Bridge`，为原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector)（H3 导演台，作者：拉拉拉的小黄瓜）提供纯潜空间 DiT 推理桥接（`POST /v1/h3/eval`）、17 帧潜空间回退（跳过 VAE 二次编码）与多段连续续接能力。
 
@@ -119,6 +119,7 @@ tela serve --tp-devices 0,1 --preload-codecs off
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
 4. 重启 ComfyUI 并导入 [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json)。
+5. 如需接入开源无限画布（支持网页导入 API JSON、针对 [ZhuYichuan/infinite-canvas](https://github.com/ZhuYichuan/infinite-canvas) 的一键 `.patch` 补丁，或由 AI 编程智能体接入任意画布），见 [`integrations/infinite-canvas/README_CN.md`](./integrations/infinite-canvas/README_CN.md)。
 
 ---
 

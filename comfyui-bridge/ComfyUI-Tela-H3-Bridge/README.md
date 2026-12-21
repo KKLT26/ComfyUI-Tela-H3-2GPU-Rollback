@@ -11,6 +11,8 @@ Standalone MIT ComfyUI plugin providing pure-latent MiniMax H3 DiT execution (`P
 | `MiniMaxH3Archive17F` | Persists full AV and SelfLift latents (`user/h3_full_latents/`) for single-segment and multi-segment TimelineDirector outputs (`h3_multi_seg_v1`). |
 | `MiniMaxH3Rollback17F` | Slices archived latents at `17 × k` frame boundaries (`ExecutionBlocker` bypass when `enable = False` or `rollback_steps = 0`), with inline preview, gallery selection, trimmed MP4 export, and `cut_stream_` H.264 packet-hash matching. |
 | `MiniMaxH3RollbackContinuePlan` | Injects rolled-back latents into `MiniMaxH3TimelinePlanner` (`Segment Plan`) with an independent `enable` switch. |
+| `MiniMaxH3CanvasBridge` | Maps flat external-canvas slots (`prompt`, `width`, `height`, `seconds`, `image_1..9`, `audio_1..3`, `prev_video`) into `MiniMaxH3TimelinePlanner` JSON with automatic 22f tail & 17f cut cache matching. |
+| `MiniMaxH3TailLatentCache` | Persists 22f tail continuation cache (LRU) and full 17f rollback archive for external canvas frontends. |
 
 ## Installation
 

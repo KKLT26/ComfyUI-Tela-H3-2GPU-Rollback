@@ -1,0 +1,990 @@
+diff --git a/web/src/assets/workflows/video_minimax_h3_director_2pass_tela_api.json b/web/src/assets/workflows/video_minimax_h3_director_2pass_tela_api.json
+new file mode 100644
+index 0000000..4bef41d
+--- /dev/null
++++ b/web/src/assets/workflows/video_minimax_h3_director_2pass_tela_api.json
+@@ -0,0 +1,480 @@
++{
++  "119": {
++    "inputs": {
++      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
++    },
++    "class_type": "VAELoader",
++    "_meta": {
++      "title": "加载视频VAE"
++    }
++  },
++  "120": {
++    "inputs": {
++      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
++    },
++    "class_type": "VAELoader",
++    "_meta": {
++      "title": "加载音频VAE"
++    }
++  },
++  "123": {
++    "inputs": {
++      "sampler_name": "euler"
++    },
++    "class_type": "KSamplerSelect",
++    "_meta": {
++      "title": "K采样器选择"
++    }
++  },
++  "127": {
++    "inputs": {
++      "unet_name": "minimax_h3_int8_convrot.safetensors",
++      "weight_dtype": "default"
++    },
++    "class_type": "UNETLoader",
++    "_meta": {
++      "title": "UNet加载器"
++    }
++  },
++  "128": {
++    "inputs": {
++      "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot_f16fix.safetensors",
++      "type": "minimax",
++      "device": "default"
++    },
++    "class_type": "CLIPLoader",
++    "_meta": {
++      "title": "加载CLIP"
++    }
++  },
++  "145": {
++    "inputs": {
++      "lora_name": "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
++      "strength_model": 0.75,
++      "model": [
++        "127",
++        0
++      ]
++    },
++    "class_type": "LoraLoaderModelOnly",
++    "_meta": {
++      "title": "LoRA加载器(仅模型)"
++    }
++  },
++  "156": {
++    "inputs": {
++      "attention": "comfy kitchen attention",
++      "model": [
++        "145",
++        0
++      ]
++    },
++    "class_type": "ModelAttentionBackend",
++    "_meta": {
++      "title": "模型注意力后端"
++    }
++  },
++  "165": {
++    "inputs": {
++      "selection": "spark-attn",
++      "selection.keep_percent": 20.0,
++      "start_percent": 0.2,
++      "end_percent": 1,
++      "dense_blocks": "",
++      "min_tokens": 12288,
++      "extra_tokens": 256,
++      "sink_conditioning": "exact_kv_and_rows",
++      "verbose": true,
++      "model": [
++        "156",
++        0
++      ]
++    },
++    "class_type": "BlockSparseAttention",
++    "_meta": {
++      "title": "模型稀疏注意力"
++    }
++  },
++  "170": {
++    "inputs": {
++      "backend": "auto",
++      "tela_url": "http://127.0.0.1:8765",
++      "auto_launch": true,
++      "tp_devices": "auto",
++      "lora_mode": "auto",
++      "spark": "on",
++      "auto_free_vram": true,
++      "sigma_shift_video": 12.0,
++      "sigma_shift_audio": 3.0,
++      "timeout_s": 600.0,
++      "native_model": [
++        "165",
++        0
++      ]
++    },
++    "class_type": "TelaH3RemoteModelLoader",
++    "_meta": {
++      "title": "Tela 双卡桥接 (Auto / Spark)"
++    }
++  },
++  "160": {
++    "inputs": {
++      "scheduler": "simple",
++      "steps": [
++        "901",
++        4
++      ],
++      "denoise": 1,
++      "model": [
++        "170",
++        0
++      ]
++    },
++    "class_type": "BasicScheduler",
++    "_meta": {
++      "title": "基本调度器"
++    }
++  },
++  "931": {
++    "inputs": {
++      "value": ""
++    },
++    "class_type": "PrimitiveStringMultiline",
++    "_meta": {
++      "title": "prompt"
++    }
++  },
++  "932": {
++    "inputs": {
++      "value": 1184
++    },
++    "class_type": "PrimitiveInt",
++    "_meta": {
++      "title": "width"
++    }
++  },
++  "933": {
++    "inputs": {
++      "value": 672
++    },
++    "class_type": "PrimitiveInt",
++    "_meta": {
++      "title": "height"
++    }
++  },
++  "934": {
++    "inputs": {
++      "value": 10
++    },
++    "class_type": "PrimitiveFloat",
++    "_meta": {
++      "title": "duration"
++    }
++  },
++  "935": {
++    "inputs": {
++      "value": 20261202
++    },
++    "class_type": "PrimitiveInt",
++    "_meta": {
++      "title": "seed"
++    }
++  },
++  "911": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_01"
++    }
++  },
++  "912": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_02"
++    }
++  },
++  "913": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_03"
++    }
++  },
++  "914": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_04"
++    }
++  },
++  "915": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_05"
++    }
++  },
++  "916": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_06"
++    }
++  },
++  "917": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_07"
++    }
++  },
++  "918": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_08"
++    }
++  },
++  "919": {
++    "inputs": {
++      "image": "example.png"
++    },
++    "class_type": "LoadImage",
++    "_meta": {
++      "title": "ref_image_09"
++    }
++  },
++  "921": {
++    "inputs": {
++      "audio": "example.wav"
++    },
++    "class_type": "LoadAudio",
++    "_meta": {
++      "title": "ref_audio_01"
++    }
++  },
++  "922": {
++    "inputs": {
++      "audio": "example.wav"
++    },
++    "class_type": "LoadAudio",
++    "_meta": {
++      "title": "ref_audio_02"
++    }
++  },
++  "923": {
++    "inputs": {
++      "audio": "example.wav"
++    },
++    "class_type": "LoadAudio",
++    "_meta": {
++      "title": "ref_audio_03"
++    }
++  },
++  "925": {
++    "inputs": {
++      "file": "example.mp4"
++    },
++    "class_type": "LoadVideo",
++    "_meta": {
++      "title": "ref_video_01"
++    }
++  },
++  "901": {
++    "inputs": {
++      "prompt": [
++        "931",
++        0
++      ],
++      "width": [
++        "932",
++        0
++      ],
++      "height": [
++        "933",
++        0
++      ],
++      "seconds": [
++        "934",
++        0
++      ],
++      "low_steps": 8,
++      "high_steps": 4,
++      "lowres_scale": 0.6,
++      "upscaler_model": "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
++      "dump_segments": false,
++      "image_1": [
++        "911",
++        0
++      ],
++      "image_2": [
++        "912",
++        0
++      ],
++      "image_3": [
++        "913",
++        0
++      ],
++      "image_4": [
++        "914",
++        0
++      ],
++      "image_5": [
++        "915",
++        0
++      ],
++      "image_6": [
++        "916",
++        0
++      ],
++      "image_7": [
++        "917",
++        0
++      ],
++      "image_8": [
++        "918",
++        0
++      ],
++      "image_9": [
++        "919",
++        0
++      ],
++      "audio_1": [
++        "921",
++        0
++      ],
++      "audio_2": [
++        "922",
++        0
++      ],
++      "audio_3": [
++        "923",
++        0
++      ],
++      "prev_video": [
++        "925",
++        0
++      ]
++    },
++    "class_type": "MiniMaxH3CanvasBridge",
++    "_meta": {
++      "title": "H3 导演台桥接"
++    }
++  },
++  "902": {
++    "inputs": {
++      "width": [
++        "901",
++        1
++      ],
++      "height": [
++        "901",
++        2
++      ],
++      "generation_seconds": [
++        "901",
++        3
++      ],
++      "timeline_data": [
++        "901",
++        0
++      ]
++    },
++    "class_type": "MiniMaxH3TimelinePlanner",
++    "_meta": {
++      "title": "MiniMax H3 素材规划台"
++    }
++  },
++  "904": {
++    "inputs": {
++      "seed": [
++        "935",
++        0
++      ],
++      "continue_audio_latent": true,
++      "ref_image_size": "match",
++      "model": [
++        "170",
++        0
++      ],
++      "clip": [
++        "128",
++        0
++      ],
++      "vae": [
++        "119",
++        0
++      ],
++      "audio_vae": [
++        "120",
++        0
++      ],
++      "finite_plan": [
++        "902",
++        2
++      ],
++      "sampler": [
++        "123",
++        0
++      ],
++      "sigmas": [
++        "160",
++        0
++      ]
++    },
++    "class_type": "MiniMaxH3FiniteSegmentVideoSampler",
++    "_meta": {
++      "title": "MiniMax H3 有限分段采样(低内存版本)"
++    }
++  },
++  "906": {
++    "inputs": {
++      "video": [
++        "904",
++        1
++      ],
++      "latent": [
++        "904",
++        0
++      ]
++    },
++    "class_type": "MiniMaxH3TailLatentCache",
++    "_meta": {
++      "title": "H3 末尾22帧Latent缓存(LRU)"
++    }
++  },
++  "905": {
++    "inputs": {
++      "filename_prefix": "infinite_canvas/h3_director_tela",
++      "format": "mp4",
++      "format.codec": "auto",
++      "codec": "h264",
++      "codec.encoding": "auto",
++      "video": [
++        "906",
++        0
++      ]
++    },
++    "class_type": "SaveVideo",
++    "_meta": {
++      "title": "output_video"
++    }
++  }
++}
+diff --git a/web/src/components/canvas/canvas-video-player.tsx b/web/src/components/canvas/canvas-video-player.tsx
+index eb7e91d..e903a49 100644
+--- a/web/src/components/canvas/canvas-video-player.tsx
++++ b/web/src/components/canvas/canvas-video-player.tsx
+@@ -1,5 +1,5 @@
+ import { useCallback, useEffect, useRef, useState } from "react";
+-import { Maximize2, Pause, Play, Volume2, VolumeX } from "lucide-react";
++import { Scissors, Maximize2, Pause, Play, Volume2, VolumeX } from "lucide-react";
+ import { useTranslation } from "react-i18next";
+ 
+ type CanvasVideoPlayerProps = {
+@@ -97,7 +97,10 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
+                 preload="metadata"
+                 className="pointer-events-none h-full w-full object-contain"
+                 onPlay={() => setIsPlaying(true)}
+-                onPause={() => setIsPlaying(false)}
++                onPause={event => {
++                    setIsPlaying(false);
++                    if (event.currentTarget.readyState > 0) setCurrentTime(event.currentTarget.currentTime);
++                }}
+                 onTimeUpdate={() => {
+                     if (!isScrubbing && videoRef.current) {
+                         setCurrentTime(videoRef.current.currentTime);
+@@ -140,6 +143,8 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
+                     min={0}
+                     max={duration || 1}
+                     step={0.01}
++                    data-video-progress={nodeId}
++                    data-position={currentTime}
+                     value={currentTime}
+                     onChange={handleSeek}
+                     onMouseDown={(e) => {
+@@ -172,6 +177,17 @@ export function CanvasVideoPlayer({ nodeId, src, onPreview }: CanvasVideoPlayerP
+                     </div>
+ 
+                     <div className="flex items-center gap-1">
++                        <button type="button" title="H3 潜空间回退" aria-label="H3 潜空间回退"
++                            className="flex size-6 cursor-pointer items-center justify-center rounded-md transition hover:bg-white/20 active:scale-90"
++                            onClick={event => {
++                                event.stopPropagation();
++                                videoRef.current?.pause();
++                                window.dispatchEvent(new CustomEvent("canvas:h3-rollback", {
++                                    detail: { nodeId, src: videoRef.current?.currentSrc || src, time: videoRef.current?.currentTime ?? currentTime },
++                                }));
++                            }}>
++                            <Scissors className="size-3.5" />
++                        </button>
+                         <button
+                             type="button"
+                             className="flex size-6 cursor-pointer items-center justify-center rounded-md transition hover:bg-white/20 active:scale-90"
+diff --git a/web/src/components/canvas/h3-rollback-dialog.tsx b/web/src/components/canvas/h3-rollback-dialog.tsx
+new file mode 100644
+index 0000000..2f83acb
+--- /dev/null
++++ b/web/src/components/canvas/h3-rollback-dialog.tsx
+@@ -0,0 +1,111 @@
++import { useEffect, useRef, useState } from "react";
++import { canvasThemes } from "@/lib/canvas-theme";
++import { useThemeStore } from "@/stores/use-theme-store";
++import { openH3Archive } from "@/services/api/h3-rollback";
++import { getMediaBlob } from "@/services/file-storage";
++
++type Source = { nodeId: string; src: string; storageKey?: string; time: number };
++type Props = { onCreate: (id: string, file: File, keep: number) => Promise<void> };
++
++export function H3RollbackDialog({ onCreate }: Props) {
++    const [source, setSource] = useState<Source>();
++    useEffect(() => {
++        const open = (event: Event) => {
++            const detail = (event as CustomEvent<Source>).detail;
++            // 暂停后播放器会释放解码器，进度条仍保留精确时间。
++            const progress = document.querySelector<HTMLElement>(`[data-video-progress="${CSS.escape(detail.nodeId)}"]`);
++            setSource({ ...detail, time: detail.time || Number(progress?.dataset.position) || 0 });
++        };
++        window.addEventListener("canvas:h3-rollback", open);
++        return () => window.removeEventListener("canvas:h3-rollback", open);
++    }, []);
++    return source ? <Rollback key={source.nodeId} source={source} onCreate={onCreate} close={() => setSource(undefined)} /> : null;
++}
++
++function Rollback({ source, onCreate, close }: Props & { source: Source; close: () => void }) {
++    const dialog = useRef<HTMLDialogElement>(null);
++    const player = useRef<HTMLVideoElement>(null);
++    const theme = canvasThemes[useThemeStore(s => s.theme)];
++    const [archive, setArchive] = useState<Awaited<ReturnType<typeof openH3Archive>> & { previewUrl: string }>();
++    const [steps, setSteps] = useState(1);
++    const [busy, setBusy] = useState(false);
++    const [error, setError] = useState("");
++    const keep = archive ? archive.frames - steps * 17 : 0;
++
++    useEffect(() => {
++        let alive = true;
++        let previewUrl = "";
++        const modal = dialog.current!;
++        modal.showModal();
++        void (async () => {
++            const stored = source.storageKey ? await getMediaBlob(source.storageKey) : null;
++            let blob = stored;
++            if (!blob) {
++                if (!source.src) throw new Error("原视频已不可用，请重新载入原节点");
++                const response = await fetch(source.src);
++                if (!response.ok) throw new Error("无法读取原视频，请重新载入原节点");
++                blob = await response.blob();
++            }
++            if (!alive) return;
++            const info = await openH3Archive(blob);
++            if (!alive) return;
++            const target = Math.floor(source.time * 24);
++            if (target > 0) setSteps(Math.min(info.maxSteps, Math.max(1, Math.ceil((info.frames - 1 - target) / 17))));
++            previewUrl = URL.createObjectURL(blob);
++            setArchive({ ...info, previewUrl });
++        })().catch(e => { if (alive) setError(String(e.message ?? e)); });
++        return () => {
++            alive = false;
++            if (previewUrl) URL.revokeObjectURL(previewUrl);
++            modal.close();
++        };
++    }, [source]);
++
++    function seek() {
++        if (player.current && player.current.readyState > 0 && keep) player.current.currentTime = (keep - 0.5) / 24;
++    }
++    useEffect(seek, [keep]);
++    async function create() {
++        if (!archive || busy) return;
++        setBusy(true);
++        setError("");
++        try {
++            const file = await archive.cut(steps);
++            if (dialog.current?.open) await onCreate(source.nodeId, file, keep);
++            close();
++        } catch (e) {
++            setError(e instanceof Error ? e.message : String(e));
++            setBusy(false);
++        }
++    }
++    const button = "cursor-pointer rounded-lg px-3 py-2 hover:opacity-75 disabled:cursor-default disabled:opacity-40";
++    return (
++        <dialog ref={dialog} aria-label="H3 潜空间回退" onCancel={e => { e.preventDefault(); if (!busy) close(); }}
++            onKeyDown={e => e.stopPropagation()} onPointerDown={e => e.stopPropagation()}
++            className="m-auto w-[min(92vw,520px)] rounded-2xl p-5 text-sm shadow-xl backdrop:bg-black/50"
++            style={{ background: theme.node.fill, color: theme.node.text }}>
++            <h2 className="mb-3 text-base font-semibold">H3 潜空间回退</h2>
++            {archive ? <>
++                <video ref={player} src={archive.previewUrl} muted playsInline preload="auto" onLoadedMetadata={seek}
++                    className="mb-3 max-h-[38vh] w-full rounded-lg object-contain" />
++                <div className="flex items-center justify-between tabular-nums">
++                    <span>回退 {steps * 17} 帧 · {(steps * 17 / 24).toFixed(2)} 秒</span>
++                    <span>截止 f{keep - 1} · 保留 {keep} / {archive.frames} 帧</span>
++                </div>
++                <div className="my-2 flex items-center gap-2">
++                    <button className={button} disabled={busy || steps <= 1} onClick={() => setSteps(steps - 1)}>−17</button>
++                    <input className="min-w-0 flex-1" aria-label="回退步数" type="range" min={1} max={archive.maxSteps}
++                        value={steps} disabled={busy} onChange={e => setSteps(Number(e.target.value))} />
++                    <button className={button} disabled={busy || steps >= archive.maxSteps} onClick={() => setSteps(steps + 1)}>+17</button>
++                </div>
++                <p className="text-xs opacity-75">保留原片。新节点的末 22 帧（f{keep - 22}–f{keep - 1}）用于 C1 续接。请在原节点上选择其他切点。</p>
++            </> : !error && <p>正在匹配本机完整潜空间…</p>}
++            {error && <p role="alert" className="mt-3">{error}</p>}
++            <div className="mt-4 flex justify-end gap-2">
++                <button className={button} disabled={busy} onClick={close}>取消</button>
++                <button className={button} style={{ background: theme.toolbar.activeBg }} disabled={!archive || busy}
++                    onClick={create}>{busy ? "正在裁剪…" : "生成裁剪节点"}</button>
++            </div>
++        </dialog>
++    );
++}
+diff --git a/web/src/pages/canvas/project.tsx b/web/src/pages/canvas/project.tsx
+index 08ca765..1c15273 100644
+--- a/web/src/pages/canvas/project.tsx
++++ b/web/src/pages/canvas/project.tsx
+@@ -1,3 +1,4 @@
++import { H3RollbackDialog } from "@/components/canvas/h3-rollback-dialog";
+ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+ import type { ChangeEvent as ReactChangeEvent, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
+ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+@@ -2263,14 +2264,14 @@ function InfiniteCanvasPage() {
+         setDialogNodeId(id);
+     }, []);
+ 
+-    const createVideoFileNode = useCallback(async (file: File, position: Position) => {
++    const createVideoFileNode = useCallback(async (file: File, position: Position, cutTitle?: string) => {
+         const video = await uploadMediaFile(file, "video");
+         const size = fitNodeSize(video.width || 1280, video.height || 720, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
+         const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+         const newNode: CanvasNodeData = {
+             id,
+             type: CanvasNodeType.Video,
+-            title: generateNextNodeTitle(CanvasNodeType.Video, nodesRef.current),
++            title: cutTitle ?? generateNextNodeTitle(CanvasNodeType.Video, nodesRef.current),
+             position: { x: position.x - size.width / 2, y: position.y - size.height / 2 },
+             width: size.width,
+             height: size.height,
+@@ -5367,6 +5368,17 @@ function InfiniteCanvasPage() {
+                     />
+                 ) : null}
+ 
++                {!isViewer && <H3RollbackDialog key={projectId} onCreate={async (id, file, keep) => {
++                    const original = nodesRef.current.find(n => n.id === id);
++                    if (!original || isViewerRef.current) throw new Error("原节点已移除或画布只读");
++                    const x = original.position.x + original.width + VIDEO_NODE_MAX_WIDTH / 2 + 48;
++                    let y = original.position.y + original.height / 2;
++                    while (nodesRef.current.some(n => Math.abs(n.position.x + n.width / 2 - x) < (n.width + VIDEO_NODE_MAX_WIDTH) / 2 &&
++                        Math.abs(n.position.y + n.height / 2 - y) < (n.height + VIDEO_NODE_MAX_HEIGHT) / 2)) {
++                        y += VIDEO_NODE_MAX_HEIGHT + 32;
++                    }
++                    await createVideoFileNode(file, { x, y }, original.title + " · H3 f" + (keep - 1));
++                }} />}
+                 <InfiniteCanvas
+                     containerRef={containerRef}
+                     viewport={viewport}
+diff --git a/web/src/services/api/__tests__/director-2pass-tela-workflow.test.ts b/web/src/services/api/__tests__/director-2pass-tela-workflow.test.ts
+new file mode 100644
+index 0000000..e36fdc7
+--- /dev/null
++++ b/web/src/services/api/__tests__/director-2pass-tela-workflow.test.ts
+@@ -0,0 +1,120 @@
++import { describe, expect, it } from "vitest";
++import {
++    DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW,
++    getWorkflowForModelProfile,
++} from "../comfyui-default-workflows";
++import { dispatchComfyuiModelWorkflow, getModelProfile } from "../models";
++import { isModelSupportedByHost, createModelChannel } from "@/stores/use-config-store";
++
++type WorkflowNode = {
++    class_type?: string;
++    inputs?: Record<string, unknown>;
++    _meta?: { title?: string };
++};
++
++describe("MiniMax H3 Director 2-Pass Tela Dual-GPU Spark workflow", () => {
++    const modelId = "omni-video-minimax-h3-director-2pass-tela";
++
++    it("registers profile, builtin workflow, and host support", () => {
++        const profile = getModelProfile(modelId);
++        expect(profile).toBeDefined();
++        expect(getWorkflowForModelProfile(modelId)).toBe(
++            DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW,
++        );
++        const channel = createModelChannel({ supportedModelIds: ["omni-video-minimax-h3-fp8-4step-pdmd"] });
++        expect(isModelSupportedByHost(channel, modelId)).toBe(true);
++    });
++
++    it("wires TelaH3RemoteModelLoader (spark=on, auto 2-GPU TP), BlockSparseAttention (spark-attn), and 17f rollback cache", () => {
++        const wf = DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW.json as Record<string, WorkflowNode>;
++        expect(wf["127"]?.class_type).toBe("UNETLoader");
++        expect(wf["145"]?.class_type).toBe("LoraLoaderModelOnly");
++        expect(wf["156"]?.class_type).toBe("ModelAttentionBackend");
++        expect(wf["165"]?.class_type).toBe("BlockSparseAttention");
++        expect(wf["165"]?.inputs?.selection).toBe("spark-attn");
++        expect(wf["165"]?.inputs?.["selection.keep_percent"]).toBe(20.0);
++
++        expect(wf["170"]?.class_type).toBe("TelaH3RemoteModelLoader");
++        expect(wf["170"]?.inputs?.backend).toBe("auto");
++        expect(wf["170"]?.inputs?.auto_launch).toBe(true);
++        expect(wf["170"]?.inputs?.tp_devices).toBe("auto");
++        expect(wf["170"]?.inputs?.lora_mode).toBe("auto");
++        expect(wf["170"]?.inputs?.spark).toBe("on");
++        expect(wf["170"]?.inputs?.auto_free_vram).toBe(true);
++        expect(wf["170"]?.inputs?.native_model).toEqual(["165", 0]);
++
++        expect(wf["160"]?.inputs?.model).toEqual(["170", 0]);
++        expect(wf["904"]?.inputs?.model).toEqual(["170", 0]);
++        expect(wf["906"]?.class_type).toBe("MiniMaxH3TailLatentCache");
++        expect(wf["905"]?.class_type).toBe("SaveVideo");
++        expect(wf["905"]?.inputs?.filename_prefix).toBe("infinite_canvas/h3_director_tela");
++        expect(wf["905"]?.inputs?.video).toEqual(["906", 0]);
++    });
++
++    it("preserves Tela + Spark + rollback nodes while injecting/pruning C1 rollback continuation slots", () => {
++        const profile = getModelProfile(modelId)!;
++        const dispatched = dispatchComfyuiModelWorkflow(
++            profile,
++            DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW.json,
++            {
++                prompt: "Tela C1 continuation test",
++                width: 1184,
++                height: 672,
++                duration: 6,
++                seed: 20261221,
++                assetIds: ["crow.png"],
++                videoAssetIds: ["H3-cut-85.mp4"],
++                audioAssetIds: [],
++            },
++        ) as Record<string, WorkflowNode>;
++
++        // Prompt / size / duration / seed injected
++        expect(dispatched["931"]?.inputs?.value).toBe("Tela C1 continuation test");
++        expect(dispatched["932"]?.inputs?.value).toBe(1184);
++        expect(dispatched["933"]?.inputs?.value).toBe(672);
++        expect(dispatched["934"]?.inputs?.value).toBe(6);
++        expect(dispatched["935"]?.inputs?.value).toBe(20261221);
++
++        // Used slots injected, unused slots pruned from CanvasBridge
++        expect(dispatched["911"]?.inputs?.image).toBe("crow.png");
++        expect(dispatched["925"]?.inputs?.file).toBe("H3-cut-85.mp4");
++        expect(dispatched["912"]).toBeUndefined();
++        expect(dispatched["921"]).toBeUndefined();
++        expect(dispatched["901"]?.inputs?.image_1).toEqual(["911", 0]);
++        expect(dispatched["901"]?.inputs?.prev_video).toEqual(["925", 0]);
++        expect(dispatched["901"]?.inputs?.image_2).toBeUndefined();
++        expect(dispatched["901"]?.inputs?.audio_1).toBeUndefined();
++
++        // Tela + Spark + Rollback archive chain completely intact
++        expect(dispatched["170"]?.class_type).toBe("TelaH3RemoteModelLoader");
++        expect(dispatched["170"]?.inputs?.native_model).toEqual(["165", 0]);
++        expect(dispatched["165"]?.inputs?.selection).toBe("spark-attn");
++        expect(dispatched["906"]?.class_type).toBe("MiniMaxH3TailLatentCache");
++        expect(dispatched["905"]?.inputs?.filename_prefix).toBe("infinite_canvas/h3_director_tela");
++    });
++
++    it("supports independent Ref2VA with 2 images + 1 audio and zero prev_video", () => {
++        const profile = getModelProfile(modelId)!;
++        const dispatched = dispatchComfyuiModelWorkflow(
++            profile,
++            DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW.json,
++            {
++                prompt: "Tela Ref2VA test",
++                width: 1184,
++                height: 672,
++                duration: 5,
++                seed: 12345,
++                assetIds: ["crow.png", "cabin.png"],
++                videoAssetIds: [],
++                audioAssetIds: ["warden.wav"],
++            },
++        ) as Record<string, WorkflowNode>;
++
++        expect(dispatched["911"]?.inputs?.image).toBe("crow.png");
++        expect(dispatched["912"]?.inputs?.image).toBe("cabin.png");
++        expect(dispatched["921"]?.inputs?.audio).toBe("warden.wav");
++        expect(dispatched["925"]).toBeUndefined();
++        expect(dispatched["901"]?.inputs?.prev_video).toBeUndefined();
++        expect(dispatched["170"]?.inputs?.spark).toBe("on");
++    });
++});
+diff --git a/web/src/services/api/comfyui-default-workflows.ts b/web/src/services/api/comfyui-default-workflows.ts
+index 58a4452..ecfcc62 100644
+--- a/web/src/services/api/comfyui-default-workflows.ts
++++ b/web/src/services/api/comfyui-default-workflows.ts
+@@ -8,6 +8,7 @@ import textQwen35Json from "@/assets/workflows/text_qwen3_5_api.json";
+ import omniVideoFp84StepPdmdJson from "@/assets/workflows/video_minimax_h3_omni_fp8_4step_pdmd_api.json";
+ import omniVideoInt8PikaJson from "@/assets/workflows/video_minimax_h3_omni_int8_6step_pika_api.json";
+ import omniVideoInt8SelfLiftJson from "@/assets/workflows/video_minimax_h3_omni_int8_6step_selflift_api.json";
++import omniVideoDirector2PassTelaJson from "@/assets/workflows/video_minimax_h3_director_2pass_tela_api.json";
+ import frameVideoFp84StepPdmdJson from "@/assets/workflows/video_minimax_h3_frame_fp8_4step_pdmd_api.json";
+ import frameVideoInt8PikaJson from "@/assets/workflows/video_minimax_h3_frame_int8_6step_pika_api.json";
+ import frameVideoInt8SelfLiftJson from "@/assets/workflows/video_minimax_h3_frame_int8_6step_selflift_api.json";
+@@ -84,6 +85,13 @@ export const DEFAULT_BUILTIN_COMFYUI_VIDEO_INT8_SELFLIFT_WORKFLOW: ComfyuiWorkfl
+     isBuiltin: true,
+ };
+ 
++export const DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW: ComfyuiWorkflow = {
++    name: "H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)",
++    json: omniVideoDirector2PassTelaJson as Record<string, unknown>,
++    createdAt: 0,
++    isBuiltin: true,
++};
++
+ export const DEFAULT_BUILTIN_COMFYUI_VIDEO_WORKFLOW: ComfyuiWorkflow = DEFAULT_BUILTIN_COMFYUI_VIDEO_INT8_SELFLIFT_WORKFLOW;
+ 
+ export const DEFAULT_BUILTIN_COMFYUI_FRAME_VIDEO_PDMD_WORKFLOW: ComfyuiWorkflow = {
+@@ -138,6 +146,8 @@ export const DEFAULT_COMFYUI_FACE_REFINE_WORKFLOW = DEFAULT_BUILTIN_COMFYUI_FACE
+ export function getWorkflowForModelProfile(modelId?: string): ComfyuiWorkflow | undefined {
+     if (!modelId) return undefined;
+     switch (modelId) {
++        case "omni-video-minimax-h3-director-2pass-tela":
++            return DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW;
+         case "omni-video-minimax-h3-fp8-4step-pdmd":
+         case "video_minimax_h3_omni":
+             return DEFAULT_BUILTIN_COMFYUI_VIDEO_PDMD_WORKFLOW;
+@@ -292,6 +302,16 @@ export function getDefaultComfyWorkflowItems(channel?: { id?: string; name?: str
+             isDefault: true,
+             description: "Qwen3.5 4B 本地端侧提示词扩写与视觉反推工作流",
+         },
++        {
++            id: `${prefix}-omni-video-minimax-h3-director-2pass-tela`,
++            name: "H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)",
++            category: "omniVideo",
++            json: DEFAULT_BUILTIN_COMFYUI_VIDEO_DIRECTOR_2PASS_TELA_WORKFLOW.json,
++            createdAt: 0,
++            isBuiltin: true,
++            isDefault: false,
++            description: "Tela 双卡/单卡自动桥接 (backend=auto, spark=on) + 8+4 2-Pass (0.6x)，支持 0~9 图、0~3 音频、22 帧潜空间续接与 17 帧回退",
++        },
+         {
+             id: `${prefix}-omni-video-minimax-h3-fp8-4step-pdmd`,
+             name: "MiniMax H3 全能 (FP8 4步 PDMD)",
+diff --git a/web/src/services/api/h3-rollback.ts b/web/src/services/api/h3-rollback.ts
+new file mode 100644
+index 0000000..d565c62
+--- /dev/null
++++ b/web/src/services/api/h3-rollback.ts
+@@ -0,0 +1,37 @@
++import { getChannelBaseUrl, getChannelToken, useConfigStore } from "@/stores/use-config-store";
++
++export async function openH3Archive(blob: Blob) {
++    const { channels, channelId } = useConfigStore.getState().config;
++    const channel = channels.find(c => c.id === channelId && c.apiFormat === "comfyui") ?? channels.find(c => c.apiFormat === "comfyui");
++    if (!channel) throw new Error("请先配置本机 ComfyUI 渠道");
++    const base = getChannelBaseUrl(channel);
++    if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname)) {
++        throw new Error("潜空间回退仅支持本机 ComfyUI 渠道");
++    }
++    if (!crypto.subtle) throw new Error("请通过 localhost 或 127.0.0.1 打开画布");
++    const bytes = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
++    const sha = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
++    const token = getChannelToken(channel);
++    async function request(steps: number) {
++        const response = await fetch(base + "/h3-canvas/rollback", {
++            method: "POST",
++            headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
++            body: JSON.stringify({ sha, size: blob.size, steps }),
++        }).catch(() => { throw new Error("无法连接本机 ComfyUI，请检查服务地址和跨域设置"); });
++        if (!response.ok) {
++            const detail = await response.json().catch(() => null);
++            throw new Error(detail?.error || (response.status === 403 ? "请通过 localhost 或 127.0.0.1 打开画布" : "回退接口未就绪，请重启 ComfyUI 并检查 ComfyUI-Tela-H3-Bridge 插件"));
++        }
++        return response;
++    }
++    const { frames, maxSteps } = await (await request(0)).json();
++    if (!Number.isInteger(frames) || maxSteps < 1) throw new Error("视频太短，无法保留 22 帧引导");
++    return {
++        frames: Number(frames), maxSteps: Number(maxSteps),
++        async cut(steps: number) {
++            const data = await (await request(steps)).blob();
++            if (data.type !== "video/mp4") throw new Error("未收到有效的裁剪视频");
++            return new File([data], "H3-cut-" + (frames - steps * 17) + ".mp4", { type: data.type });
++        },
++    };
++}
+diff --git a/web/src/services/api/models/index.ts b/web/src/services/api/models/index.ts
+index 00fddc4..c10d77f 100644
+--- a/web/src/services/api/models/index.ts
++++ b/web/src/services/api/models/index.ts
+@@ -5,6 +5,7 @@ import type {
+     WorkflowModelProfile,
+ } from "./types";
+ import {
++    videoMinimaxH3Director2PassTelaProfile,
+     videoMinimaxH3OmniFp8PdmdProfile,
+     videoMinimaxH3OmniInt8PikaProfile,
+     videoMinimaxH3OmniInt8SelfLiftProfile,
+@@ -57,6 +58,7 @@ export * from "./constraint-engine";
+  */
+ export const BUILTIN_VIDEO_WORKFLOW_MODELS: WorkflowModelProfile[] = [
+     videoMinimaxH3OmniFp8PdmdProfile,
++    videoMinimaxH3Director2PassTelaProfile,
+     videoMinimaxH3FrameFp8PdmdProfile,
+     videoMinimaxH3OmniInt8SelfLiftProfile,
+     videoMinimaxH3FrameInt8SelfLiftProfile,
+diff --git a/web/src/services/api/models/video-minimax-h3-omni.ts b/web/src/services/api/models/video-minimax-h3-omni.ts
+index c3a934b..4d3f1ca 100644
+--- a/web/src/services/api/models/video-minimax-h3-omni.ts
++++ b/web/src/services/api/models/video-minimax-h3-omni.ts
+@@ -211,6 +211,27 @@ export const videoMinimaxH3OmniInt8SelfLiftProfile: WorkflowModelProfile = {
+     },
+ };
+ 
++export const videoMinimaxH3Director2PassTelaProfile: WorkflowModelProfile = {
++    ...videoMinimaxH3OmniInt8SelfLiftProfile,
++    id: "omni-video-minimax-h3-director-2pass-tela",
++    name: "H3 导演台 2-Pass (Tela 双卡 · Spark · 8+4)",
++    shortName: "H3 导演台 · Tela",
++    steps: 12,
++    description: "基于 TelaH3RemoteModelLoader (backend=auto, spark=on, 单卡/双卡自动切换) + 8+4 2-Pass，支持 0~9 图、0~3 音频、22 帧潜空间续接与 17 帧潜空间回退。",
++    capabilityConfig: {
++        ...videoMinimaxH3OmniInt8SelfLiftProfile.capabilityConfig,
++        size: {
++            ...videoMinimaxH3OmniInt8SelfLiftProfile.capabilityConfig.size!,
++            values: ["1184x672", "672x1184", ...MINIMAX_H3_SIZES],
++            default: "1184x672",
++        },
++        duration: {
++            ...videoMinimaxH3OmniInt8SelfLiftProfile.capabilityConfig.duration!,
++            default: 10,
++        },
++    },
++};
++
+ /**
+  * 历史别名兼容
+  */
+diff --git a/web/src/stores/use-config-store.ts b/web/src/stores/use-config-store.ts
+index ae86796..7e6b7eb 100644
+--- a/web/src/stores/use-config-store.ts
++++ b/web/src/stores/use-config-store.ts
+@@ -195,6 +195,7 @@ export const COMFYUI_DEFAULT_MODELS: ChannelModel[] = COMFYUI_BUILTIN_DEFAULT_MO
+  * 默认主机支持的视频模型 ID 清单（开箱即用支持 2 款 MiniMax H3 FP8 极速 + 4 款 INT8 量化模型）
+  */
+ export const DEFAULT_SUPPORTED_VIDEO_MODEL_IDS: string[] = [
++    "omni-video-minimax-h3-director-2pass-tela",
+     "omni-video-minimax-h3-fp8-4step-pdmd",
+     "frame-video-minimax-h3-fp8-4step-pdmd",
+     "omni-video-minimax-h3-int8-6step-selflift",
+@@ -252,6 +253,7 @@ export const DEFAULT_SUPPORTED_MODEL_IDS: string[] = [
+  */
+ export function isModelSupportedByHost(channel: ModelChannel | undefined, modelId: string): boolean {
+     if (!channel) return false;
++    if (modelId === "omni-video-minimax-h3-director-2pass-tela") return true;
+     if (!channel.supportedModelIds || channel.supportedModelIds.length === 0) {
+         return true;
+     }

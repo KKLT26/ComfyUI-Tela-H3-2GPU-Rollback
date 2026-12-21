@@ -1093,22 +1093,57 @@ class MiniMaxH3RollbackContinuePlan:
 # Optional HTTP endpoint `POST /h3-canvas/rollback` (external frontend compatibility)
 # ---------------------------------------------------------------------------
 
+def exact_cut_cache_path(video: Any) -> str | None:
+    """Return cached 17f rollback `.pt` path for an exported/trimmed H3 MP4 (file or stream hash)."""
+    src = _extract_video_path(video)
+    if src is None:
+        return None
+    try:
+        import av
+
+        with av.open(str(src)) as c:
+            tag = c.metadata.get("comment", "")
+    except Exception:
+        tag = ""
+    if not tag.startswith(TAG):
+        return None
+    by_file = archive_root() / f"cut_{sha256_file(src)}.pt"
+    if by_file.is_file():
+        logger.info("[H3 Rollback17F] Exact cut cache HIT (file): %s", by_file.name)
+        return str(by_file)
+    try:
+        skey, _, _, _ = stream_identity(src)
+        by_stream = archive_root() / f"cut_stream_{skey}.pt"
+        if by_stream.is_file():
+            logger.info("[H3 Rollback17F] Exact cut cache HIT (stream): %s", by_stream.name)
+            return str(by_stream)
+    except Exception:
+        pass
+    raise ValueError("H3 cut cache missing or clip modified; re-export rollback cut from original clip")
+
+
 def _locate_output_mp4(sha: str, size: int) -> tuple[Path, Path, int]:
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) or type(size) is not int or not 0 < size <= 512 * (1024 ** 2):
         raise ValueError("Invalid video sha256 or size > 512 MiB")
     out_root = Path(folder_paths.get_output_directory())
-    search_dirs = [out_root / "infinite_canvas", out_root]
-    for directory in search_dirs:
-        if not directory.is_dir():
+    ic_dir = out_root / "infinite_canvas"
+    candidates: list[Path] = []
+    if ic_dir.is_dir():
+        candidates.extend(ic_dir.rglob("*.mp4"))
+    if out_root.is_dir():
+        candidates.extend(out_root.glob("*.mp4"))
+    seen: set[Path] = set()
+    for p in candidates:
+        if p in seen or p.is_symlink() or not p.is_file():
             continue
-        for p in directory.glob("*.mp4"):
-            if p.is_symlink() or not p.is_file() or p.stat().st_size != size or sha256_file(p) != sha:
-                continue
-            key, n, _, _ = stream_identity(p)
-            cache = archive_root() / f"{key}.pt"
-            if cache.is_file():
-                return p, cache, n
-            raise ValueError("Archive .pt missing for this clip; generate with MiniMaxH3Archive17F enabled")
+        seen.add(p)
+        if p.stat().st_size != size or sha256_file(p) != sha:
+            continue
+        key, n, _, _ = stream_identity(p)
+        cache = archive_root() / f"{key}.pt"
+        if cache.is_file():
+            return p, cache, n
+        raise ValueError("Archive .pt missing for this clip; generate with MiniMaxH3Archive17F or MiniMaxH3TailLatentCache enabled")
     raise ValueError("Original clip not found in ComfyUI output directory")
 
 

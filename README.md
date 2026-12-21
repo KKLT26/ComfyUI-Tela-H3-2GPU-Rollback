@@ -1,6 +1,6 @@
 # ComfyUI-Tela-H3-2GPU-Rollback
 
-[中文文档](./README_CN.md) · [Usage Guide (ZH)](./docs/USAGE_CN.md) · [Kaggle 2× T4 Evaluation](./kaggle/README.md)
+[中文文档](./README_CN.md) · [Usage Guide (ZH)](./docs/USAGE_CN.md) · [Infinite Canvas Integration](./integrations/infinite-canvas/README.md) · [Kaggle 2× T4 Evaluation](./kaggle/README.md)
 
 Zero-NCCL 2-GPU Megatron tensor parallelism for [sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.24`, `sm_75 / 86 / 89 / 120`) and a standalone ComfyUI bridge (`ComfyUI-Tela-H3-Bridge`) supporting pure-latent DiT execution (`POST /v1/h3/eval`), 17-frame latent rollback (bypassing VAE re-encoding), and multi-segment continuation for [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
 
@@ -117,6 +117,7 @@ tela serve --tp-devices 0,1 --preload-codecs off
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
 4. Restart ComfyUI and load [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json).
+5. For open-source infinite-canvas frontends (standalone API workflow JSON, `v0.26.0` git patch for [ZhuYichuan/infinite-canvas](https://github.com/ZhuYichuan/infinite-canvas), or AI-agent wiring for custom canvases), see [`integrations/infinite-canvas/README.md`](./integrations/infinite-canvas/README.md).
 
 Standalone server invocation (optional):
 ```bash
@@ -145,6 +146,11 @@ Standalone server invocation (optional):
 │   ├── rollback_17f.py
 │   └── js/h3_rollback_picker.js
 ├── examples/director_2pass_tela_rollback17f_workflow.json
+├── integrations/infinite-canvas/
+│   ├── README_CN.md
+│   ├── README.md
+│   ├── video_minimax_h3_director_2pass_tela_api.json
+│   └── infinite_canvas_tela_rollback17f.patch
 ├── scripts/
 └── kaggle/
 ```
