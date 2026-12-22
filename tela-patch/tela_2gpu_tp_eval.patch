@@ -540,10 +540,10 @@ index e2a06b3..2215681 100644
  struct Family {
 diff --git a/native/src/kernels/common/peer_comm.cu b/native/src/kernels/common/peer_comm.cu
 new file mode 100644
-index 0000000..7fedf1a
+index 0000000..0fa4aa3
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.cu
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,496 @@
 +#include "kernels/common/peer_comm.h"
 +
 +#include "core/check.h"
@@ -798,7 +798,9 @@ index 0000000..7fedf1a
 +int PeerChannel::begin_timer(cudaStream_t s0) {
 +  if (!timing_enabled_) return -1;
 +  constexpr int k_max_timer_slots = 512;
-+  if (pending_timers_ >= k_max_timer_slots) return -1;
++  if (pending_timers_ >= k_max_timer_slots) {
++    flush_timing(s0);
++  }
 +  gpu::DeviceGuard dg(dev0_);
 +  if (pending_timers_ >= static_cast<int>(t_begin_.size())) {
 +    t_begin_.push_back(gpu::Event::create(0));
@@ -2676,7 +2678,7 @@ index 0957107..7bfbbae 100644
    if (skip_block_mask != 0) return {false, k_off_slg};
    if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
 diff --git a/native/src/models/h3/dit_sampler.cpp b/native/src/models/h3/dit_sampler.cpp
-index 6ee6e33..eb53d42 100644
+index 6ee6e33..642a972 100644
 --- a/native/src/models/h3/dit_sampler.cpp
 +++ b/native/src/models/h3/dit_sampler.cpp
 @@ -15,6 +15,7 @@
@@ -2792,7 +2794,17 @@ index 6ee6e33..eb53d42 100644
        prev_no_kf = cur_no_kf;
      }
      detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
-@@ -1501,6 +1516,16 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
+@@ -1378,6 +1393,9 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
+     const bool skip = (step + 1 < run_steps) && cache.should_skip(attention, step, steps);
+     const int eval_h = trace.video_h(request), eval_w = trace.video_w(request);
+     result.step_ms.push_back(timer.elapsed_ms(stream, [&] { run_one_step(step, eval_idx, sub, skip); }));
++    if (model.tp_rt && model.tp_rt->comm && model.tp_rt->comm->timing_enabled()) {
++      model.tp_rt->comm->flush_timing(stream);
++    }
+     const int done_eval = eval_idx + (sub ? 1 : 0);
+     eval_idx += sub ? 2 : 1;
+     cache.finish_snapshot();
+@@ -1501,6 +1519,16 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
    const plan::Settings eff_attn = effective_step_attention(request, attention, false);
    controlnet::prepare(model, request, eff_attn, stream);
    prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
@@ -2809,7 +2821,7 @@ index 6ee6e33..eb53d42 100644
  }
  
  Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-@@ -1519,6 +1544,17 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
+@@ -1519,6 +1547,17 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
    b.qkv_cfg_branch = 0;
    upload_request_inputs(model, request, stream);
    detail::init_render_tables(model, request, eff_attn, stream);
@@ -2827,7 +2839,7 @@ index 6ee6e33..eb53d42 100644
    if (has_cfg) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
  
    const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
-@@ -1538,6 +1574,29 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
+@@ -1538,6 +1577,37 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
    DwdCapture dwd_capture{};
    run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
                     stream);
@@ -2841,18 +2853,26 @@ index 6ee6e33..eb53d42 100644
 +    double dit_ms = 0.0;
 +    for (double s : result.step_ms) dit_ms += s;
 +    const PeerStats& st = rt.comm->stats();
-+    const double compute_ms = std::max(0.0, dit_ms - st.comm_ms);
-+    const double comm_pct = dit_ms > 0.0 ? (100.0 * st.comm_ms / dit_ms) : 0.0;
-+    const double eff_uni_gbps =
-+        st.comm_ms > 0.0 ? (double(st.allreduce_bytes + st.broadcast_bytes) / 1e9) / (st.comm_ms / 1e3) : 0.0;
-+    log("[tela:tp]",
-+        std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
-+                    "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rank0_mib={:.1f} rank1_mib={:.1f}",
-+                    peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
-+                    result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allreduce_count,
-+                    st.broadcast_count, eff_uni_gbps,
-+                    double(model.heap.mapped() + model.arena.capacity()) / 1048576.0,
-+                    double(rt.peer->heap.mapped() + rt.peer->arena.capacity()) / 1048576.0));
++    const double rank0_mib = double(model.heap.mapped() + model.arena.capacity()) / 1048576.0;
++    const double rank1_mib = double(rt.peer->heap.mapped() + rt.peer->arena.capacity()) / 1048576.0;
++    if (rt.comm->timing_enabled()) {
++      const double compute_ms = std::max(0.0, dit_ms - st.comm_ms);
++      const double comm_pct = dit_ms > 0.0 ? (100.0 * st.comm_ms / dit_ms) : 0.0;
++      const double eff_uni_gbps =
++          st.comm_ms > 0.0 ? (double(st.allreduce_bytes + st.broadcast_bytes) / 1e9) / (st.comm_ms / 1e3) : 0.0;
++      log("[tela:tp]",
++          std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
++                      "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rank0_mib={:.1f} rank1_mib={:.1f}",
++                      peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
++                      result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allreduce_count,
++                      st.broadcast_count, eff_uni_gbps, rank0_mib, rank1_mib));
++    } else {
++      log("[tela:tp]",
++          std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms=N/A comm_ms=N/A "
++                      "(timing=off) allreduces={} bcasts={} eff_bw=N/A rank0_mib={:.1f} rank1_mib={:.1f}",
++                      peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
++                      result.step_ms.size(), dit_ms, st.allreduce_count, st.broadcast_count, rank0_mib, rank1_mib));
++    }
 +  }
  
    const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;

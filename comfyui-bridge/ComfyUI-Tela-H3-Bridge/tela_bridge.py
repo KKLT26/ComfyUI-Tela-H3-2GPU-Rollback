@@ -877,6 +877,7 @@ def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
                 if ratio_s < 0.65:
                     reasons.append(f"SM count ratio {ratio_s:.2f} < 0.65")
         except Exception as exc:
+            reasons.append(f"GPU property query failed: {exc}")
             if log:
                 logger.warning("[TelaBridge] Failed to query GPU %d/%d properties: %s", d0, d1, exc)
         return reasons, summary
@@ -1128,7 +1129,12 @@ def _ensure_managed_tela_serve(
     lora_specs = _build_lora_specs(resolved_tp)
     desired_cfg = _make_cfg(resolved_tp, lora_specs)
 
-    def _launch_once(cur_tp: str, cur_lora_specs: list[str], cur_cfg: tuple[Any, ...]) -> None:
+    def _launch_once(
+        cur_tp: str,
+        cur_lora_specs: list[str],
+        cur_cfg: tuple[Any, ...],
+        auto_fallback: bool = False,
+    ) -> None:
         global _ATEXIT_REGISTERED
         assert exe is not None
         child_env = _build_tela_child_env(exe)
@@ -1152,11 +1158,15 @@ def _ensure_managed_tela_serve(
         for spec in cur_lora_specs:
             cmd += ["--lora", spec]
         if cur_tp == "emulate2":
+            child_env.pop("TELA_TP_DEVICES", None)
             cmd += ["--tp-emulate", "2"]
         elif "," in cur_tp:
+            child_env.pop("TELA_TP_EMULATE", None)
             cmd += ["--tp-devices", cur_tp]
-        elif cur_tp and cur_tp != "0":
-            cmd += ["--device", cur_tp]
+        else:
+            child_env.pop("TELA_TP_DEVICES", None)
+            child_env.pop("TELA_TP_EMULATE", None)
+            cmd += ["--device", cur_tp or "0", "--tp-devices", "off"]
         if host_bounce_env:
             cmd += ["--tp-host-bounce", "on"]
 
@@ -1194,7 +1204,13 @@ def _ensure_managed_tela_serve(
             if not _ATEXIT_REGISTERED:
                 atexit.register(_shutdown_all_managed_servers)
                 _ATEXIT_REGISTERED = True
-            _MANAGED_SERVERS[base_url] = {"proc": proc, "cfg": cur_cfg, "log_file": log_f, "log_path": log_path}
+            _MANAGED_SERVERS[base_url] = {
+                "proc": proc,
+                "cfg": cur_cfg,
+                "log_file": log_f,
+                "log_path": log_path,
+                "auto_fallback": auto_fallback,
+            }
 
         # Wait until ready=true (outside lock so /free doesn't deadlock)
         t0 = time.perf_counter()
@@ -1229,6 +1245,7 @@ def _ensure_managed_tela_serve(
             if (
                 tp_devices == "auto"
                 and resolved_tp == "0,1"
+                and existing.get("auto_fallback") is True
                 and proc is not None
                 and proc.poll() is None
                 and existing.get("cfg") == _make_cfg("0", _build_lora_specs("0"))
@@ -1270,7 +1287,7 @@ def _ensure_managed_tela_serve(
             )
             fb_loras = _build_lora_specs("0")
             fb_cfg = _make_cfg("0", fb_loras)
-            _launch_once("0", fb_loras, fb_cfg)
+            _launch_once("0", fb_loras, fb_cfg, auto_fallback=True)
             return True, "0", 1
         raise
 
