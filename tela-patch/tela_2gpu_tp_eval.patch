@@ -201,7 +201,7 @@ index 0000000..cb95bcb
 +  return 0;
 +}
 diff --git a/native/apps/tela/cli.h b/native/apps/tela/cli.h
-index a275a02..41b7fb3 100644
+index a275a02..352ebfc 100644
 --- a/native/apps/tela/cli.h
 +++ b/native/apps/tela/cli.h
 @@ -30,7 +30,7 @@ inline std::string usage_text() {
@@ -209,7 +209,7 @@ index a275a02..41b7fb3 100644
        "                   [--canvas <image|video|latent.safetensors>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix] [--dub <video>]\n"
        "                   [--controlnet <file>[:strength[:start[:end]]]] [--control <image|video>]\n"
 -      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
-+      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--tp-devices <d0,d1|off>] [--tp-emulate <1|2>] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
++      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--tp-devices <d0,d1|off>] [--tp-emulate <1|2>] [--tp-host-bounce on|off] [--tp-timing on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
        "                   [--upscaler <name|path|off>[:x<scale>][:vae=<path>][:quant=int8|bf16][:detail=<0..1>][:interval=<n>][:color-fix=lab|wavelet|adain|off][:batch=<4k+1>][:overlap=<n>][:tile=<px>][:tile-overlap=<px>][:noise=<f>][:seed=<n>]]\n"
        "                   [--latent-upscaler <name|path|off>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<1|2>][:size=<WxH>|:x<scale>]]\n"
        "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
@@ -242,10 +242,20 @@ index db47265..0359330 100644
    HttpServer server(std::move(backend), cfg.host, cfg.port);
    server.start();
 diff --git a/native/apps/tela/serve/routes.cpp b/native/apps/tela/serve/routes.cpp
-index bde1fd7..2a9c4ce 100644
+index bde1fd7..599752e 100644
 --- a/native/apps/tela/serve/routes.cpp
 +++ b/native/apps/tela/serve/routes.cpp
-@@ -1073,8 +1073,9 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
+@@ -460,6 +460,9 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
+             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
+              {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
+              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
++             {"tp_world", rs.tp_world}, {"tp_mode", rs.tp_mode ? rs.tp_mode : "single"},
++             {"tp_dev0", rs.tp_dev0}, {"tp_dev1", rs.tp_dev1},
++             {"resident_blocks", rs.resident_blocks}, {"peer_resident_blocks", rs.peer_resident_blocks},
+              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
+              {"jobs_queued", queued}, {"jobs_in_progress", running},
+              {"residency",
+@@ -1073,8 +1076,9 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
        single_segment_between(p, "/v1/videos/", "/content") ||
        single_segment_between(p, "/v1/videos/", "/events"))
      return "GET";
@@ -257,7 +267,7 @@ index bde1fd7..2a9c4ce 100644
      return "POST";
    if (p == "/v1/videos") return "GET, POST";
    if (single_segment_suffix(p, "/v1/videos/")) return "GET, DELETE";
-@@ -1181,6 +1182,26 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
+@@ -1181,6 +1185,26 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
      send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
      return;
    }
@@ -499,10 +509,23 @@ index 1b69337..0ad3bbf 100644
  std::string resolved_preset_label(const tela_engine* engine);
  enum class RefModKind : std::uint8_t { image, video, audio };
 diff --git a/native/src/engine/pipeline.h b/native/src/engine/pipeline.h
-index e2a06b3..91c2d39 100644
+index e2a06b3..2215681 100644
 --- a/native/src/engine/pipeline.h
 +++ b/native/src/engine/pipeline.h
-@@ -132,6 +132,12 @@ struct Pipeline {
+@@ -52,6 +52,12 @@ struct ResidencyStatus {
+   std::uint64_t aux_evictions = 0;
+   std::uint64_t heap_parks = 0;
+   const char* degraded_reason = "";
++  int tp_world = 1;
++  int tp_dev0 = -1;
++  int tp_dev1 = -1;
++  const char* tp_mode = "single";
++  int resident_blocks = 0;
++  int peer_resident_blocks = -1;
+ };
+ static_assert(std::is_trivially_copyable_v<ResidencyStatus>);
+ 
+@@ -132,6 +138,12 @@ struct Pipeline {
    virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
    virtual ResidencyStatus residency_status() const noexcept { return {}; }
    virtual PreviewFramesView preview_frames() const noexcept { return {}; }
@@ -517,16 +540,21 @@ index e2a06b3..91c2d39 100644
  struct Family {
 diff --git a/native/src/kernels/common/peer_comm.cu b/native/src/kernels/common/peer_comm.cu
 new file mode 100644
-index 0000000..c957a65
+index 0000000..7fedf1a
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.cu
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,494 @@
 +#include "kernels/common/peer_comm.h"
 +
 +#include "core/check.h"
++#include "core/log.h"
 +#include "core/math.h"
 +
 +#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <format>
 +#include <stdexcept>
 +
 +namespace tela {
@@ -556,14 +584,80 @@ index 0000000..c957a65
 +  dst[idx] = __float2bfloat16_rn(__bfloat162float(dst[idx]) + __bfloat162float(src[idx]));
 +}
 +
-+void enable_peer_access_if_needed(int from_dev, int to_dev) {
-+  gpu::DeviceGuard dg(from_dev);
++bool try_enable_peer_access(int from_dev, int to_dev, cudaError_t* out_err) noexcept {
++  gpu::NothrowDeviceGuard dg(from_dev);
 +  const cudaError_t err = cudaDeviceEnablePeerAccess(to_dev, 0);
++  if (err == cudaSuccess) return true;
 +  if (err == cudaErrorPeerAccessAlreadyEnabled) {
 +    (void)cudaGetLastError();
-+    return;
++    return true;
 +  }
-+  CUDA_CHECK(err);
++  (void)cudaGetLastError();
++  if (out_err) *out_err = err;
++  return false;
++}
++
++bool probe_p2p_roundtrip(int dev0, int dev1, cudaError_t* out_err) noexcept {
++  constexpr std::size_t k_words = 64;
++  constexpr std::size_t k_bytes = k_words * sizeof(std::uint32_t);
++  std::array<std::uint32_t, k_words> h_src{};
++  std::array<std::uint32_t, k_words> h_dst{};
++  for (std::size_t i = 0; i < k_words; ++i) h_src[i] = 0xA5A50000u ^ static_cast<std::uint32_t>(i * 2654435761u);
++
++  void* d0_in = nullptr;
++  void* d0_out = nullptr;
++  void* d1_buf = nullptr;
++  cudaError_t err = cudaSuccess;
++
++  auto cleanup = [&]() noexcept {
++    if (d0_in || d0_out) {
++      gpu::NothrowDeviceGuard dg(dev0);
++      if (d0_in) (void)cudaFree(d0_in);
++      if (d0_out) (void)cudaFree(d0_out);
++    }
++    if (d1_buf) {
++      gpu::NothrowDeviceGuard dg(dev1);
++      (void)cudaFree(d1_buf);
++    }
++    (void)cudaGetLastError();
++  };
++
++  {
++    gpu::NothrowDeviceGuard dg(dev0);
++    if ((err = cudaMalloc(&d0_in, k_bytes)) != cudaSuccess ||
++        (err = cudaMalloc(&d0_out, k_bytes)) != cudaSuccess ||
++        (err = cudaMemcpy(d0_in, h_src.data(), k_bytes, cudaMemcpyHostToDevice)) != cudaSuccess ||
++        (err = cudaMemset(d0_out, 0, k_bytes)) != cudaSuccess) {
++      if (out_err) *out_err = err;
++      cleanup();
++      return false;
++    }
++  }
++  {
++    gpu::NothrowDeviceGuard dg(dev1);
++    if ((err = cudaMalloc(&d1_buf, k_bytes)) != cudaSuccess ||
++        (err = cudaMemset(d1_buf, 0, k_bytes)) != cudaSuccess) {
++      if (out_err) *out_err = err;
++      cleanup();
++      return false;
++    }
++  }
++  if ((err = cudaMemcpyPeer(d1_buf, dev1, d0_in, dev0, k_bytes)) != cudaSuccess ||
++      (err = cudaMemcpyPeer(d0_out, dev0, d1_buf, dev1, k_bytes)) != cudaSuccess) {
++    if (out_err) *out_err = err;
++    cleanup();
++    return false;
++  }
++  {
++    gpu::NothrowDeviceGuard dg(dev0);
++    if ((err = cudaMemcpy(h_dst.data(), d0_out, k_bytes, cudaMemcpyDeviceToHost)) != cudaSuccess) {
++      if (out_err) *out_err = err;
++      cleanup();
++      return false;
++    }
++  }
++  cleanup();
++  return std::memcmp(h_src.data(), h_dst.data(), k_bytes) == 0;
 +}
 +
 +}
@@ -606,13 +700,28 @@ index 0000000..c957a65
 +    can_p2p_ = false;
 +  } else {
 +    int a01 = 0, a10 = 0;
-+    CUDA_CHECK(cudaDeviceCanAccessPeer(&a01, dev0_, dev1_));
-+    CUDA_CHECK(cudaDeviceCanAccessPeer(&a10, dev1_, dev0_));
++    const cudaError_t q01 = cudaDeviceCanAccessPeer(&a01, dev0_, dev1_);
++    const cudaError_t q10 = cudaDeviceCanAccessPeer(&a10, dev1_, dev0_);
++    if (q01 != cudaSuccess || q10 != cudaSuccess) {
++      (void)cudaGetLastError();
++      a01 = 0;
++      a10 = 0;
++    }
 +    can_p2p_ = (a01 != 0 && a10 != 0);
 +    if (can_p2p_ && !force_host_bounce) {
-+      enable_peer_access_if_needed(dev0_, dev1_);
-+      enable_peer_access_if_needed(dev1_, dev0_);
-+      mode_ = PeerMode::p2p;
++      cudaError_t p2p_err = cudaSuccess;
++      const bool ok01 = try_enable_peer_access(dev0_, dev1_, &p2p_err);
++      const bool ok10 = ok01 && try_enable_peer_access(dev1_, dev0_, &p2p_err);
++      const bool ok_probe = ok10 && probe_p2p_roundtrip(dev0_, dev1_, &p2p_err);
++      if (ok_probe) {
++        mode_ = PeerMode::p2p;
++      } else {
++        log("[tela:tp]",
++            std::format("P2P enable/probe failed between GPU {} and GPU {} ({}); falling back to host_bounce",
++                        dev0_, dev1_, p2p_err != cudaSuccess ? cudaGetErrorString(p2p_err) : "data mismatch"));
++        can_p2p_ = false;
++        mode_ = PeerMode::host_bounce;
++      }
 +    } else {
 +      mode_ = PeerMode::host_bounce;
 +    }
@@ -688,6 +797,8 @@ index 0000000..c957a65
 +
 +int PeerChannel::begin_timer(cudaStream_t s0) {
 +  if (!timing_enabled_) return -1;
++  constexpr int k_max_timer_slots = 512;
++  if (pending_timers_ >= k_max_timer_slots) return -1;
 +  gpu::DeviceGuard dg(dev0_);
 +  if (pending_timers_ >= static_cast<int>(t_begin_.size())) {
 +    t_begin_.push_back(gpu::Event::create(0));
@@ -929,10 +1040,10 @@ index 0000000..c957a65
 +}
 diff --git a/native/src/kernels/common/peer_comm.h b/native/src/kernels/common/peer_comm.h
 new file mode 100644
-index 0000000..80e7239
+index 0000000..22e890b
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,87 @@
 +#pragma once
 +
 +#include "core/cuda_raii.h"
@@ -963,7 +1074,7 @@ index 0000000..80e7239
 +class PeerChannel {
 + public:
 +  PeerChannel(int dev0, int dev1, std::size_t initial_bytes = 0, bool force_host_bounce = false,
-+              bool enable_timing = true);
++              bool enable_timing = false);
 +  ~PeerChannel() noexcept;
 +  PeerChannel(const PeerChannel&) = delete;
 +  PeerChannel& operator=(const PeerChannel&) = delete;
@@ -972,6 +1083,8 @@ index 0000000..80e7239
 +  int dev0() const noexcept { return dev0_; }
 +  int dev1() const noexcept { return dev1_; }
 +  bool can_access_peer() const noexcept { return can_p2p_; }
++  bool timing_enabled() const noexcept { return timing_enabled_; }
++  int allocated_timer_slots() const noexcept { return static_cast<int>(t_begin_.size()); }
 +
 +  void ensure_capacity(std::size_t bytes);
 +
@@ -995,7 +1108,7 @@ index 0000000..80e7239
 +  int dev1_ = 0;
 +  bool can_p2p_ = false;
 +  PeerMode mode_ = PeerMode::emulate;
-+  bool timing_enabled_ = true;
++  bool timing_enabled_ = false;
 +
 +  std::size_t cap_bytes_ = 0;
 +  std::size_t half_cap_bytes_ = 0;
@@ -1114,7 +1227,7 @@ index 4af131d..006a3e7 100644
                               " (must be a power of 4 >= 4 dividing cols)");
    return static_cast<int>(gs_u64);
 diff --git a/native/src/models/h3/dit.cpp b/native/src/models/h3/dit.cpp
-index 40c573f..749b7a3 100644
+index 40c573f..413886a 100644
 --- a/native/src/models/h3/dit.cpp
 +++ b/native/src/models/h3/dit.cpp
 @@ -1,5 +1,6 @@
@@ -1280,7 +1393,7 @@ index 40c573f..749b7a3 100644
                    .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
    perf::Range nvtx_attn("attention");
    const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
-@@ -445,9 +454,323 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -445,9 +454,315 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                      const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
                      LiteCaPass* liteca = nullptr);
  
@@ -1535,14 +1648,10 @@ index 40c573f..749b7a3 100644
 +      prep0 = run_block_tp_attn(model, local0, at, mod, attention, model.buffers.h, stream, lr0, pbase0);
 +      prep1 = run_block_tp_attn(peer, local1, at, mod, attention, peer.buffers.h, peer_stream, lr1, pbase1);
 +    } else {
-+      rt.worker->submit([&] {
-+        prep1 = run_block_tp_attn(peer, local1, at, mod, attention, peer.buffers.h, peer_stream, lr1, pbase1);
-+      });
-+      {
-+        gpu::DeviceGuard dg(rt.dev0);
-+        prep0 = run_block_tp_attn(model, local0, at, mod, attention, model.buffers.h, stream, lr0, pbase0);
-+      }
-+      rt.worker->wait();
++      run_with_peer(
++          *rt.worker, rt.dev0,
++          [&] { prep1 = run_block_tp_attn(peer, local1, at, mod, attention, peer.buffers.h, peer_stream, lr1, pbase1); },
++          [&] { prep0 = run_block_tp_attn(model, local0, at, mod, attention, model.buffers.h, stream, lr0, pbase0); });
 +    }
 +
 +    // AllReduce #1: y0 = y1 = y0 + y1
@@ -1554,12 +1663,10 @@ index 40c573f..749b7a3 100644
 +      run_block_tp_mlp(model, local0, prep0, at, model.buffers.h, stream, lr0, pbase0);
 +      run_block_tp_mlp(peer, local1, prep1, at, peer.buffers.h, peer_stream, lr1, pbase1);
 +    } else {
-+      rt.worker->submit([&] { run_block_tp_mlp(peer, local1, prep1, at, peer.buffers.h, peer_stream, lr1, pbase1); });
-+      {
-+        gpu::DeviceGuard dg(rt.dev0);
-+        run_block_tp_mlp(model, local0, prep0, at, model.buffers.h, stream, lr0, pbase0);
-+      }
-+      rt.worker->wait();
++      run_with_peer(
++          *rt.worker, rt.dev0,
++          [&] { run_block_tp_mlp(peer, local1, prep1, at, peer.buffers.h, peer_stream, lr1, pbase1); },
++          [&] { run_block_tp_mlp(model, local0, prep0, at, model.buffers.h, stream, lr0, pbase0); });
 +    }
 +
 +    // AllReduce #2: y0 = y1 = y0 + y1
@@ -1571,12 +1678,10 @@ index 40c573f..749b7a3 100644
 +      run_block_tp_mlp_gate(model, prep0, model.buffers.h, stream);
 +      run_block_tp_mlp_gate(peer, prep1, peer.buffers.h, peer_stream);
 +    } else {
-+      rt.worker->submit([&] { run_block_tp_mlp_gate(peer, prep1, peer.buffers.h, peer_stream); });
-+      {
-+        gpu::DeviceGuard dg(rt.dev0);
-+        run_block_tp_mlp_gate(model, prep0, model.buffers.h, stream);
-+      }
-+      rt.worker->wait();
++      run_with_peer(
++          *rt.worker, rt.dev0,
++          [&] { run_block_tp_mlp_gate(peer, prep1, peer.buffers.h, peer_stream); },
++          [&] { run_block_tp_mlp_gate(model, prep0, model.buffers.h, stream); });
 +    }
 +
 +    blk_g0.release();
@@ -1604,7 +1709,7 @@ index 40c573f..749b7a3 100644
    const Weights& w = model.weights;
    const Buffers& b = model.buffers;
    const layout::Layout& layout = *view.layout;
-@@ -613,7 +936,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -613,7 +928,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const linear::Format format = precision.weights;
    const linear::Path lin_path = precision.linear;
    const bool fused_quant = linear::is_quantized(format);
@@ -1617,7 +1722,7 @@ index 40c573f..749b7a3 100644
  
    DitScratchBytes out;
    out.needs_full_y = !fuse_gate;
-@@ -624,7 +951,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -624,7 +943,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
    out.swiglu_quant = attention.swiglu_quant;
  
@@ -1626,7 +1731,7 @@ index 40c573f..749b7a3 100644
    const bool unaliased = out.head_groups > 1;
    if (out.qkv_chunk > 0) {
      out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
-@@ -632,9 +959,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -632,9 +951,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
        out.attn_ws =
            std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, g_heads, unaliased));
    } else {
@@ -1638,7 +1743,7 @@ index 40c573f..749b7a3 100644
    }
    out.attn_ws = round_up(out.attn_ws, std::size_t(256));
  
-@@ -648,14 +975,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -648,14 +967,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const nn::AdaNorm ada{.weight = &k_dummy_bf16, .eps = eps, .shift = &k_dummy_f32, .scale = &k_dummy_f32,
                          .stride = 6 * hidden, .ranges = &k_dummy_range, .count = 1};
    const nn::Tensor<__nv_bfloat16> h_text{nullptr, text, hidden}, attn_text{nullptr, text, k_inner};
@@ -1655,7 +1760,7 @@ index 40c573f..749b7a3 100644
      const std::size_t ref_attn_ws = round_up(attn::workspace_bytes(precision.dense, text, heads), std::size_t(256));
      scoped(ref_ac, [&] {
        make_linear(sized_weight(w.condition, hidden, text_dim), linear::Format::bf16, lin_path, w.condition_branch)
-@@ -694,29 +1021,29 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -694,29 +1013,29 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
      const linear::Path blk_path = path_for(blk_fmt, lin_path);
      scoped(ac, [&] {
        const nn::Linear qkv_lin =
@@ -1690,7 +1795,7 @@ index 40c573f..749b7a3 100644
                                   blk_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
      auto measure_mlp = [&](const nn::MlpHooks& hooks) {
        scoped(mc, [&] {
-@@ -1282,4 +1609,382 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
+@@ -1282,4 +1601,396 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
    capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);
  }
  
@@ -2064,17 +2169,31 @@ index 40c573f..749b7a3 100644
 +    gpu::DeviceGuard dg(model.tp_rt->dev1);
 +    gpu::sync_setup(model.tp_rt->peer_stream);
 +  }
++  if (model.tp_rt && model.tp_rt->comm) {
++    model.tp_rt->comm->flush_timing(stream);
++  }
 +
 +  out.eval_ms = elapsed(t_eval);
 +  out.tp_world = model.tp_world;
 +  out.resident_blocks = model.resident_blocks;
++  if (model.tp_rt && model.tp_rt->comm && model.tp_rt->peer) {
++    out.tp_mode = peer_mode_name(model.tp_rt->comm->mode());
++    out.tp_dev0 = model.tp_rt->dev0;
++    out.tp_dev1 = model.tp_rt->dev1;
++    out.peer_resident_blocks = model.tp_rt->peer->resident_blocks;
++  } else {
++    out.tp_mode = "single";
++    out.tp_dev0 = model.tp_device;
++    out.tp_dev1 = -1;
++    out.peer_resident_blocks = -1;
++  }
 +  session.last_step_idx = step_idx;
 +  return out;
 +}
 +
  }
 diff --git a/native/src/models/h3/dit.h b/native/src/models/h3/dit.h
-index b6a3b06..cd85592 100644
+index b6a3b06..2f10f1e 100644
 --- a/native/src/models/h3/dit.h
 +++ b/native/src/models/h3/dit.h
 @@ -49,6 +49,7 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
@@ -2103,7 +2222,7 @@ index b6a3b06..cd85592 100644
  
    Model();
    ~Model();
-@@ -356,6 +368,11 @@ struct W4A4LoadOptions {
+@@ -356,6 +368,13 @@ struct W4A4LoadOptions {
    std::uint64_t keep_int8_blocks_mask = 0;
    CalibrateProgress on_calibrate;
    std::vector<float> dial_condition_bias;
@@ -2112,10 +2231,12 @@ index b6a3b06..cd85592 100644
 +  int tp_dev0 = -1;
 +  int tp_dev1 = -1;
 +  bool tp_emulate = false;
++  bool tp_host_bounce = false;
++  bool tp_timing = false;
  };
  
  std::uint64_t parse_keep_int8_blocks(std::string_view value, int max_blocks = block_count);
-@@ -430,4 +447,69 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
+@@ -430,4 +449,73 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
  
  Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
  
@@ -2153,7 +2274,11 @@ index b6a3b06..cd85592 100644
 +  double refiner_ms = 0.0;
 +  double eval_ms = 0.0;
 +  int tp_world = 1;
++  const char* tp_mode = "single";
++  int tp_dev0 = -1;
++  int tp_dev1 = -1;
 +  int resident_blocks = 0;
++  int peer_resident_blocks = -1;
 +};
 +
 +struct EvalSession {
@@ -2734,10 +2859,10 @@ index 6ee6e33..eb53d42 100644
    result.video.resize(video_floats);
 diff --git a/native/src/models/h3/dit_tp.h b/native/src/models/h3/dit_tp.h
 new file mode 100644
-index 0000000..bcb4b26
+index 0000000..537ba8b
 --- /dev/null
 +++ b/native/src/models/h3/dit_tp.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,124 @@
 +#pragma once
 +
 +#include "core/check.h"
@@ -2782,11 +2907,14 @@ index 0000000..bcb4b26
 +    cv_.notify_one();
 +  }
 +
-+  void wait() {
++  std::exception_ptr wait_capture() noexcept {
 +    std::unique_lock<std::mutex> lk(mu_);
 +    done_cv_.wait(lk, [&] { return done_; });
-+    if (err_) {
-+      std::exception_ptr e = std::exchange(err_, nullptr);
++    return std::exchange(err_, nullptr);
++  }
++
++  void wait() {
++    if (std::exception_ptr e = wait_capture()) {
 +      std::rethrow_exception(e);
 +    }
 +  }
@@ -2841,9 +2969,26 @@ index 0000000..bcb4b26
 +  std::unique_ptr<PeerWorker> worker;
 +};
 +
++// Exception-safe dual-thread dispatch: guarantees the peer worker always finishes
++// before returning or unwinding, eliminating dangling references to stack locals.
++template <class FnPeer, class FnMain>
++void run_with_peer(PeerWorker& worker, int dev0, FnPeer&& on_peer, FnMain&& on_main) {
++  worker.submit(std::forward<FnPeer>(on_peer));
++  std::exception_ptr main_err = nullptr;
++  try {
++    gpu::DeviceGuard dg(dev0);
++    on_main();
++  } catch (...) {
++    main_err = std::current_exception();
++  }
++  std::exception_ptr peer_err = worker.wait_capture();
++  if (main_err) std::rethrow_exception(main_err);
++  if (peer_err) std::rethrow_exception(peer_err);
++}
++
 +}
 diff --git a/native/src/models/h3/dit_weights.cpp b/native/src/models/h3/dit_weights.cpp
-index 2bcf66f..b87881e 100644
+index 2bcf66f..0e4f6b9 100644
 --- a/native/src/models/h3/dit_weights.cpp
 +++ b/native/src/models/h3/dit_weights.cpp
 @@ -1,4 +1,5 @@
@@ -3170,7 +3315,7 @@ index 2bcf66f..b87881e 100644
    }
  
    if (scratch.used() > 0) {
-@@ -1016,6 +1177,44 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -1016,6 +1177,50 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    }
    uploader.drain();
    gpu::sync_setup(stream);
@@ -3194,6 +3339,11 @@ index 2bcf66f..b87881e 100644
 +      gpu::DeviceGuard dg(dev1);
 +      rt->peer->profile = model.profile;
 +      rt->peer->profile.facts = gpu::read(dev1);
++      if (model.profile.facts.cc != rt->peer->profile.facts.cc) {
++        log("[tela:tp]", std::format("warning: heterogeneous GPUs (dev{} sm_{} vs dev{} sm_{}); performance and kernel "
++                                     "compatibility depend on the slower/older architecture",
++                                     dev0, model.profile.facts.cc, dev1, rt->peer->profile.facts.cc));
++      }
 +      rt->peer_stream = gpu::Stream::create(true);
 +      W4A4LoadOptions peer_opts = w4a4;
 +      peer_opts.tp_rank = 1;
@@ -3202,11 +3352,12 @@ index 2bcf66f..b87881e 100644
 +      peer_opts.on_calibrate = {};
 +      load(*rt->peer, checkpoint, stack, rt->peer_stream, peer_opts);
 +    }
-+    rt->comm = std::make_unique<PeerChannel>(dev0, dev1, 0, false, true);
++    rt->comm = std::make_unique<PeerChannel>(dev0, dev1, 0, w4a4.tp_host_bounce, w4a4.tp_timing);
 +    if (!rt->emulate) rt->worker = std::make_unique<PeerWorker>(dev1);
-+    log("[tela:tp]", std::format("loaded world=2 mode={} devs={},{} p2p={} rank0_mib={:.1f}({}/{}) rank1_mib={:.1f}({}/{})",
++    log("[tela:tp]", std::format("loaded world=2 mode={} devs={},{} p2p={} timing={} rank0_mib={:.1f}({}/{}) rank1_mib={:.1f}({}/{})",
 +                                 peer_mode_name(rt->comm->mode()), dev0, dev1,
 +                                 rt->comm->can_access_peer() ? "yes" : "no",
++                                 rt->comm->timing_enabled() ? "on" : "off",
 +                                 double(model.heap.mapped()) / 1048576.0, model.resident_blocks, block_count,
 +                                 double(rt->peer->heap.mapped()) / 1048576.0, rt->peer->resident_blocks, block_count));
 +    model.tp_rt = std::move(rt);
@@ -3284,18 +3435,20 @@ index 3a2d6d5..02c5082 100644
                          int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
                          cudaStream_t stream);
 diff --git a/native/src/models/h3/options.cpp b/native/src/models/h3/options.cpp
-index 0f1f6cd..d0a6074 100644
+index 0f1f6cd..5939eaf 100644
 --- a/native/src/models/h3/options.cpp
 +++ b/native/src/models/h3/options.cpp
-@@ -42,6 +42,7 @@ struct ParseState {
+@@ -42,6 +42,9 @@ struct ParseState {
    bool has_knots = false;
    bool has_refmods = false;
    bool in_auto_preset = false;
 +  bool has_explicit_tp = false;
++  bool has_explicit_tp_host_bounce = false;
++  bool has_explicit_tp_timing = false;
  };
  
  int parse_nonneg_int(std::string_view key, std::string_view value) {
-@@ -550,6 +551,36 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
+@@ -550,6 +553,42 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
      options.av_lambda = lam;
    } else if (key == "keep-int8-blocks") {
      options.keep_int8_blocks_mask = parse_keep_int8_blocks(value, block_count);
@@ -3329,39 +3482,60 @@ index 0f1f6cd..d0a6074 100644
 +      options.device = d0;
 +    }
 +    state.has_explicit_tp = true;
++  } else if (key == "tp-host-bounce") {
++    options.tp_host_bounce = toggle(key, value);
++    state.has_explicit_tp_host_bounce = true;
++  } else if (key == "tp-timing") {
++    options.tp_timing = toggle(key, value);
++    state.has_explicit_tp_timing = true;
    } else if (plan::set(options.attention, key, value, block_count)) {
      return true;
    } else {
-@@ -676,6 +707,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
+@@ -676,6 +715,10 @@ std::span<const engine::OptionDef> option_defs() noexcept {
        {"slg", K::text, H::allow},
        {"av-lambda", K::number, H::deny},
        {"keep-int8-blocks", K::text, H::deny},
 +      {"tp-devices", K::text, H::deny},
 +      {"tp-emulate", K::integer, H::deny},
++      {"tp-host-bounce", K::flag, H::deny},
++      {"tp-timing", K::flag, H::deny},
        {"spark", K::flag, H::allow},
        {"spark-warmup", K::number, H::allow},
        {"spark-min-rows", K::integer, H::allow},
-@@ -1007,6 +1040,19 @@ void check_spectral(const Options& options) {
+@@ -1007,6 +1050,32 @@ void check_spectral(const Options& options) {
          "sampler");
  }
  
 +void apply_tp_env_defaults(Options& opts, ParseState& state) {
-+  if (state.has_explicit_tp) return;
-+  const std::string tp_devs = os::env_var("TELA_TP_DEVICES");
-+  if (!trim(tp_devs).empty()) {
-+    apply_h3_only_option(opts, "tp-devices", tp_devs, state);
-+    return;
++  if (!state.has_explicit_tp) {
++    const std::string tp_devs = os::env_var("TELA_TP_DEVICES");
++    if (!trim(tp_devs).empty()) {
++      apply_h3_only_option(opts, "tp-devices", tp_devs, state);
++    } else {
++      const std::string tp_emu = os::env_var("TELA_TP_EMULATE");
++      if (!trim(tp_emu).empty()) {
++        apply_h3_only_option(opts, "tp-emulate", tp_emu, state);
++      }
++    }
 +  }
-+  const std::string tp_emu = os::env_var("TELA_TP_EMULATE");
-+  if (!trim(tp_emu).empty()) {
-+    apply_h3_only_option(opts, "tp-emulate", tp_emu, state);
++  if (!state.has_explicit_tp_host_bounce) {
++    const std::string hb = os::env_var("TELA_TP_HOST_BOUNCE");
++    if (!trim(hb).empty()) {
++      apply_h3_only_option(opts, "tp-host-bounce", hb, state);
++    }
++  }
++  if (!state.has_explicit_tp_timing) {
++    const std::string tm = os::env_var("TELA_TP_TIMING");
++    if (!trim(tm).empty()) {
++      apply_h3_only_option(opts, "tp-timing", tm, state);
++    }
 +  }
 +}
 +
  Options parse(const engine::Options& common, bool dedupe_loras) {
    Options opts;
    ParseState state;
-@@ -1046,6 +1092,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1046,6 +1115,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
    if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
    if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
    opts.is_oneshot = common.is_oneshot;
@@ -3369,7 +3543,7 @@ index 0f1f6cd..d0a6074 100644
    check_spectral(opts);
    return opts;
  }
-@@ -1053,6 +1100,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1053,6 +1123,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
  Options parse(std::span<const std::string_view> pairs, Options options) {
    ParseState state;
    for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
@@ -3378,10 +3552,10 @@ index 0f1f6cd..d0a6074 100644
    return options;
  }
 diff --git a/native/src/models/h3/options.h b/native/src/models/h3/options.h
-index 0331c3e..bf335c4 100644
+index 0331c3e..032a567 100644
 --- a/native/src/models/h3/options.h
 +++ b/native/src/models/h3/options.h
-@@ -99,6 +99,10 @@ struct Options : engine::Options {
+@@ -99,6 +99,12 @@ struct Options : engine::Options {
    bool has_explicit_text_precision = false;
    std::optional<float> av_lambda;
    std::uint64_t keep_int8_blocks_mask = 0;
@@ -3389,11 +3563,13 @@ index 0331c3e..bf335c4 100644
 +  int tp_dev0 = -1;
 +  int tp_dev1 = -1;
 +  bool tp_emulate = false;
++  bool tp_host_bounce = false;
++  bool tp_timing = false;
    plan::Settings attention;
    engine::PackSettings pack;
    engine::CodecOpsdSettings codec_opsd;
 diff --git a/native/src/models/h3/pipeline.cpp b/native/src/models/h3/pipeline.cpp
-index 342b096..780ee75 100644
+index 342b096..b43cf33 100644
 --- a/native/src/models/h3/pipeline.cpp
 +++ b/native/src/models/h3/pipeline.cpp
 @@ -1,4 +1,5 @@
@@ -3413,17 +3589,18 @@ index 342b096..780ee75 100644
  #include <cstdio>
  #include <filesystem>
  #include <format>
-@@ -212,7 +215,8 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
+@@ -212,7 +215,9 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
            .vram_budget = o.vram_budget_bytes, .force_host_refiner = o.force_host_refiner,
            .nvfp4_hadamard = o.is_nvfp4_hadamard, .av_lambda = o.av_lambda.value_or(-1.f),
            .keep_int8_blocks_mask = o.keep_int8_blocks_mask, .on_calibrate = std::move(on_cal),
 -          .dial_condition_bias = o.dial_condition_bias};
 +          .dial_condition_bias = o.dial_condition_bias, .tp_world = o.tp_world, .tp_rank = 0,
-+          .tp_dev0 = o.tp_dev0 >= 0 ? o.tp_dev0 : o.device, .tp_dev1 = o.tp_dev1, .tp_emulate = o.tp_emulate};
++          .tp_dev0 = o.tp_dev0 >= 0 ? o.tp_dev0 : o.device, .tp_dev1 = o.tp_dev1, .tp_emulate = o.tp_emulate,
++          .tp_host_bounce = o.tp_host_bounce, .tp_timing = o.tp_timing};
  }
  
  void build_default_knots(model::Options& options, const char* head_source = nullptr) {
-@@ -337,6 +341,14 @@ std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
+@@ -337,6 +342,14 @@ std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
  }
  
  void clear_model_state(model::Model& model, bool release_va) noexcept {
@@ -3438,7 +3615,7 @@ index 342b096..780ee75 100644
    model.graph_cache.reset();
    model.liteca_cache.reset();
    if (release_va) plan::close(model.plan);
-@@ -349,13 +361,18 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
+@@ -349,13 +362,18 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
  }
  
  std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
@@ -3459,7 +3636,7 @@ index 342b096..780ee75 100644
  }
  
  void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = nullptr) {
-@@ -369,6 +386,10 @@ void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = n
+@@ -369,6 +387,10 @@ void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = n
      model.branch_heap.park(stream, HostPin::unpinned), parked = true;
    if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked())
      model.controlnet->heap.park(stream, HostPin::unpinned), parked = true;
@@ -3470,7 +3647,7 @@ index 342b096..780ee75 100644
    unpin_dit_hosts(model);
    if (parked && reason) {
      model.heap_parks.fetch_add(1, std::memory_order_relaxed);
-@@ -583,6 +604,19 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -583,6 +605,19 @@ class H3Pipeline final : public engine::Pipeline {
      if (!next.controlnet.path.empty() && profile.precision.weights != linear::Format::int8 &&
          profile.precision.weights != linear::Format::bf16)
        throw engine::ValidationError("controlnet: --controlnet needs --quant dit=int8 or dit=bf16", "controlnet");
@@ -3490,7 +3667,7 @@ index 342b096..780ee75 100644
      const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
      const std::vector<lora::File> cur_eff =
          configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
-@@ -668,6 +702,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -668,6 +703,7 @@ class H3Pipeline final : public engine::Pipeline {
        deferred_eff_loras_.clear();
        deferred_cn_bytes_ = 0;
      }
@@ -3498,7 +3675,7 @@ index 342b096..780ee75 100644
      committed = true;
      if (!plan.defer_dit_load && plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
        write_banner(since_ms(start) / 1000.0);
-@@ -676,6 +711,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -676,6 +712,7 @@ class H3Pipeline final : public engine::Pipeline {
    engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
      if (!is_ready_)
        throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
@@ -3506,7 +3683,7 @@ index 342b096..780ee75 100644
      models::h3::check_inputs(in);
      const auto start = Clock::now();
      engine::RenderResult out;
-@@ -785,6 +821,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -785,6 +822,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    void free_vram(cudaStream_t stream) override {
      if (stream) gpu::sync_setup(stream);
@@ -3514,7 +3691,7 @@ index 342b096..780ee75 100644
      model_.graph_cache.reset();
      park_heaps(model_, stream);
      codecs_.reset();
-@@ -793,6 +830,210 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -793,6 +831,217 @@ class H3Pipeline final : public engine::Pipeline {
      if (stream) gpu::sync_setup(stream);
    }
  
@@ -3693,12 +3870,19 @@ index 342b096..780ee75 100644
 +    const std::size_t v_bytes = res.video_out.size() * sizeof(float);
 +    const std::size_t a_bytes = res.audio_out.size() * sizeof(float);
 +    nlohmann::json out_hdr = nlohmann::json::object();
++    const std::string tp_devs_str =
++        (res.tp_world > 1 && res.tp_dev0 >= 0 && res.tp_dev1 >= 0)
++            ? std::format("{},{}", res.tp_dev0, res.tp_dev1)
++            : (res.tp_dev0 >= 0 ? std::to_string(res.tp_dev0) : "0");
 +    out_hdr["__metadata__"] = {
 +        {"prepare_ms", std::format("{:.2f}", res.prepare_ms)},
 +        {"refiner_ms", std::format("{:.2f}", res.refiner_ms)},
 +        {"eval_ms", std::format("{:.2f}", res.eval_ms)},
 +        {"tp_world", std::to_string(res.tp_world)},
++        {"tp_mode", res.tp_mode ? res.tp_mode : "single"},
++        {"tp_devs", tp_devs_str},
 +        {"resident_blocks", std::to_string(res.resident_blocks)},
++        {"peer_resident_blocks", std::to_string(res.peer_resident_blocks)},
 +    };
 +    out_hdr["video_out"] = {
 +        {"dtype", "F32"},
@@ -3725,7 +3909,32 @@ index 342b096..780ee75 100644
    engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
  
    void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
-@@ -842,6 +1083,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -818,6 +1067,24 @@ class H3Pipeline final : public engine::Pipeline {
+     st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
+                       (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
+     st.heap_parks = model_.heap_parks.load(std::memory_order_relaxed);
++    st.tp_world = model_.tp_world > 0 ? model_.tp_world : options_.tp_world;
++    st.resident_blocks = model_.resident_blocks;
++    if (model_.tp_rt && model_.tp_rt->comm && model_.tp_rt->peer) {
++      st.tp_dev0 = model_.tp_rt->dev0;
++      st.tp_dev1 = model_.tp_rt->dev1;
++      st.tp_mode = peer_mode_name(model_.tp_rt->comm->mode());
++      st.peer_resident_blocks = model_.tp_rt->peer->resident_blocks;
++    } else if (options_.tp_world > 1) {
++      st.tp_dev0 = options_.tp_dev0 >= 0 ? options_.tp_dev0 : options_.device;
++      st.tp_dev1 = options_.tp_dev1;
++      st.tp_mode = options_.tp_emulate ? "emulate" : (options_.tp_host_bounce ? "host_bounce" : "pending");
++      st.peer_resident_blocks = -1;
++    } else {
++      st.tp_dev0 = model_.tp_device >= 0 ? model_.tp_device : options_.device;
++      st.tp_dev1 = -1;
++      st.tp_mode = "single";
++      st.peer_resident_blocks = -1;
++    }
+     return st;
+   }
+ 
+@@ -842,6 +1109,7 @@ class H3Pipeline final : public engine::Pipeline {
      preview_tae_view_ = {};
      preview_tae_.reset();
      preview_tae_failed_ = false;
@@ -3733,7 +3942,7 @@ index 342b096..780ee75 100644
      clear_model_state(model_, true);
      dit_load_pending_ = false;
      banner_pending_ = false;
-@@ -1196,11 +1438,23 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1196,11 +1464,23 @@ class H3Pipeline final : public engine::Pipeline {
                                            s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
              : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
      if (options_.is_oneshot) model_.liteca_cache.reset();
@@ -3759,7 +3968,7 @@ index 342b096..780ee75 100644
          model_.graph_cache.reset();
          plan::release_caches(model_.plan);
          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-@@ -1311,6 +1565,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1311,6 +1591,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    model::Options options_;
    model::Model model_;
@@ -3767,7 +3976,7 @@ index 342b096..780ee75 100644
    std::unique_ptr<engine::Codecs> codecs_;
    std::unique_ptr<tae::Decoder> preview_tae_;
    engine::PreviewFramesView preview_tae_view_{};
-@@ -1416,8 +1671,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
+@@ -1416,8 +1697,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
  
  void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                   std::size_t need_bytes, std::size_t headroom_bytes, const char* reason) {
@@ -3782,7 +3991,7 @@ index 342b096..780ee75 100644
    if (mapped + need_bytes + headroom_bytes <= budget) {
      if (model.arena.capacity() > need_bytes) model.arena.release();
      if (model.liteca_cache &&
-@@ -1429,7 +1689,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
+@@ -1429,7 +1715,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
    model.arena.release();
    const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
    bool evicted = false;
@@ -3797,12 +4006,13 @@ index 342b096..780ee75 100644
      model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
    const std::size_t branch_mapped = model.branch_heap.mapped();
    const std::size_t heap_budget_bytes = keep_budget_bytes > branch_mapped ? keep_budget_bytes - branch_mapped : 0;
-@@ -1536,6 +1802,8 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
+@@ -1536,6 +1828,9 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
           next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
           next.av_lambda != cur.av_lambda || next.keep_int8_blocks_mask != cur.keep_int8_blocks_mask ||
           next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||
 +         next.tp_world != cur.tp_world || next.tp_dev0 != cur.tp_dev0 || next.tp_dev1 != cur.tp_dev1 ||
-+         next.tp_emulate != cur.tp_emulate ||
++         next.tp_emulate != cur.tp_emulate || next.tp_host_bounce != cur.tp_host_bounce ||
++         next.tp_timing != cur.tp_timing ||
           !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
  }
  

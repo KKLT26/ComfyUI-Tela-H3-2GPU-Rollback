@@ -49,14 +49,16 @@ tela serve --tp-devices 0,1 --preload-codecs off
 ## 技术规格
 
 ### 张量并行引擎（`tela-patch/`）
-- **零 NCCL 通信层（`PeerChannel`）**：支持 Windows / Linux 双平台（`native/src/kernels/common/peer_comm.{h,cu}`），自动探测直连 CUDA P2P（NVLink / PCIe P2P），在非 P2P 拓扑下自动回退至锁页主机内存中转（Pinned Host Bounce）。
+- **零 NCCL 通信层（`PeerChannel`）**：支持 Windows / Linux 双平台（`native/src/kernels/common/peer_comm.{h,cu}`），自动探测直连 CUDA P2P（NVLink / PCIe P2P），执行 256B P2P 往返探针校验；若任一步失败或指定 `--tp-host-bounce on` / `TELA_TP_HOST_BOUNCE=1`，则平滑回退至锁页主机内存中转（Pinned Host Bounce），不会直接抛 CUDA 错误中断。
+- **长时间运行稳定性（v0.1.1+）**：`PeerChannel` 生产默认关闭 CUDA Event 通信计时（`--tp-timing off`；开启时在每次 `evaluate_step()` 自动结算并设上限），双卡线程同步采用异常安全 `run_with_peer`（主卡异常时必等待副卡线程收束），避免长会话 Event 累积或悬空引用。
 - **权重与计算切分**：双卡切分注意力头（`56 -> 28`）与 FFN 隐藏维（`14336 -> 7168`），单卡 DiT 权重占用由约 `21 GB` 降至约 `10.5 GB`，在 `2× 16 GB–24 GB` 设备上实现 `50/50` 全层常驻。
 - **双卡 `:branch` LoRA 并行**：支持跨卡 BF16 LoRA 分支计算（`dit_branch.cpp`），同时兼容 `:fold`。
-- **纯潜空间单步接口（`POST /v1/h3/eval`）**：配合 `--preload-codecs off`，仅在引擎侧分配 DiT 权重，支持单卡 CUDA Graph 与双卡 TP、Drift-Control 逐行时间步（`video_rows_t` / `audio_rows_t`）、PDD 与 HorizonBasis，Qwen3-VL 与 VAE 仍由 ComfyUI 管理。
-- **启用方式**：支持 `--tp-devices 0,1`、`TELA_TP_DEVICES=0,1` 与 `TELA_TP_EMULATE=2`（覆盖 CLI、HTTP 服务及 C API）。
+- **纯潜空间单步接口（`POST /v1/h3/eval`）**：配合 `--preload-codecs off`，仅在引擎侧分配 DiT 权重，支持单卡 CUDA Graph 与双卡 TP、Drift-Control 逐行时间步（`video_rows_t` / `audio_rows_t`）、PDD 与 HorizonBasis，`GET /health` 与每步响应头实时回报 `tp_world / tp_mode / tp_devs / resident_blocks / peer_resident_blocks`，Qwen3-VL 与 VAE 仍由 ComfyUI 管理。
+- **启用方式**：支持 `--tp-devices 0,1`、`--tp-host-bounce on`、`TELA_TP_DEVICES=0,1`、`TELA_TP_HOST_BOUNCE=1` 与 `TELA_TP_EMULATE=2`（覆盖 CLI、HTTP 服务及 C API）。
 
 ### ComfyUI 桥接与 17 帧潜空间回退插件（`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`）
-- **惰性后端调度（`TelaH3RemoteModelLoader`）**：支持 `auto` / `tela` / `native` 切换。在默认 `auto` 模式下，只要本地服务在线或已放置 `bin/tela.exe`（且 `auto_launch=True`），即通过 ComfyUI Lazy Input 跳过上游 PyTorch UNet 分配（`0 VRAM`），自动解析上游 `UNETLoader` 与启用中的 `LoraLoaderModelOnly`，无窗口托管后台 `bin/tela.exe` 子进程，推理前自动清理 ComfyUI `comfy-aimdo` 显存缓冲，并在推理间隔调用 `/free` 释放显存；未放置 `tela.exe` 时零报错自动回退至原生 `spark-attn` 链路。
+- **惰性后端调度（`TelaH3RemoteModelLoader`）**：支持 `auto` / `tela` / `native` 切换。在默认 `auto` 模式下，只要本地服务在线或已放置 `bin/tela.exe`（且通过 Windows CUDA 13 / VC++ 运行库预检，`auto_launch=True`），即通过 ComfyUI Lazy Input 跳过上游 PyTorch UNet 分配（`0 VRAM`），自动解析上游 `UNETLoader` 与启用中的 `LoraLoaderModelOnly`，无窗口托管后台 `bin/tela.exe` 子进程，推理前自动清理 ComfyUI `comfy-aimdo` 显存缓冲，并在推理间隔调用 `/free` 释放显存；未放置 `tela.exe` 或缺少 `cublasLt64_13.dll` 时零报错自动回退至原生 `spark-attn` 链路（并给出明确提示）。
+- **异构显卡防护与真实 TP 遥测（v0.1.1+）**：`tp_devices = auto` 自动校验两张卡的 SM 架构、显存与 SM 数量比例，检测到异构混插（如 4090 + 3060）自动回退单卡并提示（仍保留手动 `0,1` 强制开启），自动双卡启动失败时自动重试单卡；每步日志与 `active_backend` 输出真实 `TP=2(p2p/host_bounce,gpu=0,1)` 状态，复用外部单卡服务与节点配置不一致时主动告警。
 - **全量潜空间归档（`MiniMaxH3Archive17F`）**：将单段与多段合并输出的视频、音频及 SelfLift 潜空间持久化至 `ComfyUI/user/h3_full_latents/`（`h3_multi_seg_v1`）。
 - **17 帧潜空间回退（`MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`）**：
   - 按 `17 × k` 帧边界直接裁切归档潜空间，跳过 VAE 二次编码，直接注入 `MiniMaxH3TimelinePlanner`（`Segment Plan`）。
@@ -99,7 +101,9 @@ tela serve --tp-devices 0,1 --preload-codecs off
 
 ## 硬件支持矩阵
 
-> **双卡搭配建议**：建议使用**两张同型号显卡**（显存与算力一致），避免张量并行在每层同步时出现木桶效应。
+> **双卡搭配建议**：建议使用**两张同型号显卡**（显存与算力一致），避免张量并行在每层同步时出现木桶效应；消费级双卡在不同主板 PCIe 拓扑（如 ×8/×8 vs 芯片组 ×4）下的实际加速比受通信带宽影响，建议先运行附带的 `p2p-bench.exe` 实测跨卡带宽。
+>
+> **Windows 预编译版运行库要求**：预编译 `tela.exe` 依赖 **CUDA 13 运行库（`cublasLt64_13.dll`）** 与 **Microsoft Visual C++ 2015–2022 Redistributable (x64)**。若你的 ComfyUI 已使用 PyTorch `cu130+` 或系统已装 CUDA Toolkit 13.x 即可直接运行；若仍为 CUDA 12 环境，可安装 `pip install nvidia-cublas`（CUDA 13）或 CUDA Toolkit 13.x，`backend = auto` 模式下缺库时会自动提示并无缝回退 ComfyUI 原生。
 
 | 目标组件 | 支持架构 | 不支持架构 |
 | :--- | :--- | :--- |

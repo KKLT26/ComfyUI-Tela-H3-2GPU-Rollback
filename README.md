@@ -49,14 +49,16 @@ tela serve --tp-devices 0,1 --preload-codecs off
 ## Technical Specifications
 
 ### Tensor Parallel Engine (`tela-patch/`)
-- **Transport (`PeerChannel`)**: Cross-platform Windows/Linux AllReduce without NCCL (`native/src/kernels/common/peer_comm.{h,cu}`). Automatically selects direct CUDA P2P when supported and falls back to pinned host memory bounce on non-P2P topologies.
+- **Transport (`PeerChannel`)**: Cross-platform Windows/Linux AllReduce without NCCL (`native/src/kernels/common/peer_comm.{h,cu}`). Automatically probes direct CUDA P2P with a non-throwing 256 B round-trip self-test and falls back gracefully to pinned host memory bounce on non-P2P or failing WDDM topologies (or explicitly via `--tp-host-bounce on` / `TELA_TP_HOST_BOUNCE=1`).
+- **Long-Session Stability (`v0.1.1+`)**: Communication timing CUDA Events default to off in production (`--tp-timing off`; bounded & flushed every `evaluate_step()` when enabled), and dual-GPU block execution uses exception-safe `run_with_peer` so peer threads always join cleanly on GPU 0 errors.
 - **Model Sharding**: Partitions attention heads (`56 -> 28`) and FFN hidden width (`14336 -> 7168`) across 2 GPUs, reducing per-GPU DiT weight footprint from ~21 GB to ~10.5 GB (`50/50` block residency on `2× 16 GB–24 GB` devices).
 - **LoRA Parallelism**: Supports sharded `:branch` BF16 LoRA evaluation (`dit_branch.cpp`) alongside `:fold`.
-- **Pure-Latent RPC (`POST /v1/h3/eval`)**: Single-step velocity evaluation over local HTTP (`--preload-codecs off`). Supports 1-GPU CUDA Graph and 2-GPU TP execution, Drift-Control per-row timesteps (`video_rows_t` / `audio_rows_t`), PDD, and HorizonBasis heads while keeping Qwen3-VL and VAEs in ComfyUI.
-- **Activation**: `--tp-devices 0,1`, `TELA_TP_DEVICES=0,1`, and `TELA_TP_EMULATE=2` (CLI, HTTP server, and C API).
+- **Pure-Latent RPC (`POST /v1/h3/eval`)**: Single-step velocity evaluation over local HTTP (`--preload-codecs off`). Supports 1-GPU CUDA Graph and 2-GPU TP execution, Drift-Control per-row timesteps (`video_rows_t` / `audio_rows_t`), PDD, and HorizonBasis heads, reporting live `tp_world`, `tp_mode`, `tp_devs`, `resident_blocks`, and `peer_resident_blocks` via both `GET /health` and per-step safetensors metadata while keeping Qwen3-VL and VAEs in ComfyUI.
+- **Activation**: `--tp-devices 0,1`, `--tp-host-bounce on`, `TELA_TP_DEVICES=0,1`, `TELA_TP_HOST_BOUNCE=1`, and `TELA_TP_EMULATE=2` (CLI, HTTP server, and C API).
 
 ### ComfyUI Bridge & Rollback Nodes (`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`)
-- **Lazy Backend Dispatch (`TelaH3RemoteModelLoader`)**: Switches among `auto`, `tela`, and `native`. Under `auto` (default), if `tela serve` is online or `bin/tela.exe` is installed with `auto_launch=True`, ComfyUI lazy evaluation skips upstream PyTorch UNet allocation (`0 VRAM`), inherits upstream `UNETLoader` / active `LoraLoaderModelOnly` metadata, manages a background `bin/tela.exe` subprocess (`CREATE_NO_WINDOW`), flushes ComfyUI `comfy-aimdo` cast buffers before eval, and calls `/free` between runs; if no `tela` binary is present, it falls back cleanly to the native ComfyUI `spark-attn` chain.
+- **Lazy Backend Dispatch (`TelaH3RemoteModelLoader`)**: Switches among `auto`, `tela`, and `native`. Under `auto` (default), if `tela serve` is online or `bin/tela.exe` is installed (and passes Windows CUDA 13 / VC++ DLL pre-flight check) with `auto_launch=True`, ComfyUI lazy evaluation skips upstream PyTorch UNet allocation (`0 VRAM`), inherits upstream `UNETLoader` / active `LoraLoaderModelOnly` metadata, manages a background `bin/tela.exe` subprocess (`CREATE_NO_WINDOW`), flushes ComfyUI `comfy-aimdo` cast buffers before eval, and calls `/free` between runs; if `tela.exe` or `cublasLt64_13.dll` is missing, it warns clearly and falls back cleanly to the native ComfyUI `spark-attn` chain.
+- **Heterogeneous GPU Guard & Live TP Telemetry (`v0.1.1+`)**: Under `tp_devices = auto`, verifies matching SM compute capability, VRAM balance, and SM count ratio before enabling `0,1` (falling back safely to single-GPU `'0'` on mixed pairs such as 4090 + 3060, and retrying `'0'` if auto-2GPU startup fails; explicit `'0,1'` remains allowed). Logs real `TP=2(p2p/host_bounce,gpu=0,1)` residency per step and warns if a reused external server mismatches node `tp_devices`.
 - **Latent Archival (`MiniMaxH3Archive17F`)**: Persists full video/audio/SelfLift latents to `ComfyUI/user/h3_full_latents/` for both single-segment and multi-segment TimelineDirector outputs (`h3_multi_seg_v1`).
 - **17-Frame Latent Rollback (`MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`)**:
   - Slices archived latents at `17 × k` frame boundaries while bypassing VAE re-encoding; injects directly into `MiniMaxH3TimelinePlanner` (`Segment Plan`).
@@ -99,7 +101,9 @@ tela serve --tp-devices 0,1 --preload-codecs off
 
 ## Hardware Support
 
-> **Dual-GPU Recommendation**: Two **matching GPU models** (same VRAM and compute speed) are recommended to avoid per-layer tensor-parallel synchronization bottlenecks.
+> **Dual-GPU Recommendation**: Two **matching GPU models** (same VRAM and compute speed) are recommended to avoid per-layer tensor-parallel synchronization bottlenecks. Real-world speedup on consumer Windows boards depends on PCIe lane topology (e.g. ×8/×8 vs chipset ×4); run the bundled `p2p-bench.exe` to measure effective AllReduce bandwidth on your board.
+>
+> **Windows Prebuilt Runtime Requirements**: Prebuilt `tela.exe` links dynamically against **CUDA 13 (`cublasLt64_13.dll`)** and **Microsoft Visual C++ 2015–2022 Redistributable (x64)**. Works out of the box with PyTorch `cu130+` or CUDA Toolkit 13.x; on CUDA 12 ComfyUI setups, install `pip install nvidia-cublas` (CUDA 13) or CUDA Toolkit 13.x (under `backend = auto`, missing DLLs trigger a clear warning and clean fallback to native ComfyUI).
 
 | Target | Supported Architectures | Excluded Architectures |
 | :--- | :--- | :--- |

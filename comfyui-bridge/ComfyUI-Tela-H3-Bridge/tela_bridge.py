@@ -12,6 +12,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -48,6 +49,14 @@ _ACTIVE_CLIENTS_LOCK = threading.Lock()
 _ACTIVE_CLIENTS: dict[str, "TelaClient"] = {}
 _ORIG_FREE_MEMORY = None
 _FREE_MEMORY_HOOK_INSTALLED = False
+_WIN_REQUIRED_DLLS = (
+    "cublasLt64_13.dll",
+    "MSVCP140.dll",
+    "MSVCP140_ATOMIC_WAIT.dll",
+    "VCRUNTIME140.dll",
+    "VCRUNTIME140_1.dll",
+)
+_DLL_WARNED_KEYS: set[tuple[str, tuple[str, ...]]] = set()
 
 
 class TelaClient:
@@ -538,10 +547,23 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
         resp = st_load_bytes(resp_bytes)
         wall_ms = (time.perf_counter() - t0) * 1000.0
 
+        tp_world_m = str(resp_meta.get("tp_world", "1"))
+        tp_mode_m = str(resp_meta.get("tp_mode", "") or ("single" if tp_world_m == "1" else "tp2"))
+        tp_devs_m = str(resp_meta.get("tp_devs", ""))
+        res0_m = str(resp_meta.get("resident_blocks", "?"))
+        res1_m = str(resp_meta.get("peer_resident_blocks", ""))
+        if tp_world_m != "1" and tp_devs_m:
+            tp_tag = f"TP={tp_world_m}({tp_mode_m},{tp_devs_m})"
+            res_tag = f"{res0_m}+{res1_m}" if (res1_m and res1_m != "-1") else res0_m
+        else:
+            tp_tag = f"TP={tp_world_m}({tp_mode_m})"
+            res_tag = res0_m
+
         logger.info(
-            "[TelaBridge] step=%d/%d sigma=%.4f->%.4f shape=%dx%dx%d rows=%d wall=%.1fms (prep=%sms ref=%sms eval=%sms res=%s)",
+            "[TelaBridge] step=%d/%d %s sigma=%.4f->%.4f shape=%dx%dx%d rows=%d wall=%.1fms (prep=%sms ref=%sms eval=%sms res=%s)",
             step_idx + 1,
             total_steps,
+            tp_tag,
             sigma_v,
             sigma_next,
             latent_t,
@@ -552,7 +574,7 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             resp_meta.get("prepare_ms", "?"),
             resp_meta.get("refiner_ms", "?"),
             resp_meta.get("eval_ms", "?"),
-            resp_meta.get("resident_blocks", "?"),
+            res_tag,
         )
 
         v_out = resp["video_out"].unsqueeze(0)[:, :, :orig_t, :orig_h, :orig_w].to(device=device, dtype=video_x.dtype)
@@ -696,8 +718,52 @@ def _find_tela_binary() -> Path | None:
     return None
 
 
+def _check_windows_runtime_dlls(exe_path: Path, env: dict[str, str] | None = None) -> list[str]:
+    """Return missing Windows runtime DLLs required by prebuilt `tela.exe`."""
+    if os.name != "nt":
+        return []
+    if os.environ.get("TELA_SKIP_DLL_CHECK", "").strip().lower() in ("1", "true", "on", "yes"):
+        return []
+    eff_env = env if env is not None else _build_tela_child_env(exe_path)
+    search_dirs: list[Path] = [exe_path.parent]
+    for raw_dir in eff_env.get("PATH", "").split(os.pathsep):
+        d = raw_dir.strip().strip('"')
+        if d:
+            search_dirs.append(Path(d))
+    sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    search_dirs.append(sys_root / "System32")
+
+    unique_dirs: list[Path] = []
+    seen: set[str] = set()
+    for d in search_dirs:
+        key = str(d).lower()
+        if key not in seen and d.is_dir():
+            seen.add(key)
+            unique_dirs.append(d)
+
+    missing: list[str] = []
+    for dll in _WIN_REQUIRED_DLLS:
+        if not any((d / dll).is_file() for d in unique_dirs):
+            missing.append(dll)
+    return missing
+
+
+def _format_missing_dll_hint(missing: list[str], exe_path: Path) -> str:
+    hints: list[str] = []
+    if any(d.lower().startswith("cublaslt64_13") for d in missing):
+        hints.append(
+            "CUDA 13 runtime (`cublasLt64_13.dll`) is required by prebuilt `tela.exe`: "
+            "use PyTorch `cu130+` in ComfyUI, install `nvidia-cublas` (CUDA 13), or install NVIDIA CUDA Toolkit 13.x "
+            "(and set `CUDA_PATH` / `CUDA_BIN_DIR`)."
+        )
+    if any(d.lower().startswith(("msvcp140", "vcruntime140")) for d in missing):
+        hints.append("Install Microsoft Visual C++ 2015-2022 Redistributable (x64).")
+    detail = " ".join(hints)
+    return f"Prebuilt `{exe_path.name}` cannot launch because required Windows DLL(s) are missing: {', '.join(missing)}. {detail}"
+
+
 def _can_auto_launch_tela(tela_url: str, auto_launch: bool) -> bool:
-    """Return True if `tela_url` points to localhost and a local `tela` binary is installed."""
+    """Return True if `tela_url` points to localhost, `tela` binary exists, and Windows runtime DLLs are present."""
     if not auto_launch:
         return False
     parsed = urllib.parse.urlparse(tela_url.rstrip("/"))
@@ -706,7 +772,20 @@ def _can_auto_launch_tela(tela_url: str, auto_launch: bool) -> bool:
     host = (parsed.hostname or "").lower()
     if host not in ("127.0.0.1", "localhost", "::1"):
         return False
-    return _find_tela_binary() is not None
+    exe = _find_tela_binary()
+    if exe is None:
+        return False
+    missing = _check_windows_runtime_dlls(exe)
+    if missing:
+        warn_key = (str(exe), tuple(missing))
+        if warn_key not in _DLL_WARNED_KEYS:
+            _DLL_WARNED_KEYS.add(warn_key)
+            logger.warning(
+                "[TelaBridge] %s Falling back to native ComfyUI when backend='auto'.",
+                _format_missing_dll_hint(missing, exe),
+            )
+        return False
+    return True
 
 
 def _build_tela_child_env(exe_path: Path) -> dict[str, str]:
@@ -717,6 +796,21 @@ def _build_tela_child_env(exe_path: Path) -> dict[str, str]:
             torch_lib = Path(torch.__file__).resolve().parent / "lib"
             if torch_lib.is_dir():
                 extra_dirs.append(str(torch_lib))
+        except Exception:
+            pass
+        # Also pick up pip-installed CUDA 13 wheels (e.g. site-packages/nvidia/cublas/bin or nvidia/cu13/bin/x86_64)
+        try:
+            site_nvidia_roots = {
+                Path(torch.__file__).resolve().parent.parent / "nvidia",
+                Path(sys.prefix) / "Lib" / "site-packages" / "nvidia",
+            }
+            for nv_root in site_nvidia_roots:
+                if not nv_root.is_dir():
+                    continue
+                for pkg_dir in sorted(nv_root.iterdir()):
+                    for sub in (pkg_dir / "bin" / "x86_64", pkg_dir / "bin", pkg_dir / "lib"):
+                        if sub.is_dir():
+                            extra_dirs.append(str(sub))
         except Exception:
             pass
         for key in ("CUDA_BIN_DIR", "CUDA_PATH", "CUDA_HOME"):
@@ -735,6 +829,96 @@ def _build_tela_child_env(exe_path: Path) -> dict[str, str]:
                         extra_dirs.append(str(cand))
         env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + env.get("PATH", "")
     return env
+
+
+def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
+    """Resolve effective TP device string and expected tp_world without allocating a CUDA context on GPU 1.
+
+    Under `tp_devices == 'auto'`, 2-GPU TP is enabled only when GPU 0 and GPU 1 share the same
+    CUDA SM architecture and have balanced VRAM (>= 10 GiB, ratio >= 0.70) and SM counts
+    (ratio >= 0.65). Heterogeneous pairs fall back safely to single-GPU `'0'` while explicit
+    `'0,1'` remains allowed with a warning.
+    """
+    gpu_count = 0
+    if torch.cuda.is_available():
+        try:
+            gpu_count = int(torch.cuda.device_count())
+        except Exception:
+            gpu_count = 0
+
+    def _inspect_pair(d0: int, d1: int) -> tuple[list[str], str]:
+        reasons: list[str] = []
+        summary = f"gpu={d0},{d1}"
+        if not torch.cuda.is_available() or d0 < 0 or d1 < 0 or d0 >= gpu_count or d1 >= gpu_count:
+            return reasons, summary
+        try:
+            p0 = torch.cuda.get_device_properties(d0)
+            p1 = torch.cuda.get_device_properties(d1)
+            cc0 = (int(p0.major), int(p0.minor))
+            cc1 = (int(p1.major), int(p1.minor))
+            vram0 = float(getattr(p0, "total_memory", 0) or 0) / (1024.0 ** 3)
+            vram1 = float(getattr(p1, "total_memory", 0) or 0) / (1024.0 ** 3)
+            sm0 = int(getattr(p0, "multi_processor_count", 0) or 0)
+            sm1 = int(getattr(p1, "multi_processor_count", 0) or 0)
+            summary = (
+                f"GPU{d0}={p0.name} (sm_{cc0[0]}{cc0[1]}, {vram0:.1f} GiB, {sm0} SMs) vs "
+                f"GPU{d1}={p1.name} (sm_{cc1[0]}{cc1[1]}, {vram1:.1f} GiB, {sm1} SMs)"
+            )
+            if cc0 != cc1:
+                reasons.append(f"arch mismatch sm_{cc0[0]}{cc0[1]}!=sm_{cc1[0]}{cc1[1]}")
+            if vram0 > 0 and vram1 > 0:
+                if min(vram0, vram1) < 10.0:
+                    reasons.append(f"min VRAM {min(vram0, vram1):.1f} GiB < 10.0 GiB")
+                ratio_v = min(vram0, vram1) / max(vram0, vram1)
+                if ratio_v < 0.70:
+                    reasons.append(f"VRAM ratio {ratio_v:.2f} < 0.70")
+            if sm0 > 0 and sm1 > 0:
+                ratio_s = min(sm0, sm1) / max(sm0, sm1)
+                if ratio_s < 0.65:
+                    reasons.append(f"SM count ratio {ratio_s:.2f} < 0.65")
+        except Exception as exc:
+            if log:
+                logger.warning("[TelaBridge] Failed to query GPU %d/%d properties: %s", d0, d1, exc)
+        return reasons, summary
+
+    if tp_devices == "auto":
+        if gpu_count < 2:
+            return "0", 1
+        reasons, summary = _inspect_pair(0, 1)
+        if reasons:
+            if log:
+                logger.warning(
+                    "[TelaBridge] tp_devices='auto' detected heterogeneous/unbalanced GPUs (%s) [%s]. "
+                    "Falling back to single-GPU ('0') to avoid TP bottlenecks or arch mismatch. "
+                    "Set tp_devices='0,1' explicitly to force 2-GPU TP.",
+                    summary,
+                    "; ".join(reasons),
+                )
+            return "0", 1
+        if log:
+            logger.info("[TelaBridge] tp_devices='auto' selected 2-GPU TP ('0,1'): %s", summary)
+        return "0,1", 2
+
+    if tp_devices == "emulate2":
+        return "emulate2", 2
+
+    if "," in tp_devices:
+        parts = [p.strip() for p in tp_devices.split(",") if p.strip()]
+        if len(parts) == 2 and all(p.isdigit() for p in parts):
+            d0, d1 = int(parts[0]), int(parts[1])
+            if gpu_count >= 2:
+                reasons, summary = _inspect_pair(d0, d1)
+                if reasons and log:
+                    logger.warning(
+                        "[TelaBridge] Explicit tp_devices=%r spans heterogeneous GPUs (%s) [%s]; "
+                        "per-layer AllReduce will wait for the slower GPU and mixed architectures are experimental.",
+                        tp_devices,
+                        summary,
+                        "; ".join(reasons),
+                    )
+        return tp_devices, 2
+
+    return tp_devices or "0", 1
 
 
 def _extract_upstream_model_and_loras(
@@ -884,8 +1068,11 @@ def _ensure_managed_tela_serve(
     auto_free_vram: bool,
     prompt: dict[str, Any] | None,
     unique_id: Any,
-) -> None:
-    """Silently launch `tela.exe serve` in the background (CREATE_NO_WINDOW) if not already running."""
+) -> tuple[bool, str, int]:
+    """Silently launch `tela.exe serve` in the background (CREATE_NO_WINDOW) if not already running.
+
+    Returns `(is_managed, resolved_tp, expected_tp_world)`.
+    """
     global _ATEXIT_REGISTERED
     base_url = tela_url.rstrip("/")
     parsed = urllib.parse.urlparse(base_url)
@@ -896,13 +1083,9 @@ def _ensure_managed_tela_serve(
     exe = _find_tela_binary()
     ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
 
-    # Resolve GPU topology & LoRA mode
-    gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 1
-    if tp_devices == "auto":
-        resolved_tp = "0,1" if gpu_count >= 2 else "0"
-    else:
-        resolved_tp = tp_devices
-    is_tp2 = resolved_tp in ("0,1", "emulate2") or ("," in resolved_tp)
+    # Resolve GPU topology (homogeneous check under auto)
+    resolved_tp, expected_tp_world = _resolve_tp_topology(tp_devices, log=True)
+    host_bounce_env = os.environ.get("TELA_TP_HOST_BOUNCE", "").strip().lower() in ("1", "true", "on", "yes")
 
     resolved_ckpt = ""
     if ckpt:
@@ -912,41 +1095,151 @@ def _ensure_managed_tela_serve(
             or ckpt
         )
 
-    lora_specs: list[str] = []
-    for lname, strength, explicit_mode in loras:
-        if lora_mode != "auto":
-            mode = lora_mode
-        elif explicit_mode in ("branch", "fold"):
-            mode = explicit_mode
-        else:
-            mode = "branch" if is_tp2 else "fold"
-        resolved_lora = folder_paths.get_full_path("loras", lname) or lname
-        lora_specs.append(f"{resolved_lora}:{strength:g}:{mode}")
-
     models_dir = str(Path(folder_paths.models_dir).resolve())
     ram_budget_arg, spill_dir_arg = _resolve_ram_budget_and_spill()
-    desired_cfg = (
-        str(exe) if exe else "",
-        models_dir,
-        resolved_ckpt,
-        tuple(lora_specs),
-        resolved_tp,
-        spark,
-        ram_budget_arg or "",
-        spill_dir_arg or "",
-    )
+
+    def _build_lora_specs(cur_tp: str) -> list[str]:
+        cur_tp2 = cur_tp in ("0,1", "emulate2") or ("," in cur_tp)
+        specs: list[str] = []
+        for lname, strength, explicit_mode in loras:
+            if lora_mode != "auto":
+                mode = lora_mode
+            elif explicit_mode in ("branch", "fold"):
+                mode = explicit_mode
+            else:
+                mode = "branch" if cur_tp2 else "fold"
+            resolved_lora = folder_paths.get_full_path("loras", lname) or lname
+            specs.append(f"{resolved_lora}:{strength:g}:{mode}")
+        return specs
+
+    def _make_cfg(cur_tp: str, cur_lora_specs: list[str]) -> tuple[Any, ...]:
+        return (
+            str(exe) if exe else "",
+            models_dir,
+            resolved_ckpt,
+            tuple(cur_lora_specs),
+            cur_tp,
+            spark,
+            ram_budget_arg or "",
+            spill_dir_arg or "",
+            host_bounce_env,
+        )
+
+    lora_specs = _build_lora_specs(resolved_tp)
+    desired_cfg = _make_cfg(resolved_tp, lora_specs)
+
+    def _launch_once(cur_tp: str, cur_lora_specs: list[str], cur_cfg: tuple[Any, ...]) -> None:
+        global _ATEXIT_REGISTERED
+        assert exe is not None
+        child_env = _build_tela_child_env(exe)
+        missing_dlls = _check_windows_runtime_dlls(exe, child_env)
+        if missing_dlls:
+            raise RuntimeError(_format_missing_dll_hint(missing_dlls, exe))
+
+        listen = f"{host}:{port}"
+        cmd = [
+            str(exe),
+            "serve",
+            "--listen",
+            listen,
+            "--models",
+            models_dir,
+            "--checkpoint",
+            resolved_ckpt,
+            "--preload-codecs",
+            "off",
+        ]
+        for spec in cur_lora_specs:
+            cmd += ["--lora", spec]
+        if cur_tp == "emulate2":
+            cmd += ["--tp-emulate", "2"]
+        elif "," in cur_tp:
+            cmd += ["--tp-devices", cur_tp]
+        elif cur_tp and cur_tp != "0":
+            cmd += ["--device", cur_tp]
+        if host_bounce_env:
+            cmd += ["--tp-host-bounce", "on"]
+
+        if spark == "off":
+            cmd += ["--spark", "off"]
+        elif spark == "on":
+            cmd += ["--spark", "on"]
+        if ram_budget_arg:
+            cmd += ["--ram-budget", ram_budget_arg]
+        if spill_dir_arg:
+            cmd += ["--spill-dir", spill_dir_arg]
+
+        log_dir = Path(folder_paths.get_temp_directory())
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"tela_serve_managed_{port}.log"
+        log_f = open(log_path, "wb")
+
+        logger.info("[TelaBridge] Auto-launching background tela serve (no window): %s", " ".join(cmd))
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(exe.parent),
+                env=child_env,
+                stdout=subprocess.DEVNULL,
+                stderr=log_f,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            try:
+                log_f.close()
+            except Exception:
+                pass
+            raise
+        with _MANAGED_SERVERS_LOCK:
+            if not _ATEXIT_REGISTERED:
+                atexit.register(_shutdown_all_managed_servers)
+                _ATEXIT_REGISTERED = True
+            _MANAGED_SERVERS[base_url] = {"proc": proc, "cfg": cur_cfg, "log_file": log_f, "log_path": log_path}
+
+        # Wait until ready=true (outside lock so /free doesn't deadlock)
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < 240.0:
+            if proc.poll() is not None:
+                log_f.flush()
+                tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
+                with _MANAGED_SERVERS_LOCK:
+                    _stop_managed_server(base_url)
+                raise RuntimeError(
+                    f"Auto-launched tela serve exited with code {proc.returncode}. Log tail:\n" + "\n".join(tail)
+                )
+            if _is_tela_ready(base_url, 1.0):
+                logger.info("[TelaBridge] Managed tela serve ready in %.1fs (%s)", time.perf_counter() - t0, base_url)
+                if auto_free_vram:
+                    # Park immediately so Qwen3-VL encodes with full GPU 0 VRAM on the first prompt (~470ms restore).
+                    TelaClient(base_url, timeout_s=30.0, auto_free_vram=True).free_vram()
+                return
+            time.sleep(0.5)
+
+        with _MANAGED_SERVERS_LOCK:
+            _stop_managed_server(base_url)
+        raise RuntimeError(f"Auto-launched tela serve timed out after 240s. Check log: {log_path}")
 
     with _MANAGED_SERVERS_LOCK:
         existing = _MANAGED_SERVERS.get(base_url)
         if existing is not None:
             proc = existing.get("proc")
             if proc is not None and proc.poll() is None and existing.get("cfg") == desired_cfg and _is_tela_ready(base_url, 1.0):
-                return  # Already running with exact same checkpoint/LoRA/TP config!
+                return True, resolved_tp, expected_tp_world  # Already running with exact same config
+            # Also keep alive if auto-fallback previously succeeded with single-GPU on the same base config
+            if (
+                tp_devices == "auto"
+                and resolved_tp == "0,1"
+                and proc is not None
+                and proc.poll() is None
+                and existing.get("cfg") == _make_cfg("0", _build_lora_specs("0"))
+                and _is_tela_ready(base_url, 1.0)
+            ):
+                return True, "0", 1
             _stop_managed_server(base_url)
 
         # If an external manually started tela serve is already running at base_url, reuse it untouched.
         if _is_tela_ready(base_url, 0.8):
-            return
+            return False, resolved_tp, expected_tp_world
 
         if not is_local:
             raise RuntimeError(f"Remote tela serve at {base_url} is unreachable (auto-launch only applies to localhost).")
@@ -965,79 +1258,21 @@ def _ensure_managed_tela_serve(
         # Free ComfyUI VRAM + aimdo cast buffers so tela serve loads 50/50 blocks cleanly on GPU 0
         _evict_comfy_vram_for_tela()
 
-        listen = f"{host}:{port}"
-        cmd = [
-            str(exe),
-            "serve",
-            "--listen",
-            listen,
-            "--models",
-            models_dir,
-            "--checkpoint",
-            resolved_ckpt,
-            "--preload-codecs",
-            "off",
-        ]
-        for spec in lora_specs:
-            cmd += ["--lora", spec]
-        if resolved_tp == "emulate2":
-            cmd += ["--tp-emulate", "2"]
-        elif "," in resolved_tp:
-            cmd += ["--tp-devices", resolved_tp]
-        elif resolved_tp and resolved_tp != "0":
-            cmd += ["--device", resolved_tp]
-
-        if spark == "off":
-            cmd += ["--spark", "off"]
-        elif spark == "on":
-            cmd += ["--spark", "on"]
-        if ram_budget_arg:
-            cmd += ["--ram-budget", ram_budget_arg]
-        if spill_dir_arg:
-            cmd += ["--spill-dir", spill_dir_arg]
-
-        log_dir = Path(folder_paths.get_temp_directory())
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / f"tela_serve_managed_{port}.log"
-        log_f = open(log_path, "wb")
-
-        logger.info("[TelaBridge] Auto-launching background tela serve (no window): %s", " ".join(cmd))
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(exe.parent),
-            env=_build_tela_child_env(exe),
-            stdout=subprocess.DEVNULL,
-            stderr=log_f,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if not _ATEXIT_REGISTERED:
-            atexit.register(_shutdown_all_managed_servers)
-            _ATEXIT_REGISTERED = True
-
-        _MANAGED_SERVERS[base_url] = {"proc": proc, "cfg": desired_cfg, "log_file": log_f, "log_path": log_path}
-
-    # Wait until ready=true (outside lock so /free doesn't deadlock)
-    t0 = time.perf_counter()
-    while time.perf_counter() - t0 < 240.0:
-        if proc.poll() is not None:
-            log_f.flush()
-            tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
-            with _MANAGED_SERVERS_LOCK:
-                _stop_managed_server(base_url)
-            raise RuntimeError(
-                f"Auto-launched tela serve exited with code {proc.returncode}. Log tail:\n" + "\n".join(tail)
+    try:
+        _launch_once(resolved_tp, lora_specs, desired_cfg)
+        return True, resolved_tp, expected_tp_world
+    except RuntimeError as exc:
+        # Automatic single-GPU retry when auto-selected 2-GPU TP fails on startup
+        if tp_devices == "auto" and resolved_tp == "0,1" and "missing" not in str(exc).lower():
+            logger.warning(
+                "[TelaBridge] Auto-selected 2-GPU TP ('0,1') failed on startup (%s). Retrying single-GPU ('0')...",
+                exc,
             )
-        if _is_tela_ready(base_url, 1.0):
-            logger.info("[TelaBridge] Managed tela serve ready in %.1fs (%s)", time.perf_counter() - t0, base_url)
-            if auto_free_vram:
-                # Park immediately so Qwen3-VL encodes with full GPU 0 VRAM on the first prompt (~470ms restore).
-                TelaClient(base_url, timeout_s=30.0, auto_free_vram=True).free_vram()
-            return
-        time.sleep(0.5)
-
-    with _MANAGED_SERVERS_LOCK:
-        _stop_managed_server(base_url)
-    raise RuntimeError(f"Auto-launched tela serve timed out after 240s. Check log: {log_path}")
+            fb_loras = _build_lora_specs("0")
+            fb_cfg = _make_cfg("0", fb_loras)
+            _launch_once("0", fb_loras, fb_cfg)
+            return True, "0", 1
+        raise
 
 
 class TelaH3RemoteModelLoader:
@@ -1073,7 +1308,7 @@ class TelaH3RemoteModelLoader:
                     ["auto", "0,1", "0", "emulate2"],
                     {
                         "default": "auto",
-                        "tooltip": "GPU topology for auto-launched tela serve: auto (0,1 if >=2 GPUs else 0), 0,1 (2-GPU TP), 0 (single GPU), emulate2 (single-GPU TP emulation).",
+                        "tooltip": "GPU topology for auto-launched tela serve: auto (0,1 if >=2 homogeneous GPUs else 0, with single-GPU retry), 0,1 (force 2-GPU TP), 0 (single GPU), emulate2 (single-GPU TP emulation).",
                     },
                 ),
                 "lora_mode": (
@@ -1207,8 +1442,9 @@ class TelaH3RemoteModelLoader:
             logger.info("[TelaBridge] Active backend: NATIVE ComfyUI MODEL (backend=%s)", backend)
             return (native_model, f"native (mode={backend})")
 
+        is_managed = False
         if auto_launch:
-            _ensure_managed_tela_serve(
+            is_managed, _resolved_tp, expected_tp_world = _ensure_managed_tela_serve(
                 tela_url=tela_url,
                 tp_devices=tp_devices,
                 lora_mode=lora_mode,
@@ -1217,14 +1453,63 @@ class TelaH3RemoteModelLoader:
                 prompt=prompt,
                 unique_id=unique_id,
             )
+        else:
+            _resolved_tp, expected_tp_world = _resolve_tp_topology(tp_devices, log=False)
 
         client = _register_client(TelaClient(tela_url, timeout_s=timeout_s, auto_free_vram=auto_free_vram))
         info = client.health()
         if not info.get("ready", False):
             raise RuntimeError(f"tela serve at {tela_url} is not ready yet: {info}")
+
+        raw_tp_world = info.get("tp_world")
+        actual_tp_world = int(raw_tp_world) if raw_tp_world is not None else None
+        actual_tp_mode = str(info.get("tp_mode") or ("single" if actual_tp_world == 1 else "unknown"))
+        actual_dev0 = info.get("tp_dev0")
+        actual_dev1 = info.get("tp_dev1")
+        actual_res0 = info.get("resident_blocks")
+        actual_res1 = info.get("peer_resident_blocks")
+        source_tag = "managed" if is_managed else "external"
+
+        if actual_tp_world is not None and actual_tp_world != expected_tp_world:
+            logger.warning(
+                "[TelaBridge] WARNING: Active %s tela serve at %s is running TP=%d (mode=%s, dev0=%s, dev1=%s), "
+                "which does NOT match node tp_devices=%r (expected TP=%d). "
+                "Stop the external tela serve process if you want ComfyUI to auto-launch with tp_devices=%r.",
+                source_tag,
+                tela_url,
+                actual_tp_world,
+                actual_tp_mode,
+                actual_dev0,
+                actual_dev1,
+                tp_devices,
+                expected_tp_world,
+                tp_devices,
+            )
+
+        if actual_tp_world is None:
+            tp_desc = f"TP=?({tp_devices})"
+        elif actual_tp_world >= 2 and actual_dev0 is not None and actual_dev1 is not None:
+            tp_desc = f"TP={actual_tp_world}({actual_tp_mode},gpu={actual_dev0},{actual_dev1})"
+        else:
+            tp_desc = f"TP={actual_tp_world}({actual_tp_mode})"
+
+        if actual_res0 is not None:
+            has_peer_res = (
+                actual_tp_world is not None
+                and actual_tp_world >= 2
+                and actual_res1 is not None
+                and int(actual_res1) >= 0
+            )
+            res_desc = f"{actual_res0}/50+{actual_res1}/50" if has_peer_res else f"{actual_res0}/50"
+        else:
+            res_desc = "?"
+
         logger.info(
-            "[TelaBridge] Active backend: TELA %s (model=%s, gpu=%s, vram_free=%s/%s MiB, spark=%s, auto_free=%s)",
+            "[TelaBridge] Active backend: TELA %s (%s | res=%s | source=%s | model=%s | gpu=%s | vram_free=%s/%s MiB | spark=%s | auto_free=%s)",
             tela_url,
+            tp_desc,
+            res_desc,
+            source_tag,
             info.get("default_model") or info.get("model"),
             info.get("gpu"),
             info.get("vram_free_mb"),
@@ -1258,7 +1543,7 @@ class TelaH3RemoteModelLoader:
         base_model.diffusion_model._tela_spark = spark
 
         patcher = TelaRemoteModelPatcher(base_model, load_device=load_device, offload_device=offload_device)
-        label = f"tela ({info.get('gpu') or tela_url}, tp={tp_devices}, spark={spark})"
+        label = f"tela ({info.get('gpu') or tela_url}, {tp_desc}, res={res_desc}, spark={spark})"
         return (patcher, label)
 
 

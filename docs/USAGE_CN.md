@@ -27,7 +27,7 @@
 | `backend` | `auto` / `tela` / `native` | `auto`（默认）：本地服务在线或已放置 `bin/tela.exe`（且 `auto_launch=True`）时自动拉起 Tela 并跳过上游 PyTorch UNet 分配；未放置 `tela.exe` 时零报错自动回退原生链路（`spark-attn`，需 ComfyUI `v0.49.0+` 与 `comfy-kitchen 0.2.44+`；旧版可切 `sol-attn` 或旁路该节点）。`tela` 强制走 Tela；`native` 强制走原生并停掉托管进程。 |
 | `tela_url` | `http://127.0.0.1:8765` | `tela serve` 服务地址。 |
 | `auto_launch` | `True` | `backend` 为 `auto` 或 `tela` 且指向本机地址时，自动在后台无窗口托管 `bin/tela.exe` 生命周期。 |
-| `tp_devices` | `auto` / `0,1` / `0` / `emulate2` | GPU 设备拓扑；`auto` 在多卡环境下默认启用 `0,1`。 |
+| `tp_devices` | `auto` / `0,1` / `0` / `emulate2` | GPU 设备拓扑；`auto` 在检测到两张**同架构且显存/SM 数均衡**的显卡时自动启用 `0,1`（检测到异构混插如 4090+3060 自动回退单卡 `0` 并提示；双卡启动失败自动重试单卡）。如需强制指定或排查 WDDM P2P，可手动选 `0,1` 或设置 `TELA_TP_HOST_BOUNCE=1`。 |
 | `lora_mode` | `auto` / `branch` / `fold` | 默认 `auto`：双卡 TP 下自动使用 `branch`（BF16 旁路），单卡下自动使用 `fold`（INT8 折叠省显存）；也可手动指定。 |
 | `spark` | `on` / `auto` / `off` | Spark 稀疏注意力开关，默认 `on`（所有底模均启用 Spark，Pass 2 单步提速约 `1.6x–1.8x`）；`auto` 遵循 `tela` 预设（非官方默认底模回退 Dense）；`off` 强制纯 Dense（`mma_int8`）。 |
 | `auto_free_vram` | `True` | 进入 Tela 采样前自动清空 ComfyUI 模型及 `comfy-aimdo` DynamicVRAM cast buffer，采样结束后调用 `POST /free` 释放引擎侧显存。在 `≤ 64 GiB` 内存主机上（且临时盘剩余 `≥ 24 GiB`），插件自动附加 `--ram-budget 4gb --spill-dir <ComfyUI/temp/tela_spill>` 防止与 Qwen3-VL 争抢物理内存；可通过环境变量 `TELA_RAM_BUDGET`（如 `off` / `8gb`）与 `TELA_SPILL_DIR` 覆盖。 |
@@ -63,6 +63,8 @@
 | :--- | :--- | :--- |
 | `tela.exe not found` | 未在默认目录找到可执行文件 | 将 `tela.exe` 置于插件 `bin/` 目录或配置环境变量 `TELA_EXE`。 |
 | `No full-latent archive found` | 输入视频未经 `MiniMaxH3Archive17F` 归档或已被重新编码 | 选择经归档链路生成的原片或由节点导出的裁剪视频。 |
-| 缺少 `cudart64_*.dll` | 系统缺少对应主版本 CUDA Runtime | 安装对应版本 CUDA Toolkit，或将运行时 DLL 置于 `tela.exe` 同目录。 |
+| 缺少 `cublasLt64_13.dll` 或 `MSVCP140*.dll` | 预编译 `tela.exe` 依赖 CUDA 13 运行库与 VC++ 2015–2022 Redistributable | 在 `backend = auto` 下会自动提示并回退原生 ComfyUI；如需启用 Tela，使用 PyTorch `cu130+`、安装 `pip install nvidia-cublas`（CUDA 13）或安装 NVIDIA CUDA Toolkit 13.x 与 VC++ 运行库，也可将 `CUDA_BIN_DIR` 指向包含 `cublasLt64_13.dll` 的目录。 |
+| 复用外部 `tela serve` 出现 `TP` 不一致告警 | 手动提前启动的单卡服务占用了 8765 端口，节点未重启它 | 关掉外部残留 `tela serve` 进程，或重启外部服务时显式传入 `--tp-devices 0,1`。 |
+| Windows 双卡 WDDM 驱动 P2P 异常 | 个别主板/驱动声明支持 P2P 但实测报错 | v0.1.1+ 已自动做 256B P2P 探针校验并平滑回退锁页内存中转；也可手动设置环境变量 `TELA_TP_HOST_BOUNCE=1` 或传 `--tp-host-bounce on` 强制主机中转。 |
 | `CUDA error: no kernel image` | 显卡计算能力不在 `sm_75/86/89/120` 范围内 | `sm_70`（V100）/ `sm_61`（P40）/ `sm_80`（A100）需切换 `backend = native`。 |
 | 独立启动器沿用旧配置 | 参数持久化于 `scripts/tela_user_config.json` | 重新执行启动脚本并输入 `r` 重置配置。 |

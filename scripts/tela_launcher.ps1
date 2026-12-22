@@ -16,15 +16,58 @@ function Clean-PathInput([string]$raw) {
 }
 
 function Ensure-CudaPath {
+    $extra = @()
     if ($env:CUDA_BIN_DIR -and (Test-Path $env:CUDA_BIN_DIR)) {
-        $env:PATH = "$($env:CUDA_BIN_DIR);$($env:PATH)"
-        return
+        $extra += $env:CUDA_BIN_DIR
     }
     if ($env:CUDA_PATH) {
         foreach ($sub in @("bin\x64", "bin")) {
             $cand = Join-Path $env:CUDA_PATH $sub
-            if (Test-Path $cand) { $env:PATH = "$cand;$($env:PATH)"; return }
+            if (Test-Path $cand) { $extra += $cand }
         }
+    }
+    $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+    if (Test-Path $cudaRoot) {
+        $vers = Get-ChildItem -Path $cudaRoot -Directory | Sort-Object Name -Descending
+        foreach ($v in $vers) {
+            foreach ($sub in @("bin\x64", "bin")) {
+                $cand = Join-Path $v.FullName $sub
+                if (Test-Path $cand) { $extra += $cand }
+            }
+        }
+    }
+    if ($extra.Count -gt 0) {
+        $env:PATH = ($extra -join ";") + ";" + $env:PATH
+    }
+}
+
+function Test-WindowsRuntimeDlls([string]$exePath) {
+    $dirs = @()
+    if ($exePath -and (Test-Path $exePath)) {
+        $dirs += (Split-Path -Parent $exePath)
+    }
+    $dirs += ($env:PATH -split ';' | Where-Object { $_ -and (Test-Path $_) })
+    $dirs += (Join-Path $env:SystemRoot "System32")
+    $required = @("cublasLt64_13.dll", "MSVCP140.dll", "MSVCP140_ATOMIC_WAIT.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll")
+    $missing = @()
+    foreach ($dll in $required) {
+        $found = $false
+        foreach ($d in $dirs) {
+            if (Test-Path (Join-Path $d $dll)) { $found = $true; break }
+        }
+        if (-not $found) { $missing += $dll }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Host ""
+        Write-Host "[运行库检查警告] 未在 PATH 中找到以下预编译依赖 DLL: $($missing -join ', ')" -ForegroundColor Red
+        if ($missing -contains "cublasLt64_13.dll") {
+            Write-Host "  -> 需要 CUDA 13 运行库（PyTorch cu130+ 的 torch\lib、pip 包 nvidia-cublas，或安装 NVIDIA CUDA Toolkit 13.x）" -ForegroundColor Yellow
+            Write-Host "  -> 如已装在 ComfyUI 的 torch\lib 下，可设置环境变量 CUDA_BIN_DIR 指向该目录后重试。" -ForegroundColor Yellow
+        }
+        if (($missing -contains "MSVCP140.dll") -or ($missing -contains "VCRUNTIME140.dll")) {
+            Write-Host "  -> 需要安装 Microsoft Visual C++ 2015-2022 Redistributable (x64)。" -ForegroundColor Yellow
+        }
+        Write-Host ""
     }
 }
 
@@ -43,6 +86,8 @@ function Find-Binary([string]$name) {
         (Join-Path $scriptDir $name),
         (Join-Path $rootDir $name),
         (Join-Path $rootDir "bin\$name"),
+        (Join-Path $rootDir "comfyui-bridge\ComfyUI-Tela-H3-Bridge\bin\$name"),
+        (Join-Path (Split-Path -Parent $rootDir) "01_放入ComfyUI_custom_nodes\ComfyUI-Tela-H3-Bridge\bin\$name"),
         (Join-Path $rootDir "build\$name"),
         (Join-Path $rootDir "build_sm75\$name")
     )) {
@@ -86,6 +131,7 @@ if ($action -eq "2") {
         $benchExe = Clean-PathInput (Read-Host "请把 p2p-bench.exe 拖进本窗口后回车")
     }
     Write-Host "[运行] $benchExe" -ForegroundColor Green
+    Test-WindowsRuntimeDlls $benchExe
     & $benchExe
     exit $LASTEXITCODE
 }
@@ -236,6 +282,9 @@ if ($cfg.Emulate2) {
 } elseif ($cfg.TpDevices) {
     $argsList += @("--tp-devices", $cfg.TpDevices)
 }
+if ($env:TELA_TP_HOST_BOUNCE -and ($env:TELA_TP_HOST_BOUNCE.Trim().ToLower() -in @("1", "true", "on", "yes"))) {
+    $argsList += @("--tp-host-bounce", "on")
+}
 if ($cfg.Spark) {
     $argsList += @("--spark", "on")
 } else {
@@ -268,6 +317,7 @@ if ($action -eq "1") {
     }
 }
 
+Test-WindowsRuntimeDlls $cfg.TelaExe
 Write-Host ""
 Write-Host "[启动] $($cfg.TelaExe) $($argsList -join ' ')" -ForegroundColor Green
 try {
