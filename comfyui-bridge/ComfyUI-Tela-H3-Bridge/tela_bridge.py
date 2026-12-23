@@ -59,20 +59,6 @@ _WIN_REQUIRED_DLLS = (
 _DLL_WARNED_KEYS: set[tuple[str, tuple[str, ...]]] = set()
 _TELA_SUPPORTED_SM = {(7, 5), (8, 6), (8, 9), (12, 0)}
 _SM_PERF_WEIGHT = {(12, 0): 3.0, (8, 9): 2.2, (8, 6): 1.6, (7, 5): 1.0}
-_ACTIVE_SPLIT_LOCK = threading.Lock()
-_ACTIVE_SPLIT_PLAN: tuple[int, int] | None = None
-
-
-def get_active_split_plan() -> tuple[int, int] | None:
-    """Return active `(dit_gpu, aux_gpu)` Split Mode plan, or None if not in Split Mode."""
-    with _ACTIVE_SPLIT_LOCK:
-        return _ACTIVE_SPLIT_PLAN
-
-
-def _set_active_split_plan(plan: tuple[int, int] | None) -> None:
-    global _ACTIVE_SPLIT_PLAN
-    with _ACTIVE_SPLIT_LOCK:
-        _ACTIVE_SPLIT_PLAN = plan
 
 
 class TelaClient:
@@ -1207,26 +1193,75 @@ def _comfy_default_gpu_index() -> int:
 
 
 def _prompt_has_aux_device_binding(prompt: dict[str, Any] | None, dit_gpu: int | None = None) -> bool:
-    """Return True if the workflow graph binds CLIP/VAE away from `dit_gpu`."""
+    """Return True ONLY when the workflow graph genuinely routes BOTH CLIP and VAE(s) away from `dit_gpu`.
+
+    Checks actual input links, downstream consumption, and excludes CPU-only / default / same-GPU / orphan nodes.
+    """
     if not isinstance(prompt, dict):
         return False
     dit_tags = {f"gpu:{dit_gpu}", f"cuda:{dit_gpu}"} if dit_gpu is not None else set()
-    for node in prompt.values():
+
+    def _is_link(val: Any) -> bool:
+        return isinstance(val, list) and len(val) >= 2 and isinstance(val[0], (str, int))
+
+    # Build map of consumed (source_node_id_str, output_slot_int) across the prompt graph
+    consumed: set[tuple[str, int]] = set()
+    vae_loader_count = 0
+    for _nid, node in prompt.items():
+        if not isinstance(node, dict):
+            continue
+        if str(node.get("class_type") or "") == "VAELoader":
+            vae_loader_count += 1
+        inp = node.get("inputs") or {}
+        for v in inp.values():
+            if _is_link(v):
+                try:
+                    consumed.add((str(v[0]), int(v[1])))
+                except Exception:
+                    pass
+
+    # 1) All-in-one TelaH3SplitDeviceBind node
+    for nid, node in prompt.items():
+        if not isinstance(node, dict):
+            continue
+        if str(node.get("class_type") or "") != "TelaH3SplitDeviceBind":
+            continue
+        inp = node.get("inputs") or {}
+        aux = str(inp.get("aux_device") or "auto (split aux)").strip().lower()
+        # cpu (clip only) leaves VAEs on dit_gpu; default / same-gpu do not isolate!
+        if aux in ("default", "cpu", "cpu (clip only)") or aux in dit_tags:
+            continue
+        # If aux_device is auto, require device_plan (or backend_info) to be wired so it actually receives Split plan
+        if aux == "auto (split aux)" and not (_is_link(inp.get("device_plan")) or _is_link(inp.get("backend_info"))):
+            continue
+        nid_s = str(nid)
+        clip_wired = _is_link(inp.get("clip")) and (nid_s, 0) in consumed
+        vvae_wired = _is_link(inp.get("video_vae")) and (nid_s, 1) in consumed
+        avae_wired = _is_link(inp.get("audio_vae")) and (nid_s, 2) in consumed
+        bound_vae_cnt = int(vvae_wired) + int(avae_wired)
+        min_vaes_needed = 2 if vae_loader_count >= 2 else 1
+        if clip_wired and bound_vae_cnt >= min_vaes_needed:
+            return True
+
+    # 2) Stock ComfyUI SelectCLIPDevice + SelectVAEDevice nodes (both must be wired & consumed away from dit_gpu)
+    clip_bound_ok = False
+    vae_bound_cnt = 0
+    for nid, node in prompt.items():
         if not isinstance(node, dict):
             continue
         ctype = str(node.get("class_type") or "")
         inp = node.get("inputs") or {}
-        if ctype == "TelaH3SplitDeviceBind":
-            aux = str(inp.get("aux_device") or "auto (split aux)").strip().lower()
-            if aux == "default" or aux in dit_tags:
-                continue
-            return True
-        if ctype in ("SelectCLIPDevice", "SelectVAEDevice"):
-            dev = str(inp.get("device") or "default").strip().lower()
-            if dev == "default" or dev in dit_tags:
-                continue
-            return True
-    return False
+        dev = str(inp.get("device") or "default").strip().lower()
+        if dev in ("default", "cpu") or dev in dit_tags:
+            continue
+        nid_s = str(nid)
+        if ctype == "SelectCLIPDevice" and _is_link(inp.get("clip")) and (nid_s, 0) in consumed:
+            clip_bound_ok = True
+        elif ctype == "SelectVAEDevice" and _is_link(inp.get("vae")) and (nid_s, 0) in consumed:
+            vae_bound_cnt += 1
+
+    min_vaes_needed = 2 if vae_loader_count >= 2 else 1
+    return bool(clip_bound_ok and vae_bound_cnt >= min_vaes_needed)
 
 
 def _ensure_managed_tela_serve(
@@ -1237,10 +1272,10 @@ def _ensure_managed_tela_serve(
     auto_free_vram: bool,
     prompt: dict[str, Any] | None,
     unique_id: Any,
-) -> tuple[bool, str, int]:
+) -> tuple[bool, str, int, tuple[int, int] | None]:
     """Silently launch `tela.exe serve` in the background (CREATE_NO_WINDOW) if not already running.
 
-    Returns `(is_managed, resolved_tp, expected_tp_world)`.
+    Returns `(is_managed, resolved_tp, expected_tp_world, split_plan)`.
     """
     global _ATEXIT_REGISTERED
     base_url = tela_url.rstrip("/")
@@ -1254,7 +1289,6 @@ def _ensure_managed_tela_serve(
 
     # Resolve GPU topology (homogeneous TP vs heterogeneous Split Mode under auto)
     resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=True)
-    _set_active_split_plan(split_plan)
     split_isolated = bool(
         split_plan is not None
         and (split_plan[0] != _comfy_default_gpu_index() or _prompt_has_aux_device_binding(prompt, split_plan[0]))
@@ -1443,7 +1477,7 @@ def _ensure_managed_tela_serve(
         if existing is not None:
             proc = existing.get("proc")
             if proc is not None and proc.poll() is None and existing.get("cfg") == desired_cfg and _is_tela_ready(base_url, 1.0):
-                return True, resolved_tp, expected_tp_world  # Already running with exact same config
+                return True, resolved_tp, expected_tp_world, split_plan  # Already running with exact same config
             # Also keep alive if auto-fallback previously succeeded with single-GPU on the same base config
             if (
                 tp_devices == "auto"
@@ -1454,12 +1488,12 @@ def _ensure_managed_tela_serve(
                 and existing.get("cfg") == _make_cfg("0", _build_lora_specs("0"))
                 and _is_tela_ready(base_url, 1.0)
             ):
-                return True, "0", 1
+                return True, "0", 1, None
             _stop_managed_server(base_url)
 
         # If an external manually started tela serve is already running at base_url, reuse it untouched.
         if _is_tela_ready(base_url, 0.8):
-            return False, resolved_tp, expected_tp_world
+            return False, resolved_tp, expected_tp_world, split_plan
 
         if not is_local:
             raise RuntimeError(f"Remote tela serve at {base_url} is unreachable (auto-launch only applies to localhost).")
@@ -1483,7 +1517,7 @@ def _ensure_managed_tela_serve(
 
     try:
         _launch_once(resolved_tp, lora_specs, desired_cfg)
-        return True, resolved_tp, expected_tp_world
+        return True, resolved_tp, expected_tp_world, split_plan
     except RuntimeError as exc:
         # Automatic single-GPU retry when auto-selected 2-GPU TP fails on startup
         if tp_devices == "auto" and resolved_tp == "0,1" and "missing" not in str(exc).lower():
@@ -1494,7 +1528,7 @@ def _ensure_managed_tela_serve(
             fb_loras = _build_lora_specs("0")
             fb_cfg = _make_cfg("0", fb_loras)
             _launch_once("0", fb_loras, fb_cfg, auto_fallback=True)
-            return True, "0", 1
+            return True, "0", 1, None
         raise
 
 
@@ -1567,8 +1601,8 @@ class TelaH3RemoteModelLoader:
             },
         }
 
-    RETURN_TYPES = ("MODEL", "STRING")
-    RETURN_NAMES = ("model", "active_backend")
+    RETURN_TYPES = ("MODEL", "STRING", "TELA_DEVICE_PLAN")
+    RETURN_NAMES = ("model", "active_backend", "device_plan")
     FUNCTION = "load"
     CATEGORY = "MiniMax H3 / Tela Bridge"
 
@@ -1668,11 +1702,19 @@ class TelaH3RemoteModelLoader:
                     "or switch `backend='tela'` with `auto_launch=True`."
                 )
             logger.info("[TelaBridge] Active backend: NATIVE ComfyUI MODEL (backend=%s)", backend)
-            return (native_model, f"native (mode={backend})")
+            native_plan = {
+                "mode": "native",
+                "dit_gpu": None,
+                "aux_gpu": None,
+                "tp_world": 0,
+                "tp_devices": tp_devices,
+                "server": None,
+            }
+            return (native_model, f"native (mode={backend})", native_plan)
 
         is_managed = False
         if auto_launch:
-            is_managed, _resolved_tp, expected_tp_world = _ensure_managed_tela_serve(
+            is_managed, _resolved_tp, expected_tp_world, split_plan = _ensure_managed_tela_serve(
                 tela_url=tela_url,
                 tp_devices=tp_devices,
                 lora_mode=lora_mode,
@@ -1681,10 +1723,8 @@ class TelaH3RemoteModelLoader:
                 prompt=prompt,
                 unique_id=unique_id,
             )
-            split_plan = get_active_split_plan()
         else:
             _resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=False)
-            _set_active_split_plan(split_plan)
 
         client = _register_client(TelaClient(tela_url, timeout_s=timeout_s, auto_free_vram=auto_free_vram))
         info = client.health()
@@ -1799,7 +1839,28 @@ class TelaH3RemoteModelLoader:
 
         patcher = TelaRemoteModelPatcher(base_model, load_device=load_device, offload_device=offload_device)
         label = f"tela ({info.get('gpu') or tela_url}, {tp_desc}, res={res_desc}, spark={spark})"
-        return (patcher, label)
+        if split_plan is not None and (actual_tp_world in (None, 1)):
+            plan_mode = "split"
+            plan_dit = int(split_plan[0])
+            plan_aux = int(split_plan[1])
+        elif actual_tp_world is not None and actual_tp_world >= 2:
+            plan_mode = "tp"
+            plan_dit = int(actual_dev0) if actual_dev0 is not None and int(actual_dev0) >= 0 else 0
+            plan_aux = None
+        else:
+            plan_mode = "single"
+            plan_dit = int(actual_dev0) if actual_dev0 is not None and int(actual_dev0) >= 0 else 0
+            plan_aux = None
+        device_plan = {
+            "mode": plan_mode,
+            "dit_gpu": plan_dit,
+            "aux_gpu": plan_aux,
+            "tp_world": int(actual_tp_world) if actual_tp_world is not None else int(expected_tp_world),
+            "tp_devices": tp_devices,
+            "server": tela_url.rstrip("/"),
+            "split_isolated": split_isolated,
+        }
+        return (patcher, label, device_plan)
 
 
 class TelaBridgeFreeVRAM:

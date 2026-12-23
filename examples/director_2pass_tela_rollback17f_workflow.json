@@ -1,8 +1,8 @@
 {
   "id": "a7d9c201-4c30-4e4e-9b1f-2a903f1c7e11",
   "revision": 0,
-  "last_node_id": 18,
-  "last_link_id": 19,
+  "last_node_id": 19,
+  "last_link_id": 23,
   "nodes": [
     {
       "id": 15,
@@ -68,7 +68,8 @@
       "inputs": [{"name": "native_model", "type": "MODEL", "link": 17}],
       "outputs": [
         {"name": "model", "type": "MODEL", "links": [1, 2]},
-        {"name": "active_backend", "type": "STRING", "links": []}
+        {"name": "active_backend", "type": "STRING", "links": []},
+        {"name": "device_plan", "type": "TELA_DEVICE_PLAN", "links": [20]}
       ],
       "properties": {"Node name for S&R": "TelaH3RemoteModelLoader"},
       "widgets_values": ["auto", "http://127.0.0.1:8765", true, "auto", "auto", "on", true, 12.0, 3.0, 600.0]
@@ -111,6 +112,31 @@
       "outputs": [{"name": "VAE", "type": "VAE", "links": [5]}],
       "properties": {"cnr_id": "comfy-core", "Node name for S&R": "VAELoader"},
       "widgets_values": ["minimax_h3_audio_vae_fp32.safetensors"]
+    },
+    {
+      "id": 19,
+      "type": "TelaH3SplitDeviceBind",
+      "title": "Split GPU Binder (Auto passthrough on 1-GPU / TP; binds Aux GPU in Split Mode)",
+      "pos": [420, 520],
+      "size": [360, 150],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 3},
+        {"name": "video_vae", "type": "VAE", "link": 4},
+        {"name": "audio_vae", "type": "VAE", "link": 5},
+        {"name": "device_plan", "type": "TELA_DEVICE_PLAN", "link": 20},
+        {"name": "backend_info", "type": "STRING", "link": null}
+      ],
+      "outputs": [
+        {"name": "clip", "type": "CLIP", "links": [21]},
+        {"name": "video_vae", "type": "VAE", "links": [22]},
+        {"name": "audio_vae", "type": "VAE", "links": [23]},
+        {"name": "aux_device_info", "type": "STRING", "links": []}
+      ],
+      "properties": {"Node name for S&R": "TelaH3SplitDeviceBind"},
+      "widgets_values": ["auto (split aux)"]
     },
     {
       "id": 5,
@@ -189,9 +215,9 @@
       "mode": 0,
       "inputs": [
         {"name": "model", "type": "MODEL", "link": 2},
-        {"name": "clip", "type": "CLIP", "link": 3},
-        {"name": "vae", "type": "VAE", "link": 4},
-        {"name": "audio_vae", "type": "VAE", "link": 5},
+        {"name": "clip", "type": "CLIP", "link": 21},
+        {"name": "vae", "type": "VAE", "link": 22},
+        {"name": "audio_vae", "type": "VAE", "link": 23},
         {"name": "finite_plan", "type": "MINIMAX_H3_FINITE_SEGMENT_PLAN", "link": 9},
         {"name": "sampler", "type": "SAMPLER", "link": 7},
         {"name": "sigmas", "type": "SIGMAS", "link": 6}
@@ -270,9 +296,9 @@
   "links": [
     [1, 1, 0, 5, 0, "MODEL"],
     [2, 1, 0, 9, 0, "MODEL"],
-    [3, 2, 0, 9, 1, "CLIP"],
-    [4, 3, 0, 9, 2, "VAE"],
-    [5, 4, 0, 9, 3, "VAE"],
+    [3, 2, 0, 19, 0, "CLIP"],
+    [4, 3, 0, 19, 1, "VAE"],
+    [5, 4, 0, 19, 2, "VAE"],
     [6, 5, 0, 9, 6, "SIGMAS"],
     [7, 6, 0, 9, 5, "SAMPLER"],
     [8, 7, 2, 8, 0, "MINIMAX_H3_FINITE_SEGMENT_PLAN"],
@@ -285,7 +311,11 @@
     [18, 18, 0, 16, 0, "MODEL"],
     [16, 16, 0, 17, 0, "MODEL"],
     [17, 17, 0, 1, 0, "MODEL"],
-    [19, 13, 1, 8, 1, "LATENT"]
+    [19, 13, 1, 8, 1, "LATENT"],
+    [20, 1, 2, 19, 3, "TELA_DEVICE_PLAN"],
+    [21, 19, 0, 9, 1, "CLIP"],
+    [22, 19, 1, 9, 2, "VAE"],
+    [23, 19, 2, 9, 3, "VAE"]
   ],
   "groups": [
     {

@@ -14,10 +14,10 @@ index 07b0ca3..09a2e19 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..1d2c660
+index 0000000..77bc84d
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,569 @@
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
 +#include "kernels/common/peer_comm.h"
@@ -171,40 +171,53 @@ index 0000000..1d2c660
 +    CUDA_CHECK(cudaMalloc(&d1, bytes));
 +  }
 +
-+  // Numerical correctness check before timing.
++  // Numerical correctness check helper (pre-loop and post-loop with distinct seed offsets).
 +  std::vector<__nv_bfloat16> h0(count), h1(count), out0(count), out1(count);
-+  for (std::size_t i = 0; i < count; ++i) {
-+    h0[i] = __float2bfloat16_rn(float(i % 97) * 0.01f - 0.5f);
-+    h1[i] = __float2bfloat16_rn(float((i * 7) % 89) * 0.01f - 0.4f);
-+  }
-+  {
-+    tela::gpu::DeviceGuard dg(dev0);
-+    CUDA_CHECK(cudaMemcpy(d0, h0.data(), bytes, cudaMemcpyHostToDevice));
-+  }
-+  {
-+    tela::gpu::DeviceGuard dg(dev1);
-+    CUDA_CHECK(cudaMemcpy(d1, h1.data(), bytes, cudaMemcpyHostToDevice));
-+  }
-+  ch.allreduce_bf16(d0, d1, count, s0, s1);
-+  {
-+    tela::gpu::DeviceGuard dg(dev0);
-+    CUDA_CHECK(cudaStreamSynchronize(s0));
-+    CUDA_CHECK(cudaMemcpy(out0.data(), d0, bytes, cudaMemcpyDeviceToHost));
-+  }
-+  {
-+    tela::gpu::DeviceGuard dg(dev1);
-+    CUDA_CHECK(cudaStreamSynchronize(s1));
-+    CUDA_CHECK(cudaMemcpy(out1.data(), d1, bytes, cudaMemcpyDeviceToHost));
-+  }
-+  float max_err = 0.0f;
-+  int mismatch_peers = 0;
-+  for (std::size_t i = 0; i < count; ++i) {
-+    const float ref = __bfloat162float(__float2bfloat16_rn(__bfloat162float(h0[i]) + __bfloat162float(h1[i])));
-+    const float v0 = __bfloat162float(out0[i]);
-+    const float v1 = __bfloat162float(out1[i]);
-+    max_err = std::fmax(max_err, std::fabs(v0 - ref));
-+    if (v0 != v1) ++mismatch_peers;
-+  }
++  auto run_numerical_check = [&](std::size_t seed_off, int repeat_runs) -> std::pair<float, int> {
++    for (std::size_t i = 0; i < count; ++i) {
++      h0[i] = __float2bfloat16_rn(float((i + seed_off) % 97) * 0.01f - 0.5f);
++      h1[i] = __float2bfloat16_rn(float(((i + seed_off) * 7) % 89) * 0.01f - 0.4f);
++    }
++    for (int r = 0; r < repeat_runs; ++r) {
++      {
++        tela::gpu::DeviceGuard dg(dev0);
++        CUDA_CHECK(cudaMemcpyAsync(d0, h0.data(), bytes, cudaMemcpyHostToDevice, s0));
++      }
++      {
++        tela::gpu::DeviceGuard dg(dev1);
++        CUDA_CHECK(cudaMemcpyAsync(d1, h1.data(), bytes, cudaMemcpyHostToDevice, s1));
++      }
++      ch.allreduce_bf16(d0, d1, count, s0, s1);
++    }
++    {
++      tela::gpu::DeviceGuard dg(dev0);
++      CUDA_CHECK(cudaStreamSynchronize(s0));
++      CUDA_CHECK(cudaMemcpy(out0.data(), d0, bytes, cudaMemcpyDeviceToHost));
++    }
++    {
++      tela::gpu::DeviceGuard dg(dev1);
++      CUDA_CHECK(cudaStreamSynchronize(s1));
++      CUDA_CHECK(cudaMemcpy(out1.data(), d1, bytes, cudaMemcpyDeviceToHost));
++    }
++    float err = 0.0f;
++    int mism = 0;
++    for (std::size_t i = 0; i < count; ++i) {
++      const float ref = __bfloat162float(__float2bfloat16_rn(__bfloat162float(h0[i]) + __bfloat162float(h1[i])));
++      const float v0 = __bfloat162float(out0[i]);
++      const float v1 = __bfloat162float(out1[i]);
++      const float diff = std::fabs(v0 - ref);
++      if (!std::isfinite(v0) || !std::isfinite(v1)) {
++        err = std::numeric_limits<float>::infinity();
++        ++mism;
++      } else {
++        err = std::fmax(err, diff);
++        if (v0 != v1) ++mism;
++      }
++    }
++    return {err, mism};
++  };
++
++  auto [pre_err, pre_mism] = run_numerical_check(0, 1);
 +
 +  // Warmup + timed benchmark.
 +  for (int i = 0; i < 5; ++i) ch.allreduce_bf16(d0, d1, count, s0, s1);
@@ -222,6 +235,13 @@ index 0000000..1d2c660
 +  const double step100_ms = avg_ms * 100.0;
 +  const double uni_gbps = avg_ms > 0.0 ? ((double(bytes) / 1e9) / (avg_ms / 1e3)) : 0.0;
 +  const double bi_gbps = uni_gbps * 2.0;
++
++  // Post-loop double-buffer reuse verification with fresh independent data (2 back-to-back calls).
++  auto [post_err, post_mism] = run_numerical_check(37, 2);
++  const float max_err = (!std::isfinite(pre_err) || !std::isfinite(post_err))
++                            ? std::numeric_limits<float>::infinity()
++                            : std::fmax(pre_err, post_err);
++  const int mismatch_peers = pre_mism + post_mism;
 +
 +  BenchResult res{};
 +  res.mode_name = tela::peer_mode_name(ch.mode());
@@ -291,7 +311,11 @@ index 0000000..1d2c660
 +  std::printf("\n");
 +}
 +
-+void run_diagnostics(int dev0, int dev1, int count, int iters, int cols, bool force_emulate, bool emit_markdown,
++bool result_num_ok(const BenchResult& r) noexcept {
++  return std::isfinite(r.max_err) && r.max_err <= 1e-3f && r.peer_mismatch == 0;
++}
++
++bool run_diagnostics(int dev0, int dev1, int count, int iters, int cols, bool force_emulate, bool emit_markdown,
 +                     const NvmlApi& nvml) {
 +  const bool emulated = force_emulate || count < 2 || dev0 == dev1;
 +  const int eff_d0 = dev0;
@@ -331,20 +355,22 @@ index 0000000..1d2c660
 +                                      tela::PeerTransport::host_exchange, mb << 20, false));
 +  }
 +
-+  // Pick fastest real transport (excluding emulate unless single-GPU)
-+  const BenchResult* best = &ab_results.front();
++  // Pick fastest numerically-VALID real transport (disqualify any failed result)
++  const BenchResult* best = nullptr;
 +  for (const auto& r : ab_results) {
++    if (!result_num_ok(r)) continue;
 +    if (!emulated && r.mode_name == "emulate") continue;
-+    if (emulated && best->mode_name == "emulate" && r.mode_name != "emulate") {
-+      best = &r;
-+      continue;
-+    }
-+    if (r.avg_ms < best->avg_ms) best = &r;
++    if (emulated && r.mode_name == "emulate") continue;
++    if (!best || r.avg_ms < best->avg_ms) best = &r;
 +  }
-+  const BenchResult* best_chunk = &chunk_results.front();
++  if (!best) best = &ab_results.front();
++
++  const BenchResult* best_chunk = nullptr;
 +  for (const auto& r : chunk_results) {
-+    if (r.avg_ms < best_chunk->avg_ms) best_chunk = &r;
++    if (!result_num_ok(r)) continue;
++    if (!best_chunk || r.avg_ms < best_chunk->avg_ms) best_chunk = &r;
 +  }
++  if (!best_chunk) best_chunk = &chunk_results.front();
 +
 +  // Multi-size sweep with the winning non-emulate transport (or best host_exchange chunk)
 +  tela::PeerTransport sweep_tr = tela::PeerTransport::host_bounce;
@@ -370,13 +396,11 @@ index 0000000..1d2c660
 +
 +  bool all_num_ok = true;
 +  int total_mismatch = 0;
-+  for (const auto& r : ab_results) {
-+    if (r.max_err > 1e-3f || r.peer_mismatch != 0) all_num_ok = false;
-+    total_mismatch += r.peer_mismatch;
-+  }
-+  for (const auto& r : size_results) {
-+    if (r.max_err > 1e-3f || r.peer_mismatch != 0) all_num_ok = false;
-+    total_mismatch += r.peer_mismatch;
++  for (const auto& vec : {&ab_results, &chunk_results, &size_results}) {
++    for (const auto& r : *vec) {
++      if (!result_num_ok(r)) all_num_ok = false;
++      total_mismatch += r.peer_mismatch;
++    }
 +  }
 +
 +  // Objective recommendation accounting for single-GPU residency vs comm cost.
@@ -464,6 +488,7 @@ index 0000000..1d2c660
 +    std::printf("- **Recommendation**: %s\n", rec.c_str());
 +    std::printf("```\n");
 +  }
++  return all_num_ok;
 +}
 +
 +tela::PeerTransport parse_transport(const std::string& s) {
@@ -531,36 +556,36 @@ index 0000000..1d2c660
 +  }
 +
 +  if (diag_mode) {
-+    run_diagnostics(dev0, dev1, count, iters, cols, force_emulate, emit_markdown, nvml);
-+    return 0;
++    return run_diagnostics(dev0, dev1, count, iters, cols, force_emulate, emit_markdown, nvml) ? 0 : 2;
 +  }
 +
 +  const std::size_t chunk_bytes = chunk_mb << 20;
++  bool all_ok = true;
 +  if (force_emulate || count < 2) {
 +    if (count < 2) std::printf("Only 1 GPU detected; running --emulate benchmark on dev0.\n");
 +    if (transport_str != "all") {
-+      run_bench(dev0, dev0, rows, cols, iters, parse_transport(transport_str), chunk_bytes, true);
++      all_ok = result_num_ok(run_bench(dev0, dev0, rows, cols, iters, parse_transport(transport_str), chunk_bytes, true));
 +    } else {
-+      run_bench(dev0, dev0, rows, cols, iters, tela::PeerTransport::auto_, chunk_bytes, true);
++      all_ok = result_num_ok(run_bench(dev0, dev0, rows, cols, iters, tela::PeerTransport::auto_, chunk_bytes, true));
 +    }
-+    return 0;
++    return all_ok ? 0 : 2;
 +  }
 +
 +  if (transport_str != "all") {
-+    run_bench(dev0, dev1, rows, cols, iters, parse_transport(transport_str), chunk_bytes, true);
-+    return 0;
++    all_ok = result_num_ok(run_bench(dev0, dev1, rows, cols, iters, parse_transport(transport_str), chunk_bytes, true));
++    return all_ok ? 0 : 2;
 +  }
 +
 +  int a01 = 0, a10 = 0;
 +  CUDA_CHECK(cudaDeviceCanAccessPeer(&a01, dev0, dev1));
 +  CUDA_CHECK(cudaDeviceCanAccessPeer(&a10, dev1, dev0));
 +  if (a01 && a10) {
-+    run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::p2p, chunk_bytes, true);
++    all_ok &= result_num_ok(run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::p2p, chunk_bytes, true));
 +  }
-+  run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_bounce, chunk_bytes, true);
-+  run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_pipeline, chunk_bytes, true);
-+  run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_exchange, chunk_bytes, true);
-+  return 0;
++  all_ok &= result_num_ok(run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_bounce, chunk_bytes, true));
++  all_ok &= result_num_ok(run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_pipeline, chunk_bytes, true));
++  all_ok &= result_num_ok(run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_exchange, chunk_bytes, true));
++  return all_ok ? 0 : 2;
 +}
 diff --git a/native/apps/tela/cli.h b/native/apps/tela/cli.h
 index a275a02..adcd75c 100644

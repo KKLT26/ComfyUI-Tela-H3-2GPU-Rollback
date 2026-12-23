@@ -117,6 +117,31 @@
       "title": "Tela 双卡桥接 (Auto / Spark)"
     }
   },
+  "171": {
+    "inputs": {
+      "aux_device": "auto (split aux)",
+      "clip": [
+        "128",
+        0
+      ],
+      "video_vae": [
+        "119",
+        0
+      ],
+      "audio_vae": [
+        "120",
+        0
+      ],
+      "device_plan": [
+        "170",
+        2
+      ]
+    },
+    "class_type": "TelaH3SplitDeviceBind",
+    "_meta": {
+      "title": "异构双卡副卡绑定 (Split Auto)"
+    }
+  },
   "160": {
     "inputs": {
       "scheduler": "simple",
@@ -415,16 +440,16 @@
         0
       ],
       "clip": [
-        "128",
+        "171",
         0
       ],
       "vae": [
-        "119",
-        0
+        "171",
+        1
       ],
       "audio_vae": [
-        "120",
-        0
+        "171",
+        2
       ],
       "finite_plan": [
         "902",

@@ -1,9 +1,10 @@
 """Heterogeneous Dual-GPU Split Mode helper node for ComfyUI-Tela-H3-Bridge.
 
-Places Qwen3-VL (CLIP) and Video/Audio VAEs onto the secondary ("aux") GPU while
-`TelaH3RemoteModelLoader` keeps MiniMax H3 DiT permanently resident on the primary
-("dit") GPU — zero VRAM tug-of-war on mixed pairs such as RTX 4090 + RTX 3060 12GB,
-RTX 5090 + RTX 3090, or RTX 3090 + RTX 2080 Ti.
+Places Qwen3-VL (CLIP) and Video/Audio VAEs onto the secondary ("aux") GPU ONLY when
+`TelaH3RemoteModelLoader` emits an active Split Mode `TELA_DEVICE_PLAN` (or when the user
+explicitly picks a concrete GPU / CPU override). Under Single-GPU, 2-GPU TP, Native, or
+unconnected plans, `auto (split aux)` passes CLIP and VAEs through untouched with zero
+global state and zero unintended secondary-GPU VRAM pressure.
 
 Follows ComfyUI's native `nodes_multigpu.py` contract (`deepclone_multigpu` +
 `register_load_device` on DynamicVRAM `CoreModelPatcher`, with safe fallback for
@@ -13,15 +14,16 @@ non-dynamic `ModelPatcher` and automatic pass-through on single-GPU systems).
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import torch
 
 import comfy.model_management
 
-from . import tela_bridge as tb
-
 logger = logging.getLogger("ComfyUI-Tela-H3-Bridge")
+
+_SPLIT_LABEL_RE = re.compile(r"SPLIT\(dit=GPU(\d+),aux=GPU(\d+)")
 
 
 def _remember_base_devices(patcher) -> None:
@@ -139,8 +141,32 @@ def _bind_vae(vae, target_dev: torch.device | None):
     return cloned
 
 
-def _resolve_aux_device(aux_device: str) -> tuple[torch.device | None, str]:
-    """Resolve user selection to a concrete torch.device (or None for passthrough/default)."""
+def _plan_from_inputs(device_plan: dict[str, Any] | None, backend_info: str | None) -> dict[str, Any] | None:
+    if isinstance(device_plan, dict) and "mode" in device_plan:
+        return device_plan
+    if isinstance(backend_info, str) and backend_info.strip():
+        m = _SPLIT_LABEL_RE.search(backend_info)
+        if m:
+            return {"mode": "split", "dit_gpu": int(m.group(1)), "aux_gpu": int(m.group(2))}
+        low = backend_info.lower()
+        if low.startswith("native"):
+            return {"mode": "native", "dit_gpu": None, "aux_gpu": None}
+        if "tp=2" in low:
+            return {"mode": "tp", "dit_gpu": 0, "aux_gpu": None}
+        if "tp=1" in low:
+            return {"mode": "single", "dit_gpu": 0, "aux_gpu": None}
+    return None
+
+
+def _resolve_aux_device(
+    aux_device: str,
+    device_plan: dict[str, Any] | None = None,
+    backend_info: str | None = None,
+) -> tuple[torch.device | None, str, bool]:
+    """Resolve user selection to `(target_device, description, should_apply)`.
+
+    `should_apply=False` means strict passthrough (do not clone/retarget CLIP or VAEs).
+    """
     gpu_count = 0
     if torch.cuda.is_available():
         try:
@@ -149,27 +175,49 @@ def _resolve_aux_device(aux_device: str) -> tuple[torch.device | None, str]:
             gpu_count = 0
 
     if aux_device == "default":
-        return None, "default"
+        return None, "default", True
     if aux_device == "cpu (clip only)":
-        return torch.device("cpu"), "cpu (clip only; VAE unchanged)"
+        return torch.device("cpu"), "cpu (clip only; VAE unchanged)", True
 
     if aux_device == "auto (split aux)":
         if gpu_count < 2:
             logger.info("[TelaSplit] Single-GPU system detected; passing CLIP/VAE through unchanged.")
-            return None, "single-gpu passthrough"
-        plan = tb.get_active_split_plan()
+            return None, "passthrough (single-gpu)", False
+
+        plan = _plan_from_inputs(device_plan, backend_info)
         if plan is None:
-            plan = tb._select_split_plan(log=False)
-        if plan is None:
-            return None, "default"
-        dit_idx, aux_idx = plan
-        if 0 <= aux_idx < gpu_count:
-            try:
-                name = torch.cuda.get_device_properties(aux_idx).name
-            except Exception:
-                name = f"GPU{aux_idx}"
-            return torch.device(f"cuda:{aux_idx}"), f"cuda:{aux_idx} ({name}, dit=cuda:{dit_idx})"
-        return None, "default"
+            logger.warning(
+                "[TelaSplit] aux_device='auto (split aux)' received no TELA_DEVICE_PLAN "
+                "(wire TelaH3RemoteModelLoader.device_plan); passing CLIP/VAE through unchanged."
+            )
+            return None, "passthrough (no device_plan wired)", False
+
+        mode = str(plan.get("mode") or "").lower()
+        if mode != "split":
+            logger.info(
+                "[TelaSplit] Active backend mode=%r (not 'split'); passing CLIP/VAE through unchanged.",
+                mode or "unknown",
+            )
+            return None, f"passthrough (backend mode={mode or 'unknown'})", False
+
+        aux_idx = plan.get("aux_gpu")
+        dit_idx = plan.get("dit_gpu")
+        if aux_idx is None or not isinstance(aux_idx, int) or not (0 <= aux_idx < gpu_count):
+            logger.warning(
+                "[TelaSplit] Split plan aux_gpu=%r is unavailable (gpu_count=%d); passing through unchanged.",
+                aux_idx,
+                gpu_count,
+            )
+            return None, f"passthrough (aux_gpu={aux_idx} unavailable)", False
+        if dit_idx is not None and aux_idx == dit_idx:
+            logger.info("[TelaSplit] Split plan aux_gpu == dit_gpu (%d); passing through unchanged.", aux_idx)
+            return None, f"passthrough (aux_gpu==dit_gpu={aux_idx})", False
+
+        try:
+            name = torch.cuda.get_device_properties(aux_idx).name
+        except Exception:
+            name = f"GPU{aux_idx}"
+        return torch.device(f"cuda:{aux_idx}"), f"cuda:{aux_idx} ({name}, dit=cuda:{dit_idx})", True
 
     if aux_device.startswith("gpu:") or aux_device.startswith("cuda:"):
         idx_str = aux_device.split(":", 1)[1].strip()
@@ -180,24 +228,25 @@ def _resolve_aux_device(aux_device: str) -> tuple[torch.device | None, str]:
                     name = torch.cuda.get_device_properties(idx).name
                 except Exception:
                     name = f"GPU{idx}"
-                return torch.device(f"cuda:{idx}"), f"cuda:{idx} ({name})"
+                return torch.device(f"cuda:{idx}"), f"cuda:{idx} ({name})", True
             logger.info(
                 "[TelaSplit] Requested aux_device=%r not available (gpu_count=%d); passing CLIP/VAE through unchanged.",
                 aux_device,
                 gpu_count,
             )
-            return None, f"passthrough ({aux_device} unavailable)"
+            return None, f"passthrough ({aux_device} unavailable)", False
 
-    return None, "default"
+    return None, "passthrough", False
 
 
 class TelaH3SplitDeviceBind:
     """Bind Qwen3-VL (CLIP) and Video/Audio VAEs to the secondary GPU for Heterogeneous Split Mode.
 
-    - Place between `CLIPLoader` / `VAELoader` and downstream Director Planner/Sampler nodes.
-    - When `aux_device = auto (split aux)`, automatically routes CLIP & VAEs to the non-DiT GPU
-      selected by `TelaH3RemoteModelLoader` (e.g., RTX 3060 12GB while RTX 4090 runs Tela DiT).
-    - Safe on single-GPU machines: automatically passes CLIP/VAEs through unchanged with zero errors.
+    - Place between `CLIPLoader` / `VAELoader` and downstream Director Planner/Sampler nodes,
+      and wire `TelaH3RemoteModelLoader.device_plan` -> `device_plan`.
+    - Under `aux_device = auto (split aux)`:
+      * Active Split Mode -> routes CLIP & Video/Audio VAEs to `aux_gpu` (e.g. RTX 3060 12GB while RTX 4090 runs DiT).
+      * Single-GPU / 2-GPU TP / Native / unconnected plan -> passes CLIP & VAEs through unchanged with zero overhead.
     """
 
     @classmethod
@@ -208,7 +257,11 @@ class TelaH3SplitDeviceBind:
                     ["auto (split aux)", "gpu:1", "gpu:0", "default", "cpu (clip only)"],
                     {
                         "default": "auto (split aux)",
-                        "tooltip": "Target device for Qwen3-VL (CLIP) and Video/Audio VAEs. 'auto (split aux)' picks the secondary GPU automatically and passes through safely on 1-GPU systems.",
+                        "tooltip": (
+                            "Target device for Qwen3-VL (CLIP) and Video/Audio VAEs. "
+                            "'auto (split aux)' follows TelaH3RemoteModelLoader.device_plan: binds to aux_gpu only in Split Mode, "
+                            "and passes through unchanged under Single-GPU, 2-GPU TP, or Native."
+                        ),
                     },
                 ),
             },
@@ -216,11 +269,17 @@ class TelaH3SplitDeviceBind:
                 "clip": ("CLIP",),
                 "video_vae": ("VAE",),
                 "audio_vae": ("VAE",),
+                "device_plan": (
+                    "TELA_DEVICE_PLAN",
+                    {
+                        "tooltip": "Wire from TelaH3RemoteModelLoader.device_plan so this workflow uses its own isolated Split/TP/Single plan (zero global state).",
+                    },
+                ),
                 "backend_info": (
                     "STRING",
                     {
                         "forceInput": True,
-                        "tooltip": "Optional link from TelaH3RemoteModelLoader.active_backend to guarantee split GPU selection runs first.",
+                        "tooltip": "Optional fallback link from TelaH3RemoteModelLoader.active_backend if device_plan is not wired.",
                     },
                 ),
             },
@@ -237,11 +296,13 @@ class TelaH3SplitDeviceBind:
         clip: Any = None,
         video_vae: Any = None,
         audio_vae: Any = None,
+        device_plan: dict[str, Any] | None = None,
         backend_info: str | None = None,
     ):
-        del backend_info
-        target_dev, desc = _resolve_aux_device(aux_device)
-        if target_dev is None and aux_device != "default":
+        target_dev, desc, should_apply = _resolve_aux_device(
+            aux_device, device_plan=device_plan, backend_info=backend_info
+        )
+        if not should_apply:
             return (clip, video_vae, audio_vae, desc)
 
         out_clip = _bind_clip(clip, target_dev)
