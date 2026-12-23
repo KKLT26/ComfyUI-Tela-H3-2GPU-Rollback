@@ -49,7 +49,7 @@ tela serve --tp-devices 0,1 --preload-codecs off
 ## Technical Specifications
 
 ### Tensor Parallel Engine (`tela-patch/`)
-- **Transport (`PeerChannel`)**: Cross-platform Windows/Linux AllReduce without NCCL (`native/src/kernels/common/peer_comm.{h,cu}`). Automatically probes direct CUDA P2P with a non-throwing 256 B round-trip self-test, and provides three non-P2P pinned host transports selectable via `--tp-transport` / `TELA_TP_TRANSPORT` and `--tp-chunk-mb` / `TELA_TP_CHUNK_MB`: `host_bounce` (classic 4-hop default), `host_pipeline` (chunked RS+AG pipeline), and **`host_exchange` (2-hop full-exchange chunked full-duplex pipeline with dedicated D2H/H2D streams, lower staging memory, and ~30.5% lower communication latency / `1.44×–1.46×` higher effective AllReduce bandwidth vs `host_bounce` on single-GPU WDDM emulated A/B benchmarks — communication layer speedup only, not full E2E video speedup)**.
+- **Transport (`PeerChannel`)**: Cross-platform Windows/Linux AllReduce without NCCL (`native/src/kernels/common/peer_comm.{h,cu}`). Automatically probes direct CUDA P2P with a non-throwing 256 B round-trip self-test, and provides three non-P2P pinned host transports selectable via `--tp-transport` / `TELA_TP_TRANSPORT` and `--tp-chunk-mb` / `TELA_TP_CHUNK_MB`: `host_bounce` (classic 4-hop default), `host_pipeline` (chunked RS+AG pipeline), and **`host_exchange` (2-hop full-exchange chunked full-duplex pipeline with dedicated D2H/H2D streams — measured `1.64×` faster than `host_bounce` and `1.07×` faster than PCIe PHB direct `p2p` on physical `2× Tesla T4`, cutting real 672p render communication time by `41.0%` with bit-identical `PSNR = inf dB` video output)**.
 - **Dual-GPU Diagnostics (`p2p-bench.exe --diag --markdown`)**: Dynamically loads NVML with zero extra DLL dependencies to report OS/WDDM/driver, per-GPU PCIe link gen × width, P2P matrix, pre- and post-loop double-buffer reuse numerical verification across A/B, chunk-size, and multi-size (`32–205 MiB`) sweeps (exits with code `2` on any numerical failure), and a copy-pasteable Markdown report.
 - **Long-Session Stability (`v0.1.1+`)**: Communication timing CUDA Events default to off in production (`--tp-timing off`; bounded & flushed every `evaluate_step()` when enabled), and dual-GPU block execution uses exception-safe `run_with_peer` so peer threads always join cleanly on GPU 0 errors.
 - **Model Sharding**: Partitions attention heads (`56 -> 28`) and FFN hidden width (`14336 -> 7168`) across 2 GPUs, reducing per-GPU DiT weight footprint from ~21 GB to ~10.5 GB (`50/50` block residency on `2× 16 GB–24 GB` devices).
@@ -81,6 +81,18 @@ tela serve --tp-devices 0,1 --preload-codecs off
 | `1184×672`, `124f` (`5.17 s`), `:branch` | — | `comm 14.9%` | — | `50/50` |
 
 - TP2 vs. 1-GPU output parity (`1184×672`, `73f`): PSNR `34.35 dB`, SSIM `0.950`.
+
+#### Physical `2× Tesla T4` Transport A/B Benchmark (`v0.3.0-beta.1`, `p2p-bench --diag`, `205.1 MiB`)
+
+| Transport | Avg AllReduce | 100× (1 Step) | Eff BW (uni / bidir) | vs. `host_bounce` | Numerical Check |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `host_bounce` (v0.1.1 default) | `68.708 ms` | `6,870.8 ms` | `3.13 / 6.26 GB/s` | `1.00×` | `PASS` |
+| `host_pipeline` (RS+AG pipeline) | `56.882 ms` | `5,688.2 ms` | `3.78 / 7.56 GB/s` | `1.21×` | `PASS` |
+| `p2p` (PCIe PHB direct) | `44.797 ms` | `4,479.7 ms` | `4.80 / 9.60 GB/s` | `1.53×` | `PASS` |
+| **`host_exchange` (`16 MiB` chunk)** | **`41.783 ms`** | **`4,178.3 ms`** | **`5.15 / 10.29 GB/s`** | **`1.64×`** | **`PASS`** |
+
+- **Physical `2× T4` Real `1184×672, 73f, 6-step` Render Parity (`seed=42`, `50/50` resident)**: `host_bounce` comm `35.85 s` (`27.7%` of DiT, `3.16 GB/s`, DiT `129.40 s`) → **`host_exchange` comm `21.14 s` (`17.1%` of DiT, `-41.0%` comm time, `5.35 GB/s` / `1.69×`, DiT `123.58 s`)**; `ffmpeg` output comparison: **`PSNR = inf dB`** (bit-identical frames).
+- **Windows Single-GPU Emulated Reference (`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM)**: `host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms` (`1.44×–1.46×` comm layer speedup; physical Windows dual-GPU community benchmarks welcome).
 
 ### 2. Pure-Latent Parity & Continuation (`RTX 2080 Ti 22 GB`)
 

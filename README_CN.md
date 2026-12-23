@@ -49,7 +49,7 @@ tela serve --tp-devices 0,1 --preload-codecs off
 ## 技术规格
 
 ### 张量并行引擎（`tela-patch/`）
-- **零 NCCL 通信层（`PeerChannel`）**：支持 Windows / Linux 双平台（`native/src/kernels/common/peer_comm.{h,cu}`），自动探测直连 CUDA P2P（NVLink / PCIe P2P），执行 256B P2P 往返探针校验；无 P2P 拓扑下提供三种锁页主机中转路径：`host_bounce`（经典 4 跳保底默认）、`host_pipeline`（RS+AG 分块流水线）与 **`host_exchange`（2 跳完整交换 + 独立 D2H/H2D 全双工分块流水线，更省锁页缓冲，RTX 2080 Ti 单卡模拟主机中转 A/B 实测通信耗时降约 `30.5%`、有效通信带宽提升 `1.44×–1.46×`；注：此为单卡模拟通信层测速，不等价于整片视频端到端加速比）**，均通过 `--tp-transport` / `TELA_TP_TRANSPORT` 与 `--tp-chunk-mb` / `TELA_TP_CHUNK_MB` 切换。
+- **零 NCCL 通信层（`PeerChannel`）**：支持 Windows / Linux 双平台（`native/src/kernels/common/peer_comm.{h,cu}`），自动探测直连 CUDA P2P（NVLink / PCIe P2P），执行 256B P2P 往返探针校验；无 P2P / 跨主机桥（PHB）拓扑下提供三种锁页主机中转路径：`host_bounce`（经典 4 跳保底默认）、`host_pipeline`（RS+AG 分块流水线）与 **`host_exchange`（2 跳完整交换 + 独立 D2H/H2D 全双工分块流水线；实机物理 `2× Tesla T4` 诊断测速比 `host_bounce` 提速 `1.64×`、甚至略快于 PHB 直连 `p2p` `1.07×`，真实 672p 6 步生成通信耗时降 `41.0%`、成片像素 PSNR = `∞ dB` 比特级完全一致）**，均通过 `--tp-transport` / `TELA_TP_TRANSPORT` 与 `--tp-chunk-mb` / `TELA_TP_CHUNK_MB` 切换。
 - **双卡硬件诊断工具（`p2p-bench.exe --diag --markdown`）**：零新增 DLL 依赖动态调用 NVML，自动读取系统/WDDM/驱动、两张卡真实 PCIe 代际与通道宽度、P2P 探测、多轮独立数据双缓冲复用数值校验（覆盖 A/B、Chunk 扫测与多尺寸扫测，失败返回非零退出码 `2`）并输出一键可复制的 Markdown 诊断报告。
 - **长时间运行稳定性（v0.1.1+）**：`PeerChannel` 生产默认关闭 CUDA Event 通信计时（`--tp-timing off`；开启时在每次 `evaluate_step()` 自动结算并设上限），双卡线程同步采用异常安全 `run_with_peer`（主卡异常时必等待副卡线程收束），避免长会话 Event 累积或悬空引用。
 - **权重与计算切分**：双卡切分注意力头（`56 -> 28`）与 FFN 隐藏维（`14336 -> 7168`），单卡 DiT 权重占用由约 `21 GB` 降至约 `10.5 GB`，在 `2× 16 GB–24 GB` 设备上实现 `50/50` 全层常驻。
@@ -81,6 +81,18 @@ tela serve --tp-devices 0,1 --preload-codecs off
 | `1184×672`, `124f` (`5.17 s`), `:branch` | — | `通信占比 14.9%` | — | `50/50` |
 
 - 双卡与单卡输出一致性（`1184×672`, `73f`）：PSNR `34.35 dB`，SSIM `0.950`。
+
+#### 物理 `2× Tesla T4` 四种通信路径实测对比（`v0.3.0-beta.1`, `p2p-bench --diag`, `205.1 MiB`）
+
+| 通信方式 | 单次 AllReduce | 100 次（1 步） | 有效带宽（单向 / 双向） | 相对 `host_bounce` | 数值校验 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `host_bounce`（v0.1.1 默认） | `68.708 ms` | `6,870.8 ms` | `3.13 / 6.26 GB/s` | `1.00×` | `PASS` |
+| `host_pipeline`（RS+AG 流水线） | `56.882 ms` | `5,688.2 ms` | `3.78 / 7.56 GB/s` | `1.21×` | `PASS` |
+| `p2p`（PCIe PHB 直连） | `44.797 ms` | `4,479.7 ms` | `4.80 / 9.60 GB/s` | `1.53×` | `PASS` |
+| **`host_exchange`（`16 MiB` 分块）** | **`41.783 ms`** | **`4,178.3 ms`** | **`5.15 / 10.29 GB/s`** | **`1.64×`** | **`PASS`** |
+
+- **物理 `2× T4` 真实 `1184×672, 73f, 6 步` 生成对比（`seed=42`, `50/50` 常驻）**：`host_bounce` 通信耗时 `35.85 s`（占 DiT `27.7%`，实测带宽 `3.16 GB/s`，DiT 总计 `129.40 s`） → **`host_exchange` 通信耗时 `21.14 s`（占 DiT `17.1%`，下降 `41.0%`，实测带宽 `5.35 GB/s` / `1.69×`，DiT 总计 `123.58 s`）**，两支成片 `ffmpeg PSNR = inf dB`（全像素比特级一致）。
+- **Windows 单卡模拟参考（`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM）**：`host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms`（通信层 `1.44×–1.46×`；真实 Windows 物理双卡实测数据持续征集中）。
 
 ### 2. 纯潜空间对齐与连续续接（`RTX 2080 Ti 22 GB`）
 
