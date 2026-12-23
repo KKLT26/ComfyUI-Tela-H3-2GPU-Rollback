@@ -1087,6 +1087,14 @@ def _ensure_managed_tela_serve(
     # Resolve GPU topology (homogeneous check under auto)
     resolved_tp, expected_tp_world = _resolve_tp_topology(tp_devices, log=True)
     host_bounce_env = os.environ.get("TELA_TP_HOST_BOUNCE", "").strip().lower() in ("1", "true", "on", "yes")
+    tp_transport_env = os.environ.get("TELA_TP_TRANSPORT", "").strip().lower()
+    if tp_transport_env not in ("", "auto", "p2p", "host_bounce", "host-bounce", "host_pipeline", "host-pipeline", "host_exchange", "host-exchange"):
+        logger.warning("[TelaBridge] Ignoring unknown TELA_TP_TRANSPORT=%r", tp_transport_env)
+        tp_transport_env = ""
+    tp_chunk_mb_env = os.environ.get("TELA_TP_CHUNK_MB", "").strip()
+    if tp_chunk_mb_env and (not tp_chunk_mb_env.isdigit() or not (1 <= int(tp_chunk_mb_env) <= 128)):
+        logger.warning("[TelaBridge] Ignoring invalid TELA_TP_CHUNK_MB=%r (expected 1..128)", tp_chunk_mb_env)
+        tp_chunk_mb_env = ""
 
     resolved_ckpt = ""
     if ckpt:
@@ -1124,6 +1132,8 @@ def _ensure_managed_tela_serve(
             ram_budget_arg or "",
             spill_dir_arg or "",
             host_bounce_env,
+            tp_transport_env,
+            tp_chunk_mb_env,
         )
 
     lora_specs = _build_lora_specs(resolved_tp)
@@ -1169,6 +1179,10 @@ def _ensure_managed_tela_serve(
             cmd += ["--device", cur_tp or "0", "--tp-devices", "off"]
         if host_bounce_env:
             cmd += ["--tp-host-bounce", "on"]
+        if tp_transport_env:
+            cmd += ["--tp-transport", tp_transport_env]
+        if tp_chunk_mb_env:
+            cmd += ["--tp-chunk-mb", tp_chunk_mb_env]
 
         if spark == "off":
             cmd += ["--spark", "off"]

@@ -120,7 +120,7 @@ if ($gpuCount -eq 1) {
 
 Write-Host "请选择操作：" -ForegroundColor Yellow
 Write-Host "  [1] 启动 ComfyUI 双卡加速后端 (tela serve --preload-codecs off，搭配 ComfyUI-Tela-H3-Bridge)"
-Write-Host "  [2] 测双卡跨卡通信带宽 (p2p-bench.exe，约 5 秒)"
+Write-Host "  [2] 双卡硬件诊断 + A/B 测速报告 (p2p-bench.exe --diag --markdown，约 10 秒)"
 Write-Host "  [3] 直接命令行渲染一条测试视频 (tela render --tp-devices 0,1)"
 $action = (Read-Host "输入 1 / 2 / 3（回车默认 1）").Trim()
 if ($action -eq "") { $action = "1" }
@@ -130,9 +130,9 @@ if ($action -eq "2") {
     while (-not (Test-Path $benchExe)) {
         $benchExe = Clean-PathInput (Read-Host "请把 p2p-bench.exe 拖进本窗口后回车")
     }
-    Write-Host "[运行] $benchExe" -ForegroundColor Green
+    Write-Host "[运行] $benchExe --diag --markdown" -ForegroundColor Green
     Test-WindowsRuntimeDlls $benchExe
-    & $benchExe
+    & $benchExe --diag --markdown
     exit $LASTEXITCODE
 }
 
@@ -284,6 +284,12 @@ if ($cfg.Emulate2) {
 }
 if ($env:TELA_TP_HOST_BOUNCE -and ($env:TELA_TP_HOST_BOUNCE.Trim().ToLower() -in @("1", "true", "on", "yes"))) {
     $argsList += @("--tp-host-bounce", "on")
+}
+if ($env:TELA_TP_TRANSPORT -and $env:TELA_TP_TRANSPORT.Trim()) {
+    $argsList += @("--tp-transport", $env:TELA_TP_TRANSPORT.Trim())
+}
+if ($env:TELA_TP_CHUNK_MB -and $env:TELA_TP_CHUNK_MB.Trim()) {
+    $argsList += @("--tp-chunk-mb", $env:TELA_TP_CHUNK_MB.Trim())
 }
 if ($cfg.Spark) {
     $argsList += @("--spark", "on")

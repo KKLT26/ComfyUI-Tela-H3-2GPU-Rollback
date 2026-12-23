@@ -14,10 +14,10 @@ index 07b0ca3..09a2e19 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..cb95bcb
+index 0000000..1d2c660
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,544 @@
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
 +#include "kernels/common/peer_comm.h"
@@ -25,47 +25,138 @@ index 0000000..cb95bcb
 +#include <cuda_bf16.h>
 +#include <cuda_runtime.h>
 +
++#include <algorithm>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <limits>
 +#include <string>
 +#include <vector>
 +
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#include <sys/utsname.h>
++#endif
++
 +namespace {
 +
-+void print_topology(int count) {
-+  std::printf("=== CUDA Devices (%d) ===\n", count);
-+  for (int i = 0; i < count; ++i) {
-+    cudaDeviceProp prop{};
-+    CUDA_CHECK(cudaGetDeviceProperties(&prop, i));
-+    std::printf("  [%d] %s (sm_%d%d, %.2f GiB, PCIe %04x:%02x:%02x.0)\n", i, prop.name, prop.major, prop.minor,
-+                double(prop.totalGlobalMem) / double(std::size_t(1) << 30), prop.pciDomainID, prop.pciBusID,
-+                prop.pciDeviceID);
++// Zero-import-dependency dynamic NVML loader for real PCIe link generation/width & driver string.
++struct NvmlApi {
++  using NvmlRet = int;
++  using NvmlDev = void*;
++  using FnInit = NvmlRet (*)();
++  using FnShutdown = NvmlRet (*)();
++  using FnDriverVer = NvmlRet (*)(char*, unsigned int);
++  using FnHandleByPci = NvmlRet (*)(const char*, NvmlDev*);
++  using FnGetUint = NvmlRet (*)(NvmlDev, unsigned int*);
++
++  void* lib = nullptr;
++  bool ok = false;
++  FnShutdown p_shutdown = nullptr;
++  FnDriverVer p_driver_ver = nullptr;
++  FnHandleByPci p_by_pci = nullptr;
++  FnGetUint p_curr_gen = nullptr;
++  FnGetUint p_curr_width = nullptr;
++  FnGetUint p_max_gen = nullptr;
++  FnGetUint p_max_width = nullptr;
++
++  NvmlApi() {
++#ifdef _WIN32
++    HMODULE m = LoadLibraryA("nvml.dll");
++    if (!m) m = LoadLibraryA("C:\\Windows\\System32\\nvml.dll");
++    if (!m) return;
++    lib = reinterpret_cast<void*>(m);
++    auto load = [&](const char* name) -> void* { return reinterpret_cast<void*>(GetProcAddress(m, name)); };
++#else
++    lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
++    if (!lib) lib = dlopen("libnvidia-ml.so", RTLD_LAZY);
++    if (!lib) return;
++    auto load = [&](const char* name) -> void* { return dlsym(lib, name); };
++#endif
++    auto p_init = reinterpret_cast<FnInit>(load("nvmlInit_v2"));
++    p_shutdown = reinterpret_cast<FnShutdown>(load("nvmlShutdown"));
++    p_driver_ver = reinterpret_cast<FnDriverVer>(load("nvmlSystemGetDriverVersion"));
++    p_by_pci = reinterpret_cast<FnHandleByPci>(load("nvmlDeviceGetHandleByPciBusId_v2"));
++    p_curr_gen = reinterpret_cast<FnGetUint>(load("nvmlDeviceGetCurrPcieLinkGeneration"));
++    p_curr_width = reinterpret_cast<FnGetUint>(load("nvmlDeviceGetCurrPcieLinkWidth"));
++    p_max_gen = reinterpret_cast<FnGetUint>(load("nvmlDeviceGetMaxPcieLinkGeneration"));
++    p_max_width = reinterpret_cast<FnGetUint>(load("nvmlDeviceGetMaxPcieLinkWidth"));
++    if (p_init && p_init() == 0) ok = true;
 +  }
-+  if (count >= 2) {
-+    std::printf("\n=== P2P Matrix (cudaDeviceCanAccessPeer) ===\n");
-+    for (int i = 0; i < count; ++i) {
-+      for (int j = 0; j < count; ++j) {
-+        if (i == j) continue;
-+        int can = 0, perf_rank = -1, atomic = 0;
-+        CUDA_CHECK(cudaDeviceCanAccessPeer(&can, i, j));
-+        if (can) {
-+          (void)cudaDeviceGetP2PAttribute(&perf_rank, cudaDevP2PAttrPerformanceRank, i, j);
-+          (void)cudaDeviceGetP2PAttribute(&atomic, cudaDevP2PAttrNativeAtomicSupported, i, j);
-+        }
-+        std::printf("  dev%d -> dev%d: canAccessPeer=%d  perfRank=%d  nativeAtomic=%d\n", i, j, can, perf_rank,
-+                    atomic);
-+      }
++
++  ~NvmlApi() {
++    if (ok && p_shutdown) (void)p_shutdown();
++#ifdef _WIN32
++    if (lib) FreeLibrary(reinterpret_cast<HMODULE>(lib));
++#else
++    if (lib) dlclose(lib);
++#endif
++  }
++
++  std::string driver_version() const {
++    if (!ok || !p_driver_ver) return "unknown";
++    char buf[96] = {};
++    if (p_driver_ver(buf, sizeof(buf)) == 0 && buf[0] != '\0') return std::string(buf);
++    return "unknown";
++  }
++
++  struct PcieInfo {
++    bool valid = false;
++    unsigned int curr_gen = 0, curr_width = 0;
++    unsigned int max_gen = 0, max_width = 0;
++  };
++
++  PcieInfo query_pcie(const cudaDeviceProp& prop) const {
++    PcieInfo out{};
++    if (!ok || !p_by_pci || !p_curr_gen || !p_curr_width) return out;
++    char bus_id[32] = {};
++    std::snprintf(bus_id, sizeof(bus_id), "%04x:%02x:%02x.0", prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
++    NvmlDev dev = nullptr;
++    if (p_by_pci(bus_id, &dev) != 0 || !dev) return out;
++    if (p_curr_gen(dev, &out.curr_gen) == 0 && p_curr_width(dev, &out.curr_width) == 0) {
++      out.valid = true;
++      if (p_max_gen) (void)p_max_gen(dev, &out.max_gen);
++      if (p_max_width) (void)p_max_width(dev, &out.max_width);
 +    }
++    return out;
 +  }
-+  std::printf("\n");
++};
++
++std::string detect_os_label() {
++#ifdef _WIN32
++  return "Windows x64";
++#else
++  struct utsname u{};
++  if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release + " " + u.machine;
++  return "Linux x64";
++#endif
 +}
 +
-+void run_bench(int dev0, int dev1, std::size_t rows, int cols, int iters, bool force_host_bounce) {
++struct BenchResult {
++  std::string mode_name;
++  std::size_t rows = 0;
++  int cols = 5376;
++  std::size_t bytes = 0;
++  std::size_t chunk_mb = 16;
++  float max_err = 0.0f;
++  int peer_mismatch = 0;
++  double avg_ms = 0.0;
++  double step100_ms = 0.0;
++  double uni_gbps = 0.0;
++  double bi_gbps = 0.0;
++};
++
++BenchResult run_bench(int dev0, int dev1, std::size_t rows, int cols, int iters, tela::PeerTransport transport,
++                      std::size_t chunk_bytes, bool verbose = true) {
 +  const std::size_t count = rows * std::size_t(cols);
 +  const std::size_t bytes = count * sizeof(__nv_bfloat16);
-+  tela::PeerChannel ch(dev0, dev1, bytes, force_host_bounce, true);
++  tela::PeerChannel ch(dev0, dev1, bytes, transport, chunk_bytes, /*enable_timing=*/true);
 +
 +  tela::gpu::Stream s0, s1;
 +  __nv_bfloat16 *d0 = nullptr, *d1 = nullptr;
@@ -129,15 +220,29 @@ index 0000000..cb95bcb
 +
 +  const double avg_ms = ch.stats().comm_ms / double(iters);
 +  const double step100_ms = avg_ms * 100.0;
-+  // Reduce-Scatter + All-Gather moves 1.0x tensor bytes per direction (2.0x bidirectional).
-+  const double uni_gbps = (double(bytes) / 1e9) / (avg_ms / 1e3);
++  const double uni_gbps = avg_ms > 0.0 ? ((double(bytes) / 1e9) / (avg_ms / 1e3)) : 0.0;
 +  const double bi_gbps = uni_gbps * 2.0;
 +
-+  std::printf("[%s] dev%d<->dev%d | shape=[%zu, %d] (%.1f MiB BF16) | max_err=%.6g peer_mismatch=%d\n",
-+              tela::peer_mode_name(ch.mode()), dev0, dev1, rows, cols, double(bytes) / (1024.0 * 1024.0), max_err,
-+              mismatch_peers);
-+  std::printf("  avg=%.3f ms/AllReduce | 100 AllReduces (1 H3 step)=%.1f ms | eff_bw=%.2f GB/s uni (%.2f GB/s bidir)\n",
-+              avg_ms, step100_ms, uni_gbps, bi_gbps);
++  BenchResult res{};
++  res.mode_name = tela::peer_mode_name(ch.mode());
++  res.rows = rows;
++  res.cols = cols;
++  res.bytes = bytes;
++  res.chunk_mb = ch.chunk_bytes() >> 20;
++  res.max_err = max_err;
++  res.peer_mismatch = mismatch_peers;
++  res.avg_ms = avg_ms;
++  res.step100_ms = step100_ms;
++  res.uni_gbps = uni_gbps;
++  res.bi_gbps = bi_gbps;
++
++  if (verbose) {
++    std::printf("[%s | chunk=%zuMiB] dev%d<->dev%d | shape=[%zu, %d] (%.1f MiB BF16) | max_err=%.6g peer_mismatch=%d\n",
++                res.mode_name.c_str(), res.chunk_mb, dev0, dev1, rows, cols, double(bytes) / (1024.0 * 1024.0), max_err,
++                mismatch_peers);
++    std::printf("  avg=%.3f ms/AllReduce | 100 AllReduces (1 H3 step)=%.1f ms | eff_bw=%.2f GB/s uni (%.2f GB/s bidir)\n",
++                avg_ms, step100_ms, uni_gbps, bi_gbps);
++  }
 +
 +  {
 +    tela::gpu::DeviceGuard dg(dev0);
@@ -147,25 +252,258 @@ index 0000000..cb95bcb
 +    tela::gpu::DeviceGuard dg(dev1);
 +    CUDA_CHECK(cudaFree(d1));
 +  }
++  return res;
 +}
 +
++void print_topology(int count, const NvmlApi& nvml) {
++  std::printf("=== CUDA Devices (%d) ===\n", count);
++  for (int i = 0; i < count; ++i) {
++    cudaDeviceProp prop{};
++    CUDA_CHECK(cudaGetDeviceProperties(&prop, i));
++    const auto pcie = nvml.query_pcie(prop);
++    if (pcie.valid) {
++      std::printf("  [%d] %s (sm_%d%d, %.2f GiB, %d SMs, PCIe %04x:%02x:%02x.0 Gen%u x%u [max Gen%u x%u], %s)\n", i,
++                  prop.name, prop.major, prop.minor, double(prop.totalGlobalMem) / double(std::size_t(1) << 30),
++                  prop.multiProcessorCount, prop.pciDomainID, prop.pciBusID, prop.pciDeviceID, pcie.curr_gen,
++                  pcie.curr_width, pcie.max_gen, pcie.max_width, prop.tccDriver ? "TCC" : "WDDM/Driver");
++    } else {
++      std::printf("  [%d] %s (sm_%d%d, %.2f GiB, %d SMs, PCIe %04x:%02x:%02x.0)\n", i, prop.name, prop.major,
++                  prop.minor, double(prop.totalGlobalMem) / double(std::size_t(1) << 30), prop.multiProcessorCount,
++                  prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
++    }
++  }
++  if (count >= 2) {
++    std::printf("\n=== P2P Matrix (cudaDeviceCanAccessPeer) ===\n");
++    for (int i = 0; i < count; ++i) {
++      for (int j = 0; j < count; ++j) {
++        if (i == j) continue;
++        int can = 0, perf_rank = -1, atomic = 0;
++        CUDA_CHECK(cudaDeviceCanAccessPeer(&can, i, j));
++        if (can) {
++          (void)cudaDeviceGetP2PAttribute(&perf_rank, cudaDevP2PAttrPerformanceRank, i, j);
++          (void)cudaDeviceGetP2PAttribute(&atomic, cudaDevP2PAttrNativeAtomicSupported, i, j);
++        }
++        std::printf("  dev%d -> dev%d: canAccessPeer=%d  perfRank=%d  nativeAtomic=%d\n", i, j, can, perf_rank,
++                    atomic);
++      }
++    }
++  }
++  std::printf("\n");
 +}
++
++void run_diagnostics(int dev0, int dev1, int count, int iters, int cols, bool force_emulate, bool emit_markdown,
++                     const NvmlApi& nvml) {
++  const bool emulated = force_emulate || count < 2 || dev0 == dev1;
++  const int eff_d0 = dev0;
++  const int eff_d1 = emulated ? dev0 : dev1;
++
++  cudaDeviceProp p0{}, p1{};
++  CUDA_CHECK(cudaGetDeviceProperties(&p0, eff_d0));
++  CUDA_CHECK(cudaGetDeviceProperties(&p1, eff_d1));
++  const auto pcie0 = nvml.query_pcie(p0);
++  const auto pcie1 = nvml.query_pcie(p1);
++  const double vram0 = double(p0.totalGlobalMem) / double(std::size_t(1) << 30);
++  const double vram1 = double(p1.totalGlobalMem) / double(std::size_t(1) << 30);
++
++  int a01 = 0, a10 = 0;
++  bool p2p_ok = false;
++  if (!emulated) {
++    CUDA_CHECK(cudaDeviceCanAccessPeer(&a01, eff_d0, eff_d1));
++    CUDA_CHECK(cudaDeviceCanAccessPeer(&a10, eff_d1, eff_d0));
++    p2p_ok = (a01 != 0 && a10 != 0);
++  }
++
++  // 1) A/B comparison across transports at reference H3 672p ~205 MiB (20000 x 5376 BF16)
++  std::vector<BenchResult> ab_results;
++  if (emulated) {
++    ab_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, iters, tela::PeerTransport::auto_, 16ull << 20, false));
++  } else if (p2p_ok) {
++    ab_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, iters, tela::PeerTransport::p2p, 16ull << 20, false));
++  }
++  ab_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, iters, tela::PeerTransport::host_bounce, 16ull << 20, false));
++  ab_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, iters, tela::PeerTransport::host_pipeline, 16ull << 20, false));
++  ab_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, iters, tela::PeerTransport::host_exchange, 16ull << 20, false));
++
++  // Chunk sweep for host_exchange (8 / 16 / 32 MiB)
++  std::vector<BenchResult> chunk_results;
++  for (std::size_t mb : {std::size_t(8), std::size_t(16), std::size_t(32)}) {
++    chunk_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, std::max(10, iters / 2),
++                                      tela::PeerTransport::host_exchange, mb << 20, false));
++  }
++
++  // Pick fastest real transport (excluding emulate unless single-GPU)
++  const BenchResult* best = &ab_results.front();
++  for (const auto& r : ab_results) {
++    if (!emulated && r.mode_name == "emulate") continue;
++    if (emulated && best->mode_name == "emulate" && r.mode_name != "emulate") {
++      best = &r;
++      continue;
++    }
++    if (r.avg_ms < best->avg_ms) best = &r;
++  }
++  const BenchResult* best_chunk = &chunk_results.front();
++  for (const auto& r : chunk_results) {
++    if (r.avg_ms < best_chunk->avg_ms) best_chunk = &r;
++  }
++
++  // Multi-size sweep with the winning non-emulate transport (or best host_exchange chunk)
++  tela::PeerTransport sweep_tr = tela::PeerTransport::host_bounce;
++  std::size_t sweep_chunk = best_chunk->chunk_mb << 20;
++  if (best->mode_name == "p2p") sweep_tr = tela::PeerTransport::p2p;
++  else if (best->mode_name == "host_pipeline") sweep_tr = tela::PeerTransport::host_pipeline;
++  else if (best->mode_name == "host_exchange") sweep_tr = tela::PeerTransport::host_exchange;
++
++  struct SizePoint {
++    const char* label;
++    std::size_t rows;
++  };
++  const SizePoint sizes[] = {
++      {"~32 MiB  (480p ~3s)", 3120},
++      {"~64 MiB  (480p ~5s / 672p ~3s)", 6240},
++      {"~128 MiB (672p ~5s)", 12480},
++      {"~205 MiB (672p ~10s / 720p ~5s)", 20000},
++  };
++  std::vector<BenchResult> size_results;
++  for (const auto& sp : sizes) {
++    size_results.push_back(run_bench(eff_d0, eff_d1, sp.rows, cols, std::max(10, iters / 2), sweep_tr, sweep_chunk, false));
++  }
++
++  bool all_num_ok = true;
++  int total_mismatch = 0;
++  for (const auto& r : ab_results) {
++    if (r.max_err > 1e-3f || r.peer_mismatch != 0) all_num_ok = false;
++    total_mismatch += r.peer_mismatch;
++  }
++  for (const auto& r : size_results) {
++    if (r.max_err > 1e-3f || r.peer_mismatch != 0) all_num_ok = false;
++    total_mismatch += r.peer_mismatch;
++  }
++
++  // Objective recommendation accounting for single-GPU residency vs comm cost.
++  std::string rec;
++  if (emulated) {
++    rec = "Single-GPU Emulation only (attach 2nd GPU to benchmark real PCIe/P2P)";
++  } else if (p0.major != p1.major || p0.minor != p1.minor) {
++    rec = "Heterogeneous SM architectures -> Single-GPU or Split Mode recommended (TP experimental)";
++  } else if (std::min(vram0, vram1) < 20.0) {
++    rec = std::string("2-GPU Tensor Parallel strongly recommended (single GPU cannot hold 50/50 blocks; best=") +
++          best->mode_name + ", chunk=" + std::to_string(best_chunk->chunk_mb) + "MiB)";
++  } else if (best->uni_gbps >= 8.0) {
++    rec = std::string("2-GPU Tensor Parallel recommended (best=") + best->mode_name +
++          ", chunk=" + std::to_string(best_chunk->chunk_mb) + "MiB; verify E2E vs single-GPU)";
++  } else {
++    rec = std::string("Low inter-GPU BW (") + std::to_string(int(best->uni_gbps * 10) / 10) +
++          " GB/s) on >=20GiB GPUs -> verify E2E speedup vs Single-GPU / Split Mode";
++  }
++
++  auto fmt_pcie = [](const NvmlApi::PcieInfo& pi) -> std::string {
++    if (!pi.valid) return "N/A";
++    char b[64];
++    std::snprintf(b, sizeof(b), "Gen%u x%u (max Gen%u x%u)", pi.curr_gen, pi.curr_width, pi.max_gen, pi.max_width);
++    return std::string(b);
++  };
++
++  std::printf("======================================================================\n");
++  std::printf("                 Tela Dual GPU Diagnostics (v0.2.0)\n");
++  std::printf("======================================================================\n");
++  std::printf("  OS / Driver     : %s | NVIDIA %s (%s)\n", detect_os_label().c_str(), nvml.driver_version().c_str(),
++              p0.tccDriver ? "TCC" : "WDDM/Standard");
++  std::printf("  GPU 0           : %s (sm_%d%d, %.1f GiB, %d SMs) | PCIe %s\n", p0.name, p0.major, p0.minor, vram0,
++              p0.multiProcessorCount, fmt_pcie(pcie0).c_str());
++  if (!emulated) {
++    std::printf("  GPU 1           : %s (sm_%d%d, %.1f GiB, %d SMs) | PCIe %s\n", p1.name, p1.major, p1.minor, vram1,
++                p1.multiProcessorCount, fmt_pcie(pcie1).c_str());
++    std::printf("  CUDA P2P        : %s (0->1=%d, 1->0=%d)\n", p2p_ok ? "Available" : "Unavailable", a01, a10);
++  } else {
++    std::printf("  Mode            : Single-GPU Emulation (dev0<->dev0)\n");
++  }
++  std::printf("  Numerical Check : %s (peer_mismatch=%d)\n", all_num_ok ? "PASS" : "FAIL", total_mismatch);
++  std::printf("----------------------------------------------------------------------\n");
++  std::printf("  Transport A/B Benchmark @ 205.1 MiB BF16 [20000 x %d], %d iters:\n", cols, iters);
++  for (const auto& r : ab_results) {
++    std::printf("    %-14s | avg=%7.3f ms | 100x(1 step)=%7.1f ms | %6.2f GB/s uni (%6.2f bidir)\n",
++                r.mode_name.c_str(), r.avg_ms, r.step100_ms, r.uni_gbps, r.bi_gbps);
++  }
++  std::printf("  host_exchange Chunk Sweep @ 205.1 MiB:\n");
++  for (const auto& r : chunk_results) {
++    std::printf("    chunk=%2zu MiB   | avg=%7.3f ms | 100x(1 step)=%7.1f ms | %6.2f GB/s uni\n", r.chunk_mb, r.avg_ms,
++                r.step100_ms, r.uni_gbps);
++  }
++  std::printf("----------------------------------------------------------------------\n");
++  std::printf("  Multi-Size Sweep (transport=%s, chunk=%zu MiB):\n", best->mode_name.c_str(), best_chunk->chunk_mb);
++  for (std::size_t i = 0; i < size_results.size(); ++i) {
++    const auto& r = size_results[i];
++    std::printf("    %-32s | avg=%7.3f ms | 1 step(100 AR)=%6.2f s | %6.2f GB/s\n", sizes[i].label, r.avg_ms,
++                r.step100_ms / 1000.0, r.uni_gbps);
++  }
++  std::printf("----------------------------------------------------------------------\n");
++  std::printf("  Recommendation  : %s\n", rec.c_str());
++  std::printf("  Hint            : Set TELA_TP_TRANSPORT=%s TELA_TP_CHUNK_MB=%zu\n", best->mode_name.c_str(),
++              best_chunk->chunk_mb);
++  std::printf("======================================================================\n");
++
++  if (emit_markdown) {
++    std::printf("\n```markdown\n");
++    std::printf("### Tela Dual GPU Diagnostics Report\n");
++    std::printf("- **OS / Driver**: %s / NVIDIA %s\n", detect_os_label().c_str(), nvml.driver_version().c_str());
++    std::printf("- **GPU 0**: %s (sm_%d%d, %.1f GiB, PCIe %s)\n", p0.name, p0.major, p0.minor, vram0,
++                fmt_pcie(pcie0).c_str());
++    if (!emulated) {
++      std::printf("- **GPU 1**: %s (sm_%d%d, %.1f GiB, PCIe %s)\n", p1.name, p1.major, p1.minor, vram1,
++                  fmt_pcie(pcie1).c_str());
++      std::printf("- **P2P**: %s\n", p2p_ok ? "Yes" : "No");
++    }
++    std::printf("- **Numerical Check**: %s (peer_mismatch=%d)\n\n", all_num_ok ? "PASS" : "FAIL", total_mismatch);
++    std::printf("| Transport (205 MiB) | Avg (ms) | 100x AllReduce (ms) | Eff BW (GB/s uni) |\n");
++    std::printf("| :--- | ---: | ---: | ---: |\n");
++    for (const auto& r : ab_results) {
++      std::printf("| `%s` | %.3f | %.1f | %.2f |\n", r.mode_name.c_str(), r.avg_ms, r.step100_ms, r.uni_gbps);
++    }
++    std::printf("\n- **Best host_exchange chunk**: `%zu MiB` (%.3f ms, %.2f GB/s)\n", best_chunk->chunk_mb,
++                best_chunk->avg_ms, best_chunk->uni_gbps);
++    std::printf("- **Recommendation**: %s\n", rec.c_str());
++    std::printf("```\n");
++  }
++}
++
++tela::PeerTransport parse_transport(const std::string& s) {
++  if (s == "p2p") return tela::PeerTransport::p2p;
++  if (s == "host_bounce" || s == "host-bounce") return tela::PeerTransport::host_bounce;
++  if (s == "host_pipeline" || s == "host-pipeline") return tela::PeerTransport::host_pipeline;
++  if (s == "host_exchange" || s == "host-exchange") return tela::PeerTransport::host_exchange;
++  return tela::PeerTransport::auto_;
++}
++
++}  // namespace
 +
 +int main(int argc, char** argv) {
 +  int dev0 = 0, dev1 = 1;
 +  std::size_t rows = 20000;
 +  int cols = 5376;
 +  int iters = 30;
++  std::size_t chunk_mb = 16;
 +  bool force_emulate = false;
++  bool diag_mode = false;
++  bool emit_markdown = false;
++  std::string transport_str = "all";
 +
 +  for (int i = 1; i < argc; ++i) {
 +    const std::string arg = argv[i];
 +    if (arg == "--emulate") {
 +      force_emulate = true;
++    } else if (arg == "--diag" || arg == "--report") {
++      diag_mode = true;
++    } else if (arg == "--markdown") {
++      diag_mode = true;
++      emit_markdown = true;
 +    } else if (arg == "--rows" && i + 1 < argc) {
 +      rows = std::stoull(argv[++i]);
 +    } else if (arg == "--iters" && i + 1 < argc) {
 +      iters = std::stoi(argv[++i]);
++    } else if (arg == "--chunk-mb" && i + 1 < argc) {
++      chunk_mb = std::stoull(argv[++i]);
++    } else if (arg == "--transport" && i + 1 < argc) {
++      transport_str = argv[++i];
 +    } else if (arg == "--devices" && i + 1 < argc) {
 +      const std::string s = argv[++i];
 +      const auto comma = s.find(',');
@@ -173,21 +511,43 @@ index 0000000..cb95bcb
 +        dev0 = std::stoi(s.substr(0, comma));
 +        dev1 = std::stoi(s.substr(comma + 1));
 +      }
++    } else if (arg == "--help" || arg == "-h") {
++      std::printf(
++          "Usage: p2p-bench [--diag|--report] [--markdown] [--emulate] [--devices <d0,d1>]\n"
++          "                 [--rows <n>] [--iters <n>] [--transport all|p2p|host_bounce|host_pipeline|host_exchange]\n"
++          "                 [--chunk-mb <1..128>]\n");
++      return 0;
 +    }
 +  }
 +
 +  int count = 0;
 +  CUDA_CHECK(cudaGetDeviceCount(&count));
-+  print_topology(count);
++  NvmlApi nvml;
++  print_topology(count, nvml);
 +
 +  if (count <= 0) {
 +    std::fprintf(stderr, "No CUDA devices found.\n");
 +    return 1;
 +  }
 +
++  if (diag_mode) {
++    run_diagnostics(dev0, dev1, count, iters, cols, force_emulate, emit_markdown, nvml);
++    return 0;
++  }
++
++  const std::size_t chunk_bytes = chunk_mb << 20;
 +  if (force_emulate || count < 2) {
 +    if (count < 2) std::printf("Only 1 GPU detected; running --emulate benchmark on dev0.\n");
-+    run_bench(dev0, dev0, rows, cols, iters, false);
++    if (transport_str != "all") {
++      run_bench(dev0, dev0, rows, cols, iters, parse_transport(transport_str), chunk_bytes, true);
++    } else {
++      run_bench(dev0, dev0, rows, cols, iters, tela::PeerTransport::auto_, chunk_bytes, true);
++    }
++    return 0;
++  }
++
++  if (transport_str != "all") {
++    run_bench(dev0, dev1, rows, cols, iters, parse_transport(transport_str), chunk_bytes, true);
 +    return 0;
 +  }
 +
@@ -195,13 +555,15 @@ index 0000000..cb95bcb
 +  CUDA_CHECK(cudaDeviceCanAccessPeer(&a01, dev0, dev1));
 +  CUDA_CHECK(cudaDeviceCanAccessPeer(&a10, dev1, dev0));
 +  if (a01 && a10) {
-+    run_bench(dev0, dev1, rows, cols, iters, false);
++    run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::p2p, chunk_bytes, true);
 +  }
-+  run_bench(dev0, dev1, rows, cols, iters, true);
++  run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_bounce, chunk_bytes, true);
++  run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_pipeline, chunk_bytes, true);
++  run_bench(dev0, dev1, rows, cols, iters, tela::PeerTransport::host_exchange, chunk_bytes, true);
 +  return 0;
 +}
 diff --git a/native/apps/tela/cli.h b/native/apps/tela/cli.h
-index a275a02..352ebfc 100644
+index a275a02..adcd75c 100644
 --- a/native/apps/tela/cli.h
 +++ b/native/apps/tela/cli.h
 @@ -30,7 +30,7 @@ inline std::string usage_text() {
@@ -209,7 +571,7 @@ index a275a02..352ebfc 100644
        "                   [--canvas <image|video|latent.safetensors>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix] [--dub <video>]\n"
        "                   [--controlnet <file>[:strength[:start[:end]]]] [--control <image|video>]\n"
 -      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
-+      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--tp-devices <d0,d1|off>] [--tp-emulate <1|2>] [--tp-host-bounce on|off] [--tp-timing on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
++      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--tp-devices <d0,d1|off>] [--tp-emulate <1|2>] [--tp-transport auto|p2p|host_bounce|host_pipeline|host_exchange] [--tp-chunk-mb <1..128>] [--tp-host-bounce on|off] [--tp-timing on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
        "                   [--upscaler <name|path|off>[:x<scale>][:vae=<path>][:quant=int8|bf16][:detail=<0..1>][:interval=<n>][:color-fix=lab|wavelet|adain|off][:batch=<4k+1>][:overlap=<n>][:tile=<px>][:tile-overlap=<px>][:noise=<f>][:seed=<n>]]\n"
        "                   [--latent-upscaler <name|path|off>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<1|2>][:size=<WxH>|:x<scale>]]\n"
        "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
@@ -540,10 +902,10 @@ index e2a06b3..2215681 100644
  struct Family {
 diff --git a/native/src/kernels/common/peer_comm.cu b/native/src/kernels/common/peer_comm.cu
 new file mode 100644
-index 0000000..0fa4aa3
+index 0000000..7161185
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.cu
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,921 @@
 +#include "kernels/common/peer_comm.h"
 +
 +#include "core/check.h"
@@ -660,6 +1022,18 @@ index 0000000..0fa4aa3
 +  return std::memcmp(h_src.data(), h_dst.data(), k_bytes) == 0;
 +}
 +
++std::size_t sanitize_chunk_bytes(std::size_t raw) noexcept {
++  constexpr std::size_t k_min = std::size_t(1) << 20;    // 1 MiB
++  constexpr std::size_t k_max = std::size_t(128) << 20;  // 128 MiB
++  if (raw == 0) raw = PeerChannel::k_default_chunk_bytes;
++  raw = std::clamp(raw, k_min, k_max);
++  return round_up(raw, std::size_t(256));
++}
++
++bool is_pipelined_mode(PeerMode m) noexcept {
++  return m == PeerMode::host_pipeline || m == PeerMode::host_exchange;
++}
++
 +}
 +
 +const char* peer_mode_name(PeerMode mode) noexcept {
@@ -667,8 +1041,21 @@ index 0000000..0fa4aa3
 +    case PeerMode::emulate: return "emulate";
 +    case PeerMode::p2p: return "p2p";
 +    case PeerMode::host_bounce: return "host_bounce";
++    case PeerMode::host_pipeline: return "host_pipeline";
++    case PeerMode::host_exchange: return "host_exchange";
 +  }
 +  return "unknown";
++}
++
++const char* peer_transport_name(PeerTransport transport) noexcept {
++  switch (transport) {
++    case PeerTransport::auto_: return "auto";
++    case PeerTransport::p2p: return "p2p";
++    case PeerTransport::host_bounce: return "host_bounce";
++    case PeerTransport::host_pipeline: return "host_pipeline";
++    case PeerTransport::host_exchange: return "host_exchange";
++  }
++  return "auto";
 +}
 +
 +void add_bf16_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count, cudaStream_t stream) {
@@ -693,11 +1080,32 @@ index 0000000..0fa4aa3
 +}
 +
 +PeerChannel::PeerChannel(int dev0, int dev1, std::size_t initial_bytes, bool force_host_bounce, bool enable_timing)
-+    : dev0_(dev0), dev1_(dev1), timing_enabled_(enable_timing) {
++    : dev0_(dev0),
++      dev1_(dev1),
++      timing_enabled_(enable_timing),
++      chunk_bytes_(k_default_chunk_bytes) {
++  init(initial_bytes, force_host_bounce ? PeerTransport::host_bounce : PeerTransport::auto_);
++}
++
++PeerChannel::PeerChannel(int dev0, int dev1, std::size_t initial_bytes, PeerTransport transport,
++                         std::size_t chunk_bytes, bool enable_timing)
++    : dev0_(dev0),
++      dev1_(dev1),
++      timing_enabled_(enable_timing),
++      chunk_bytes_(sanitize_chunk_bytes(chunk_bytes)) {
++  init(initial_bytes, transport);
++}
++
++void PeerChannel::init(std::size_t initial_bytes, PeerTransport transport) {
 +  if (dev0_ < 0 || dev1_ < 0) throw std::invalid_argument("PeerChannel: device indices must be non-negative");
 +  if (dev0_ == dev1_) {
-+    mode_ = PeerMode::emulate;
 +    can_p2p_ = false;
++    switch (transport) {
++      case PeerTransport::host_bounce: mode_ = PeerMode::host_bounce; break;
++      case PeerTransport::host_pipeline: mode_ = PeerMode::host_pipeline; break;
++      case PeerTransport::host_exchange: mode_ = PeerMode::host_exchange; break;
++      default: mode_ = PeerMode::emulate; break;
++    }
 +  } else {
 +    int a01 = 0, a10 = 0;
 +    const cudaError_t q01 = cudaDeviceCanAccessPeer(&a01, dev0_, dev1_);
@@ -708,7 +1116,9 @@ index 0000000..0fa4aa3
 +      a10 = 0;
 +    }
 +    can_p2p_ = (a01 != 0 && a10 != 0);
-+    if (can_p2p_ && !force_host_bounce) {
++
++    const bool want_p2p = (transport == PeerTransport::auto_ || transport == PeerTransport::p2p);
++    if (want_p2p && can_p2p_) {
 +      cudaError_t p2p_err = cudaSuccess;
 +      const bool ok01 = try_enable_peer_access(dev0_, dev1_, &p2p_err);
 +      const bool ok10 = ok01 && try_enable_peer_access(dev1_, dev0_, &p2p_err);
@@ -722,7 +1132,16 @@ index 0000000..0fa4aa3
 +        can_p2p_ = false;
 +        mode_ = PeerMode::host_bounce;
 +      }
++    } else if (transport == PeerTransport::host_pipeline) {
++      mode_ = PeerMode::host_pipeline;
++    } else if (transport == PeerTransport::host_exchange) {
++      mode_ = PeerMode::host_exchange;
 +    } else {
++      if (transport == PeerTransport::p2p && !can_p2p_) {
++        log("[tela:tp]",
++            std::format("P2P requested but unavailable between GPU {} and GPU {}; falling back to host_bounce",
++                        dev0_, dev1_));
++      }
 +      mode_ = PeerMode::host_bounce;
 +    }
 +  }
@@ -740,6 +1159,9 @@ index 0000000..0fa4aa3
 +    ev1_ag_done_ = gpu::Event::create(cudaEventDisableTiming);
 +  }
 +
++  if (is_pipelined_mode(mode_)) {
++    ensure_pipe_resources();
++  }
 +  if (initial_bytes > 0) ensure_capacity(initial_bytes);
 +}
 +
@@ -764,12 +1186,91 @@ index 0000000..0fa4aa3
 +    (void)cudaFreeHost(host1_);
 +    host1_ = nullptr;
 +  }
++  for (int i = 0; i < k_pipe_slots; ++i) {
++    if (pipe_stage0_[i]) {
++      gpu::NothrowDeviceGuard dg(dev0_);
++      (void)cudaFree(pipe_stage0_[i]);
++      pipe_stage0_[i] = nullptr;
++    }
++    if (pipe_stage1_[i]) {
++      gpu::NothrowDeviceGuard dg(dev1_);
++      (void)cudaFree(pipe_stage1_[i]);
++      pipe_stage1_[i] = nullptr;
++    }
++    if (pipe_host0_[i]) {
++      (void)cudaFreeHost(pipe_host0_[i]);
++      pipe_host0_[i] = nullptr;
++    }
++    if (pipe_host1_[i]) {
++      (void)cudaFreeHost(pipe_host1_[i]);
++      pipe_host1_[i] = nullptr;
++    }
++    if (pipe_host0_r_[i]) {
++      (void)cudaFreeHost(pipe_host0_r_[i]);
++      pipe_host0_r_[i] = nullptr;
++    }
++    if (pipe_host1_r_[i]) {
++      (void)cudaFreeHost(pipe_host1_r_[i]);
++      pipe_host1_r_[i] = nullptr;
++    }
++  }
++  pipe_ready_ = false;
 +  cap_bytes_ = 0;
 +  half_cap_bytes_ = 0;
 +}
 +
++void PeerChannel::ensure_pipe_resources() {
++  if (pipe_ready_) return;
++  try {
++    {
++      gpu::DeviceGuard dg(dev0_);
++      d2h0_ = gpu::Stream::create(true);
++      h2d0_ = gpu::Stream::create(true);
++      for (int i = 0; i < k_pipe_slots; ++i) {
++        CUDA_CHECK(cudaMalloc(&pipe_stage0_[i], chunk_bytes_));
++        CUDA_CHECK(cudaHostAlloc(&pipe_host0_[i], chunk_bytes_, cudaHostAllocPortable));
++        if (mode_ == PeerMode::host_pipeline) {
++          CUDA_CHECK(cudaHostAlloc(&pipe_host0_r_[i], chunk_bytes_, cudaHostAllocPortable));
++        }
++        ev0_d2h_p1_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev0_h2d_p1_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev0_add_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev0_d2h_p2_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev0_h2d_p2_[i] = gpu::Event::create(cudaEventDisableTiming);
++      }
++    }
++    {
++      gpu::DeviceGuard dg(dev1_);
++      d2h1_ = gpu::Stream::create(true);
++      h2d1_ = gpu::Stream::create(true);
++      for (int i = 0; i < k_pipe_slots; ++i) {
++        CUDA_CHECK(cudaMalloc(&pipe_stage1_[i], chunk_bytes_));
++        CUDA_CHECK(cudaHostAlloc(&pipe_host1_[i], chunk_bytes_, cudaHostAllocPortable));
++        if (mode_ == PeerMode::host_pipeline) {
++          CUDA_CHECK(cudaHostAlloc(&pipe_host1_r_[i], chunk_bytes_, cudaHostAllocPortable));
++        }
++        ev1_d2h_p1_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev1_h2d_p1_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev1_add_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev1_d2h_p2_[i] = gpu::Event::create(cudaEventDisableTiming);
++        ev1_h2d_p2_[i] = gpu::Event::create(cudaEventDisableTiming);
++      }
++    }
++    pipe_ready_ = true;
++  } catch (...) {
++    release();
++    throw;
++  }
++}
++
 +void PeerChannel::ensure_capacity(std::size_t bytes) {
-+  if (mode_ == PeerMode::emulate || bytes <= cap_bytes_) return;
++  if (mode_ == PeerMode::emulate) return;
++  if (is_pipelined_mode(mode_)) {
++    ensure_pipe_resources();
++    cap_bytes_ = std::max(cap_bytes_, bytes);
++    return;
++  }
++  if (bytes <= cap_bytes_) return;
 +  const std::size_t aligned_bytes = round_up(bytes, std::size_t(256));
 +  const std::size_t half_bytes = round_up((aligned_bytes + 1) / 2 + 256, std::size_t(256));
 +  release();
@@ -834,6 +1335,231 @@ index 0000000..0fa4aa3
 +  pending_timers_ = 0;
 +}
 +
++void PeerChannel::allreduce_host_pipeline(__nv_bfloat16* y0, __nv_bfloat16* y1, std::size_t count, cudaStream_t s0,
++                                          cudaStream_t s1) {
++  ensure_pipe_resources();
++  const std::size_t half0 = (count >= 16) ? ((count / 2) & ~std::size_t(7)) : count;
++  const std::size_t half1 = count - half0;
++  const std::size_t chunk_elems = std::max<std::size_t>(8, (chunk_bytes_ / sizeof(__nv_bfloat16)) & ~std::size_t(7));
++  const std::size_t n_chunks0 = div_up(half0, chunk_elems);
++  const std::size_t n_chunks1 = (half1 > 0) ? div_up(half1, chunk_elems) : 0;
++  const std::size_t n_chunks = std::max(n_chunks0, n_chunks1);
++
++  {
++    gpu::DeviceGuard dg(dev0_);
++    ev0_ready_.record(s0);
++    ev0_ready_.wait_on(d2h0_);
++    ev0_ready_.wait_on(h2d0_);
++  }
++  {
++    gpu::DeviceGuard dg(dev1_);
++    ev1_ready_.record(s1);
++    ev1_ready_.wait_on(d2h1_);
++    ev1_ready_.wait_on(h2d1_);
++  }
++
++  std::array<bool, k_pipe_slots> used0{};
++  std::array<bool, k_pipe_slots> used1{};
++
++  for (std::size_t c = 0; c < n_chunks; ++c) {
++    const int slot = static_cast<int>(c % k_pipe_slots);
++    const std::size_t off0 = c * chunk_elems;
++    const std::size_t len0 = (off0 < half0) ? std::min(chunk_elems, half0 - off0) : 0;
++    const std::size_t b0 = len0 * sizeof(__nv_bfloat16);
++
++    const std::size_t off1_rel = c * chunk_elems;
++    const std::size_t len1 = (off1_rel < half1) ? std::min(chunk_elems, half1 - off1_rel) : 0;
++    const std::size_t off1 = half0 + off1_rel;
++    const std::size_t b1 = len1 * sizeof(__nv_bfloat16);
++
++    // Phase 1 D2H
++    if (b1 > 0) {
++      gpu::DeviceGuard dg(dev0_);
++      if (used1[slot]) ev1_h2d_p1_[slot].wait_on(d2h0_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_host0_[slot], y0 + off1, b1, cudaMemcpyDeviceToHost, d2h0_));
++      ev0_d2h_p1_[slot].record(d2h0_);
++    }
++    if (b0 > 0) {
++      gpu::DeviceGuard dg(dev1_);
++      if (used0[slot]) ev0_h2d_p1_[slot].wait_on(d2h1_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_host1_[slot], y1 + off0, b0, cudaMemcpyDeviceToHost, d2h1_));
++      ev1_d2h_p1_[slot].record(d2h1_);
++    }
++
++    // Phase 1 H2D + Local BF16 Sum
++    if (b0 > 0) {
++      gpu::DeviceGuard dg(dev0_);
++      ev1_d2h_p1_[slot].wait_on(h2d0_);
++      if (used0[slot]) ev0_add_[slot].wait_on(h2d0_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_stage0_[slot], pipe_host1_[slot], b0, cudaMemcpyHostToDevice, h2d0_));
++      ev0_h2d_p1_[slot].record(h2d0_);
++
++      ev0_h2d_p1_[slot].wait_on(s0);
++      add_bf16_inplace(y0 + off0, pipe_stage0_[slot], len0, s0);
++      ev0_add_[slot].record(s0);
++    }
++    if (b1 > 0) {
++      gpu::DeviceGuard dg(dev1_);
++      ev0_d2h_p1_[slot].wait_on(h2d1_);
++      if (used1[slot]) ev1_add_[slot].wait_on(h2d1_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_stage1_[slot], pipe_host0_[slot], b1, cudaMemcpyHostToDevice, h2d1_));
++      ev1_h2d_p1_[slot].record(h2d1_);
++
++      ev1_h2d_p1_[slot].wait_on(s1);
++      add_bf16_inplace(y1 + off1, pipe_stage1_[slot], len1, s1);
++      ev1_add_[slot].record(s1);
++    }
++
++    // Phase 2 D2H (reduced half) + H2D (All-Gather)
++    if (b0 > 0) {
++      {
++        gpu::DeviceGuard dg(dev0_);
++        ev0_add_[slot].wait_on(d2h0_);
++        if (used0[slot]) ev1_h2d_p2_[slot].wait_on(d2h0_);
++        CUDA_CHECK(cudaMemcpyAsync(pipe_host0_r_[slot], y0 + off0, b0, cudaMemcpyDeviceToHost, d2h0_));
++        ev0_d2h_p2_[slot].record(d2h0_);
++      }
++      {
++        gpu::DeviceGuard dg(dev1_);
++        ev0_d2h_p2_[slot].wait_on(h2d1_);
++        ev1_d2h_p1_[slot].wait_on(h2d1_);  // Do not overwrite y1+off0 until d2h1_ finished reading it
++        CUDA_CHECK(cudaMemcpyAsync(y1 + off0, pipe_host0_r_[slot], b0, cudaMemcpyHostToDevice, h2d1_));
++        ev1_h2d_p2_[slot].record(h2d1_);
++      }
++      used0[slot] = true;
++    }
++    if (b1 > 0) {
++      {
++        gpu::DeviceGuard dg(dev1_);
++        ev1_add_[slot].wait_on(d2h1_);
++        if (used1[slot]) ev0_h2d_p2_[slot].wait_on(d2h1_);
++        CUDA_CHECK(cudaMemcpyAsync(pipe_host1_r_[slot], y1 + off1, b1, cudaMemcpyDeviceToHost, d2h1_));
++        ev1_d2h_p2_[slot].record(d2h1_);
++      }
++      {
++        gpu::DeviceGuard dg(dev0_);
++        ev1_d2h_p2_[slot].wait_on(h2d0_);
++        ev0_d2h_p1_[slot].wait_on(h2d0_);  // Do not overwrite y0+off1 until d2h0_ finished reading it
++        CUDA_CHECK(cudaMemcpyAsync(y0 + off1, pipe_host1_r_[slot], b1, cudaMemcpyHostToDevice, h2d0_));
++        ev0_h2d_p2_[slot].record(h2d0_);
++      }
++      used1[slot] = true;
++    }
++  }
++
++  // Exit fence so both compute streams see complete reduced buffers and all host slots are safe for next call.
++  for (int slot = 0; slot < k_pipe_slots; ++slot) {
++    {
++      gpu::DeviceGuard dg(dev0_);
++      if (used1[slot]) {
++        ev0_h2d_p2_[slot].wait_on(s0);
++        ev1_h2d_p1_[slot].wait_on(s0);
++      }
++      if (used0[slot]) {
++        ev1_h2d_p2_[slot].wait_on(s0);
++      }
++    }
++    {
++      gpu::DeviceGuard dg(dev1_);
++      if (used0[slot]) {
++        ev1_h2d_p2_[slot].wait_on(s1);
++        ev0_h2d_p1_[slot].wait_on(s1);
++      }
++      if (used1[slot]) {
++        ev0_h2d_p2_[slot].wait_on(s1);
++      }
++    }
++  }
++}
++
++void PeerChannel::allreduce_host_exchange(__nv_bfloat16* y0, __nv_bfloat16* y1, std::size_t count, cudaStream_t s0,
++                                          cudaStream_t s1) {
++  ensure_pipe_resources();
++  const std::size_t chunk_elems = std::max<std::size_t>(8, (chunk_bytes_ / sizeof(__nv_bfloat16)) & ~std::size_t(7));
++  const std::size_t n_chunks = div_up(count, chunk_elems);
++
++  {
++    gpu::DeviceGuard dg(dev0_);
++    ev0_ready_.record(s0);
++    ev0_ready_.wait_on(d2h0_);
++    ev0_ready_.wait_on(h2d0_);
++  }
++  {
++    gpu::DeviceGuard dg(dev1_);
++    ev1_ready_.record(s1);
++    ev1_ready_.wait_on(d2h1_);
++    ev1_ready_.wait_on(h2d1_);
++  }
++
++  std::array<bool, k_pipe_slots> used{};
++
++  // 2-hop chunked full exchange:
++  //   Hop 1 (d2h streams): GPU0 D2H y0[c] -> host0[slot], GPU1 D2H y1[c] -> host1[slot]
++  //   Hop 2 (h2d streams): GPU0 H2D host1[slot] -> stage0[slot], GPU1 H2D host0[slot] -> stage1[slot]
++  //   Local sum (s0 / s1): y0[c] += stage0[slot] (after own D2H finishes), y1[c] += stage1[slot]
++  // D2H of chunk c+1 overlaps full-duplex with H2D of chunk c and local BF16 add of chunk c-1.
++  for (std::size_t c = 0; c < n_chunks; ++c) {
++    const int slot = static_cast<int>(c % k_pipe_slots);
++    const std::size_t off = c * chunk_elems;
++    const std::size_t len = std::min(chunk_elems, count - off);
++    const std::size_t cbytes = len * sizeof(__nv_bfloat16);
++
++    {
++      gpu::DeviceGuard dg(dev0_);
++      if (used[slot]) ev1_h2d_p1_[slot].wait_on(d2h0_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_host0_[slot], y0 + off, cbytes, cudaMemcpyDeviceToHost, d2h0_));
++      ev0_d2h_p1_[slot].record(d2h0_);
++    }
++    {
++      gpu::DeviceGuard dg(dev1_);
++      if (used[slot]) ev0_h2d_p1_[slot].wait_on(d2h1_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_host1_[slot], y1 + off, cbytes, cudaMemcpyDeviceToHost, d2h1_));
++      ev1_d2h_p1_[slot].record(d2h1_);
++    }
++
++    {
++      gpu::DeviceGuard dg(dev0_);
++      ev1_d2h_p1_[slot].wait_on(h2d0_);
++      if (used[slot]) ev0_add_[slot].wait_on(h2d0_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_stage0_[slot], pipe_host1_[slot], cbytes, cudaMemcpyHostToDevice, h2d0_));
++      ev0_h2d_p1_[slot].record(h2d0_);
++
++      // Wait for BOTH own D2H (so original y0[off] is preserved until copied out) and peer H2D.
++      ev0_d2h_p1_[slot].wait_on(s0);
++      ev0_h2d_p1_[slot].wait_on(s0);
++      add_bf16_inplace(y0 + off, pipe_stage0_[slot], len, s0);
++      ev0_add_[slot].record(s0);
++    }
++    {
++      gpu::DeviceGuard dg(dev1_);
++      ev0_d2h_p1_[slot].wait_on(h2d1_);
++      if (used[slot]) ev1_add_[slot].wait_on(h2d1_);
++      CUDA_CHECK(cudaMemcpyAsync(pipe_stage1_[slot], pipe_host0_[slot], cbytes, cudaMemcpyHostToDevice, h2d1_));
++      ev1_h2d_p1_[slot].record(h2d1_);
++
++      // Wait for BOTH own D2H (so original y1[off] is preserved until copied out) and peer H2D.
++      ev1_d2h_p1_[slot].wait_on(s1);
++      ev1_h2d_p1_[slot].wait_on(s1);
++      add_bf16_inplace(y1 + off, pipe_stage1_[slot], len, s1);
++      ev1_add_[slot].record(s1);
++    }
++    used[slot] = true;
++  }
++
++  // Exit fence: guarantee peer H2D has finished consuming every host slot before returning.
++  for (int slot = 0; slot < k_pipe_slots; ++slot) {
++    if (!used[slot]) continue;
++    {
++      gpu::DeviceGuard dg(dev0_);
++      ev1_h2d_p1_[slot].wait_on(s0);
++    }
++    {
++      gpu::DeviceGuard dg(dev1_);
++      ev0_h2d_p1_[slot].wait_on(s1);
++    }
++  }
++}
++
 +void PeerChannel::allreduce_bf16(__nv_bfloat16* y0, __nv_bfloat16* y1, std::size_t count, cudaStream_t s0,
 +                                 cudaStream_t s1) {
 +  if (count == 0) return;
@@ -859,7 +1585,21 @@ index 0000000..0fa4aa3
 +    return;
 +  }
 +
++  if (mode_ == PeerMode::host_pipeline) {
++    allreduce_host_pipeline(y0, y1, count, s0, s1);
++    end_timer(tslot, s0);
++    return;
++  }
++
++  if (mode_ == PeerMode::host_exchange) {
++    allreduce_host_exchange(y0, y1, count, s0, s1);
++    end_timer(tslot, s0);
++    return;
++  }
++
 +  ensure_capacity(bytes);
++
++  // Align half0 to 8 BF16 elements (16 bytes) so both halves hit the vectorized uint4 path.
 +  const std::size_t half0 = (count >= 16) ? ((count / 2) & ~std::size_t(7)) : count;
 +  const std::size_t half1 = count - half0;
 +  const std::size_t bytes0 = half0 * sizeof(__nv_bfloat16);
@@ -1012,29 +1752,76 @@ index 0000000..0fa4aa3
 +    return;
 +  }
 +
-+  // Host-bounce chunked broadcast through host0_.
-+  ensure_capacity(std::min<std::size_t>(bytes, std::size_t(64) << 20));
-+  const std::size_t chunk_cap = half_cap_bytes_;
-+  const auto* s_bytes = static_cast<const std::byte*>(src0);
-+  auto* d_bytes = static_cast<std::byte*>(dst1);
-+  for (std::size_t off = 0; off < bytes; off += chunk_cap) {
-+    const std::size_t len = std::min(chunk_cap, bytes - off);
++  if (is_pipelined_mode(mode_)) {
++    ensure_pipe_resources();
++    const auto* src_b = static_cast<const std::byte*>(src0);
++    auto* dst_b = static_cast<std::byte*>(dst1);
++    const std::size_t n_chunks = div_up(bytes, chunk_bytes_);
 +    {
 +      gpu::DeviceGuard dg(dev0_);
-+      if (off > 0) ev1_ag_done_.wait_on(s0);
-+      CUDA_CHECK(cudaMemcpyAsync(host0_, s_bytes + off, len, cudaMemcpyDeviceToHost, s0));
++      ev0_ready_.record(s0);
++      ev0_ready_.wait_on(d2h0_);
++    }
++    {
++      gpu::DeviceGuard dg(dev1_);
++      ev1_ready_.record(s1);
++      ev1_ready_.wait_on(h2d1_);
++    }
++    std::array<bool, k_pipe_slots> used{};
++    for (std::size_t c = 0; c < n_chunks; ++c) {
++      const int slot = static_cast<int>(c % k_pipe_slots);
++      const std::size_t off = c * chunk_bytes_;
++      const std::size_t cbytes = std::min(chunk_bytes_, bytes - off);
++      {
++        gpu::DeviceGuard dg(dev0_);
++        if (used[slot]) ev1_h2d_p1_[slot].wait_on(d2h0_);
++        CUDA_CHECK(cudaMemcpyAsync(pipe_host0_[slot], src_b + off, cbytes, cudaMemcpyDeviceToHost, d2h0_));
++        ev0_d2h_p1_[slot].record(d2h0_);
++      }
++      {
++        gpu::DeviceGuard dg(dev1_);
++        ev0_d2h_p1_[slot].wait_on(h2d1_);
++        CUDA_CHECK(cudaMemcpyAsync(dst_b + off, pipe_host0_[slot], cbytes, cudaMemcpyHostToDevice, h2d1_));
++        ev1_h2d_p1_[slot].record(h2d1_);
++      }
++      used[slot] = true;
++    }
++    for (int slot = 0; slot < k_pipe_slots; ++slot) {
++      if (!used[slot]) continue;
++      {
++        gpu::DeviceGuard dg(dev0_);
++        ev1_h2d_p1_[slot].wait_on(s0);
++      }
++      {
++        gpu::DeviceGuard dg(dev1_);
++        ev1_h2d_p1_[slot].wait_on(s1);
++      }
++    }
++    end_timer(tslot, s0);
++    return;
++  }
++
++  // Host-bounce broadcast in chunks fitting half_cap_bytes_ (or full buffer).
++  ensure_capacity(bytes);
++  const auto* src_b = static_cast<const std::byte*>(src0);
++  auto* dst_b = static_cast<std::byte*>(dst1);
++  for (std::size_t off = 0; off < bytes; off += half_cap_bytes_) {
++    const std::size_t chunk = std::min(half_cap_bytes_, bytes - off);
++    {
++      gpu::DeviceGuard dg(dev0_);
++      CUDA_CHECK(cudaMemcpyAsync(host0_, src_b + off, chunk, cudaMemcpyDeviceToHost, s0));
 +      ev0_ready_.record(s0);
 +    }
 +    {
 +      gpu::DeviceGuard dg(dev1_);
 +      ev0_ready_.wait_on(s1);
-+      CUDA_CHECK(cudaMemcpyAsync(d_bytes + off, host0_, len, cudaMemcpyHostToDevice, s1));
++      CUDA_CHECK(cudaMemcpyAsync(dst_b + off, host0_, chunk, cudaMemcpyHostToDevice, s1));
 +      ev1_ag_done_.record(s1);
 +    }
-+  }
-+  {
-+    gpu::DeviceGuard dg(dev0_);
-+    ev1_ag_done_.wait_on(s0);
++    {
++      gpu::DeviceGuard dg(dev0_);
++      ev1_ag_done_.wait_on(s0);
++    }
 +  }
 +  end_timer(tslot, s0);
 +}
@@ -1042,10 +1829,10 @@ index 0000000..0fa4aa3
 +}
 diff --git a/native/src/kernels/common/peer_comm.h b/native/src/kernels/common/peer_comm.h
 new file mode 100644
-index 0000000..22e890b
+index 0000000..d6201bc
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,133 @@
 +#pragma once
 +
 +#include "core/cuda_raii.h"
@@ -1053,15 +1840,19 @@ index 0000000..22e890b
 +#include <cuda_bf16.h>
 +#include <cuda_runtime.h>
 +
++#include <array>
 +#include <cstddef>
 +#include <cstdint>
 +#include <vector>
 +
 +namespace tela {
 +
-+enum class PeerMode : std::uint8_t { emulate, p2p, host_bounce };
++enum class PeerMode : std::uint8_t { emulate, p2p, host_bounce, host_pipeline, host_exchange };
++
++enum class PeerTransport : std::uint8_t { auto_, p2p, host_bounce, host_pipeline, host_exchange };
 +
 +const char* peer_mode_name(PeerMode mode) noexcept;
++const char* peer_transport_name(PeerTransport transport) noexcept;
 +
 +struct PeerStats {
 +  std::uint64_t allreduce_count = 0;
@@ -1075,8 +1866,17 @@ index 0000000..22e890b
 +
 +class PeerChannel {
 + public:
++  static constexpr int k_pipe_slots = 2;
++  static constexpr std::size_t k_default_chunk_bytes = std::size_t(16) << 20;  // 16 MiB
++
++  // Backward-compatible constructor (preserves existing v0.1.x callers).
 +  PeerChannel(int dev0, int dev1, std::size_t initial_bytes = 0, bool force_host_bounce = false,
 +              bool enable_timing = false);
++
++  // Extended v0.2.0 constructor supporting explicit transport selection and pipeline chunk size.
++  PeerChannel(int dev0, int dev1, std::size_t initial_bytes, PeerTransport transport,
++              std::size_t chunk_bytes = k_default_chunk_bytes, bool enable_timing = false);
++
 +  ~PeerChannel() noexcept;
 +  PeerChannel(const PeerChannel&) = delete;
 +  PeerChannel& operator=(const PeerChannel&) = delete;
@@ -1086,6 +1886,7 @@ index 0000000..22e890b
 +  int dev1() const noexcept { return dev1_; }
 +  bool can_access_peer() const noexcept { return can_p2p_; }
 +  bool timing_enabled() const noexcept { return timing_enabled_; }
++  std::size_t chunk_bytes() const noexcept { return chunk_bytes_; }
 +  int allocated_timer_slots() const noexcept { return static_cast<int>(t_begin_.size()); }
 +
 +  void ensure_capacity(std::size_t bytes);
@@ -1102,7 +1903,13 @@ index 0000000..22e890b
 +  const PeerStats& stats() const noexcept { return stats_; }
 +
 + private:
++  void init(std::size_t initial_bytes, PeerTransport transport);
 +  void release() noexcept;
++  void ensure_pipe_resources();
++  void allreduce_host_pipeline(__nv_bfloat16* y0, __nv_bfloat16* y1, std::size_t count, cudaStream_t s0,
++                               cudaStream_t s1);
++  void allreduce_host_exchange(__nv_bfloat16* y0, __nv_bfloat16* y1, std::size_t count, cudaStream_t s0,
++                               cudaStream_t s1);
 +  int begin_timer(cudaStream_t s0);
 +  void end_timer(int slot, cudaStream_t s0);
 +
@@ -1111,7 +1918,9 @@ index 0000000..22e890b
 +  bool can_p2p_ = false;
 +  PeerMode mode_ = PeerMode::emulate;
 +  bool timing_enabled_ = false;
++  std::size_t chunk_bytes_ = k_default_chunk_bytes;
 +
++  // Classic P2P / host_bounce staging buffers
 +  std::size_t cap_bytes_ = 0;
 +  std::size_t half_cap_bytes_ = 0;
 +  __nv_bfloat16* stage0_ = nullptr;
@@ -1119,12 +1928,36 @@ index 0000000..22e890b
 +  void* host0_ = nullptr;
 +  void* host1_ = nullptr;
 +
++  // Chunked pipelined (host_pipeline / host_exchange) streams & double-buffered staging
++  bool pipe_ready_ = false;
++  gpu::Stream d2h0_;
++  gpu::Stream h2d0_;
++  gpu::Stream d2h1_;
++  gpu::Stream h2d1_;
++  std::array<__nv_bfloat16*, k_pipe_slots> pipe_stage0_{};
++  std::array<__nv_bfloat16*, k_pipe_slots> pipe_stage1_{};
++  std::array<void*, k_pipe_slots> pipe_host0_{};
++  std::array<void*, k_pipe_slots> pipe_host1_{};
++  std::array<void*, k_pipe_slots> pipe_host0_r_{};
++  std::array<void*, k_pipe_slots> pipe_host1_r_{};
++
 +  gpu::Event ev0_ready_;
 +  gpu::Event ev1_ready_;
 +  gpu::Event ev0_rs_done_;
 +  gpu::Event ev1_rs_done_;
 +  gpu::Event ev0_ag_done_;
 +  gpu::Event ev1_ag_done_;
++
++  std::array<gpu::Event, k_pipe_slots> ev0_d2h_p1_{};
++  std::array<gpu::Event, k_pipe_slots> ev1_d2h_p1_{};
++  std::array<gpu::Event, k_pipe_slots> ev0_h2d_p1_{};
++  std::array<gpu::Event, k_pipe_slots> ev1_h2d_p1_{};
++  std::array<gpu::Event, k_pipe_slots> ev0_add_{};
++  std::array<gpu::Event, k_pipe_slots> ev1_add_{};
++  std::array<gpu::Event, k_pipe_slots> ev0_d2h_p2_{};
++  std::array<gpu::Event, k_pipe_slots> ev1_d2h_p2_{};
++  std::array<gpu::Event, k_pipe_slots> ev0_h2d_p2_{};
++  std::array<gpu::Event, k_pipe_slots> ev1_h2d_p2_{};
 +
 +  std::vector<gpu::Event> t_begin_;
 +  std::vector<gpu::Event> t_end_;
@@ -2195,7 +3028,7 @@ index 40c573f..413886a 100644
 +
  }
 diff --git a/native/src/models/h3/dit.h b/native/src/models/h3/dit.h
-index b6a3b06..2f10f1e 100644
+index b6a3b06..0cb7d11 100644
 --- a/native/src/models/h3/dit.h
 +++ b/native/src/models/h3/dit.h
 @@ -49,6 +49,7 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
@@ -2224,7 +3057,7 @@ index b6a3b06..2f10f1e 100644
  
    Model();
    ~Model();
-@@ -356,6 +368,13 @@ struct W4A4LoadOptions {
+@@ -356,6 +368,15 @@ struct W4A4LoadOptions {
    std::uint64_t keep_int8_blocks_mask = 0;
    CalibrateProgress on_calibrate;
    std::vector<float> dial_condition_bias;
@@ -2235,10 +3068,12 @@ index b6a3b06..2f10f1e 100644
 +  bool tp_emulate = false;
 +  bool tp_host_bounce = false;
 +  bool tp_timing = false;
++  int tp_transport = 0;  // maps to tela::PeerTransport (0=auto,1=p2p,2=host_bounce,3=host_pipeline,4=host_exchange)
++  std::size_t tp_chunk_bytes = std::size_t(16) << 20;
  };
  
  std::uint64_t parse_keep_int8_blocks(std::string_view value, int max_blocks = block_count);
-@@ -430,4 +449,73 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
+@@ -430,4 +451,73 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
  
  Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
  
@@ -3008,7 +3843,7 @@ index 0000000..537ba8b
 +
 +}
 diff --git a/native/src/models/h3/dit_weights.cpp b/native/src/models/h3/dit_weights.cpp
-index 2bcf66f..0e4f6b9 100644
+index 2bcf66f..bfed833 100644
 --- a/native/src/models/h3/dit_weights.cpp
 +++ b/native/src/models/h3/dit_weights.cpp
 @@ -1,4 +1,5 @@
@@ -3335,7 +4170,7 @@ index 2bcf66f..0e4f6b9 100644
    }
  
    if (scratch.used() > 0) {
-@@ -1016,6 +1177,50 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -1016,6 +1177,54 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    }
    uploader.drain();
    gpu::sync_setup(stream);
@@ -3372,10 +4207,14 @@ index 2bcf66f..0e4f6b9 100644
 +      peer_opts.on_calibrate = {};
 +      load(*rt->peer, checkpoint, stack, rt->peer_stream, peer_opts);
 +    }
-+    rt->comm = std::make_unique<PeerChannel>(dev0, dev1, 0, w4a4.tp_host_bounce, w4a4.tp_timing);
++    const PeerTransport tp_tr =
++        (w4a4.tp_transport > 0)
++            ? static_cast<PeerTransport>(w4a4.tp_transport)
++            : (w4a4.tp_host_bounce ? PeerTransport::host_bounce : PeerTransport::auto_);
++    rt->comm = std::make_unique<PeerChannel>(dev0, dev1, 0, tp_tr, w4a4.tp_chunk_bytes, w4a4.tp_timing);
 +    if (!rt->emulate) rt->worker = std::make_unique<PeerWorker>(dev1);
-+    log("[tela:tp]", std::format("loaded world=2 mode={} devs={},{} p2p={} timing={} rank0_mib={:.1f}({}/{}) rank1_mib={:.1f}({}/{})",
-+                                 peer_mode_name(rt->comm->mode()), dev0, dev1,
++    log("[tela:tp]", std::format("loaded world=2 mode={} chunk_mb={} devs={},{} p2p={} timing={} rank0_mib={:.1f}({}/{}) rank1_mib={:.1f}({}/{})",
++                                 peer_mode_name(rt->comm->mode()), rt->comm->chunk_bytes() >> 20, dev0, dev1,
 +                                 rt->comm->can_access_peer() ? "yes" : "no",
 +                                 rt->comm->timing_enabled() ? "on" : "off",
 +                                 double(model.heap.mapped()) / 1048576.0, model.resident_blocks, block_count,
@@ -3455,20 +4294,22 @@ index 3a2d6d5..02c5082 100644
                          int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
                          cudaStream_t stream);
 diff --git a/native/src/models/h3/options.cpp b/native/src/models/h3/options.cpp
-index 0f1f6cd..5939eaf 100644
+index 0f1f6cd..a16c63a 100644
 --- a/native/src/models/h3/options.cpp
 +++ b/native/src/models/h3/options.cpp
-@@ -42,6 +42,9 @@ struct ParseState {
+@@ -42,6 +42,11 @@ struct ParseState {
    bool has_knots = false;
    bool has_refmods = false;
    bool in_auto_preset = false;
 +  bool has_explicit_tp = false;
 +  bool has_explicit_tp_host_bounce = false;
 +  bool has_explicit_tp_timing = false;
++  bool has_explicit_tp_transport = false;
++  bool has_explicit_tp_chunk_mb = false;
  };
  
  int parse_nonneg_int(std::string_view key, std::string_view value) {
-@@ -550,6 +553,42 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
+@@ -550,6 +555,56 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
      options.av_lambda = lam;
    } else if (key == "keep-int8-blocks") {
      options.keep_int8_blocks_mask = parse_keep_int8_blocks(value, block_count);
@@ -3508,21 +4349,37 @@ index 0f1f6cd..5939eaf 100644
 +  } else if (key == "tp-timing") {
 +    options.tp_timing = toggle(key, value);
 +    state.has_explicit_tp_timing = true;
++  } else if (key == "tp-transport") {
++    const std::string low = ascii_lower(trim(value));
++    if (low == "auto") options.tp_transport = 0;
++    else if (low == "p2p") options.tp_transport = 1;
++    else if (low == "host_bounce" || low == "host-bounce") options.tp_transport = 2;
++    else if (low == "host_pipeline" || low == "host-pipeline") options.tp_transport = 3;
++    else if (low == "host_exchange" || low == "host-exchange") options.tp_transport = 4;
++    else fail(key, value, "expected auto, p2p, host_bounce, host_pipeline, or host_exchange");
++    state.has_explicit_tp_transport = true;
++  } else if (key == "tp-chunk-mb") {
++    const int mb = number<int>(key, value, trim(value));
++    if (mb < 1 || mb > 128) fail(key, value, "expected integer in 1..128 (MiB)");
++    options.tp_chunk_bytes = static_cast<std::size_t>(mb) << 20;
++    state.has_explicit_tp_chunk_mb = true;
    } else if (plan::set(options.attention, key, value, block_count)) {
      return true;
    } else {
-@@ -676,6 +715,10 @@ std::span<const engine::OptionDef> option_defs() noexcept {
+@@ -676,6 +731,12 @@ std::span<const engine::OptionDef> option_defs() noexcept {
        {"slg", K::text, H::allow},
        {"av-lambda", K::number, H::deny},
        {"keep-int8-blocks", K::text, H::deny},
 +      {"tp-devices", K::text, H::deny},
 +      {"tp-emulate", K::integer, H::deny},
++      {"tp-transport", K::text, H::deny},
++      {"tp-chunk-mb", K::integer, H::deny},
 +      {"tp-host-bounce", K::flag, H::deny},
 +      {"tp-timing", K::flag, H::deny},
        {"spark", K::flag, H::allow},
        {"spark-warmup", K::number, H::allow},
        {"spark-min-rows", K::integer, H::allow},
-@@ -1007,6 +1050,32 @@ void check_spectral(const Options& options) {
+@@ -1007,6 +1068,44 @@ void check_spectral(const Options& options) {
          "sampler");
  }
  
@@ -3550,12 +4407,24 @@ index 0f1f6cd..5939eaf 100644
 +      apply_h3_only_option(opts, "tp-timing", tm, state);
 +    }
 +  }
++  if (!state.has_explicit_tp_transport) {
++    const std::string tr = os::env_var("TELA_TP_TRANSPORT");
++    if (!trim(tr).empty()) {
++      apply_h3_only_option(opts, "tp-transport", tr, state);
++    }
++  }
++  if (!state.has_explicit_tp_chunk_mb) {
++    const std::string cm = os::env_var("TELA_TP_CHUNK_MB");
++    if (!trim(cm).empty()) {
++      apply_h3_only_option(opts, "tp-chunk-mb", cm, state);
++    }
++  }
 +}
 +
  Options parse(const engine::Options& common, bool dedupe_loras) {
    Options opts;
    ParseState state;
-@@ -1046,6 +1115,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1046,6 +1145,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
    if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
    if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
    opts.is_oneshot = common.is_oneshot;
@@ -3563,7 +4432,7 @@ index 0f1f6cd..5939eaf 100644
    check_spectral(opts);
    return opts;
  }
-@@ -1053,6 +1123,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1053,6 +1153,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
  Options parse(std::span<const std::string_view> pairs, Options options) {
    ParseState state;
    for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
@@ -3572,10 +4441,10 @@ index 0f1f6cd..5939eaf 100644
    return options;
  }
 diff --git a/native/src/models/h3/options.h b/native/src/models/h3/options.h
-index 0331c3e..032a567 100644
+index 0331c3e..d04d8b3 100644
 --- a/native/src/models/h3/options.h
 +++ b/native/src/models/h3/options.h
-@@ -99,6 +99,12 @@ struct Options : engine::Options {
+@@ -99,6 +99,14 @@ struct Options : engine::Options {
    bool has_explicit_text_precision = false;
    std::optional<float> av_lambda;
    std::uint64_t keep_int8_blocks_mask = 0;
@@ -3585,11 +4454,13 @@ index 0331c3e..032a567 100644
 +  bool tp_emulate = false;
 +  bool tp_host_bounce = false;
 +  bool tp_timing = false;
++  int tp_transport = 0;  // 0=auto, 1=p2p, 2=host_bounce, 3=host_pipeline, 4=host_exchange
++  std::size_t tp_chunk_bytes = std::size_t(16) << 20;
    plan::Settings attention;
    engine::PackSettings pack;
    engine::CodecOpsdSettings codec_opsd;
 diff --git a/native/src/models/h3/pipeline.cpp b/native/src/models/h3/pipeline.cpp
-index 342b096..b43cf33 100644
+index 342b096..1023b8e 100644
 --- a/native/src/models/h3/pipeline.cpp
 +++ b/native/src/models/h3/pipeline.cpp
 @@ -1,4 +1,5 @@
@@ -3609,18 +4480,19 @@ index 342b096..b43cf33 100644
  #include <cstdio>
  #include <filesystem>
  #include <format>
-@@ -212,7 +215,9 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
+@@ -212,7 +215,10 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
            .vram_budget = o.vram_budget_bytes, .force_host_refiner = o.force_host_refiner,
            .nvfp4_hadamard = o.is_nvfp4_hadamard, .av_lambda = o.av_lambda.value_or(-1.f),
            .keep_int8_blocks_mask = o.keep_int8_blocks_mask, .on_calibrate = std::move(on_cal),
 -          .dial_condition_bias = o.dial_condition_bias};
 +          .dial_condition_bias = o.dial_condition_bias, .tp_world = o.tp_world, .tp_rank = 0,
 +          .tp_dev0 = o.tp_dev0 >= 0 ? o.tp_dev0 : o.device, .tp_dev1 = o.tp_dev1, .tp_emulate = o.tp_emulate,
-+          .tp_host_bounce = o.tp_host_bounce, .tp_timing = o.tp_timing};
++          .tp_host_bounce = o.tp_host_bounce, .tp_timing = o.tp_timing, .tp_transport = o.tp_transport,
++          .tp_chunk_bytes = o.tp_chunk_bytes};
  }
  
  void build_default_knots(model::Options& options, const char* head_source = nullptr) {
-@@ -337,6 +342,14 @@ std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
+@@ -337,6 +343,14 @@ std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
  }
  
  void clear_model_state(model::Model& model, bool release_va) noexcept {
@@ -3635,7 +4507,7 @@ index 342b096..b43cf33 100644
    model.graph_cache.reset();
    model.liteca_cache.reset();
    if (release_va) plan::close(model.plan);
-@@ -349,13 +362,18 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
+@@ -349,13 +363,18 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
  }
  
  std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
@@ -3656,7 +4528,7 @@ index 342b096..b43cf33 100644
  }
  
  void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = nullptr) {
-@@ -369,6 +387,10 @@ void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = n
+@@ -369,6 +388,10 @@ void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = n
      model.branch_heap.park(stream, HostPin::unpinned), parked = true;
    if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked())
      model.controlnet->heap.park(stream, HostPin::unpinned), parked = true;
@@ -3667,7 +4539,7 @@ index 342b096..b43cf33 100644
    unpin_dit_hosts(model);
    if (parked && reason) {
      model.heap_parks.fetch_add(1, std::memory_order_relaxed);
-@@ -583,6 +605,19 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -583,6 +606,19 @@ class H3Pipeline final : public engine::Pipeline {
      if (!next.controlnet.path.empty() && profile.precision.weights != linear::Format::int8 &&
          profile.precision.weights != linear::Format::bf16)
        throw engine::ValidationError("controlnet: --controlnet needs --quant dit=int8 or dit=bf16", "controlnet");
@@ -3687,7 +4559,7 @@ index 342b096..b43cf33 100644
      const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
      const std::vector<lora::File> cur_eff =
          configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
-@@ -668,6 +703,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -668,6 +704,7 @@ class H3Pipeline final : public engine::Pipeline {
        deferred_eff_loras_.clear();
        deferred_cn_bytes_ = 0;
      }
@@ -3695,7 +4567,7 @@ index 342b096..b43cf33 100644
      committed = true;
      if (!plan.defer_dit_load && plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
        write_banner(since_ms(start) / 1000.0);
-@@ -676,6 +712,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -676,6 +713,7 @@ class H3Pipeline final : public engine::Pipeline {
    engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
      if (!is_ready_)
        throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
@@ -3703,7 +4575,7 @@ index 342b096..b43cf33 100644
      models::h3::check_inputs(in);
      const auto start = Clock::now();
      engine::RenderResult out;
-@@ -785,6 +822,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -785,6 +823,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    void free_vram(cudaStream_t stream) override {
      if (stream) gpu::sync_setup(stream);
@@ -3711,7 +4583,7 @@ index 342b096..b43cf33 100644
      model_.graph_cache.reset();
      park_heaps(model_, stream);
      codecs_.reset();
-@@ -793,6 +831,217 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -793,6 +832,217 @@ class H3Pipeline final : public engine::Pipeline {
      if (stream) gpu::sync_setup(stream);
    }
  
@@ -3929,7 +4801,7 @@ index 342b096..b43cf33 100644
    engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
  
    void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
-@@ -818,6 +1067,24 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -818,6 +1068,28 @@ class H3Pipeline final : public engine::Pipeline {
      st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
                        (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
      st.heap_parks = model_.heap_parks.load(std::memory_order_relaxed);
@@ -3943,7 +4815,11 @@ index 342b096..b43cf33 100644
 +    } else if (options_.tp_world > 1) {
 +      st.tp_dev0 = options_.tp_dev0 >= 0 ? options_.tp_dev0 : options_.device;
 +      st.tp_dev1 = options_.tp_dev1;
-+      st.tp_mode = options_.tp_emulate ? "emulate" : (options_.tp_host_bounce ? "host_bounce" : "pending");
++      st.tp_mode = options_.tp_emulate
++                       ? "emulate"
++                       : (options_.tp_transport > 0
++                              ? peer_transport_name(static_cast<PeerTransport>(options_.tp_transport))
++                              : (options_.tp_host_bounce ? "host_bounce" : "pending"));
 +      st.peer_resident_blocks = -1;
 +    } else {
 +      st.tp_dev0 = model_.tp_device >= 0 ? model_.tp_device : options_.device;
@@ -3954,7 +4830,7 @@ index 342b096..b43cf33 100644
      return st;
    }
  
-@@ -842,6 +1109,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -842,6 +1114,7 @@ class H3Pipeline final : public engine::Pipeline {
      preview_tae_view_ = {};
      preview_tae_.reset();
      preview_tae_failed_ = false;
@@ -3962,7 +4838,7 @@ index 342b096..b43cf33 100644
      clear_model_state(model_, true);
      dit_load_pending_ = false;
      banner_pending_ = false;
-@@ -1196,11 +1464,23 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1196,11 +1469,23 @@ class H3Pipeline final : public engine::Pipeline {
                                            s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
              : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
      if (options_.is_oneshot) model_.liteca_cache.reset();
@@ -3988,7 +4864,7 @@ index 342b096..b43cf33 100644
          model_.graph_cache.reset();
          plan::release_caches(model_.plan);
          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-@@ -1311,6 +1591,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1311,6 +1596,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    model::Options options_;
    model::Model model_;
@@ -3996,7 +4872,7 @@ index 342b096..b43cf33 100644
    std::unique_ptr<engine::Codecs> codecs_;
    std::unique_ptr<tae::Decoder> preview_tae_;
    engine::PreviewFramesView preview_tae_view_{};
-@@ -1416,8 +1697,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
+@@ -1416,8 +1702,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
  
  void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                   std::size_t need_bytes, std::size_t headroom_bytes, const char* reason) {
@@ -4011,7 +4887,7 @@ index 342b096..b43cf33 100644
    if (mapped + need_bytes + headroom_bytes <= budget) {
      if (model.arena.capacity() > need_bytes) model.arena.release();
      if (model.liteca_cache &&
-@@ -1429,7 +1715,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
+@@ -1429,7 +1720,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
    model.arena.release();
    const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
    bool evicted = false;
@@ -4026,13 +4902,14 @@ index 342b096..b43cf33 100644
      model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
    const std::size_t branch_mapped = model.branch_heap.mapped();
    const std::size_t heap_budget_bytes = keep_budget_bytes > branch_mapped ? keep_budget_bytes - branch_mapped : 0;
-@@ -1536,6 +1828,9 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
+@@ -1536,6 +1833,10 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
           next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
           next.av_lambda != cur.av_lambda || next.keep_int8_blocks_mask != cur.keep_int8_blocks_mask ||
           next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||
 +         next.tp_world != cur.tp_world || next.tp_dev0 != cur.tp_dev0 || next.tp_dev1 != cur.tp_dev1 ||
 +         next.tp_emulate != cur.tp_emulate || next.tp_host_bounce != cur.tp_host_bounce ||
-+         next.tp_timing != cur.tp_timing ||
++         next.tp_timing != cur.tp_timing || next.tp_transport != cur.tp_transport ||
++         next.tp_chunk_bytes != cur.tp_chunk_bytes ||
           !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
  }
  
