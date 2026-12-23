@@ -22,10 +22,10 @@ index 07b0ca3..cf3a02d 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..c582705
+index 0000000..cd51697
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
-@@ -0,0 +1,1123 @@
+@@ -0,0 +1,1263 @@
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
 +#include "kernels/common/peer_comm.h"
@@ -767,8 +767,17 @@ index 0000000..c582705
 +  for (int i = 0; i < spin_iters; ++i) {
 +    acc = fmaf(acc, 0.9999f, 0.0001f * v);
 +  }
-+  // Preserve exact bit pattern of y_src[idx] while keeping the spin loop live.
-+  y_dst[idx] = (acc > -1e30f) ? y_src[idx] : __float2bfloat16_rn(0.0f);
++  // Preserve exact bit pattern of y_src[idx] (or negated on odd stress iterations) while keeping spin live.
++  y_dst[idx] = (spin_iters == 5) ? __float2bfloat16_rn(-v) :
++               (acc > -1e30f) ? y_src[idx] : __float2bfloat16_rn(0.0f);
++}
++
++// Per-iteration GPU bit-exactness check before next iteration reuses h and y.
++__global__ void check_fc2_bits_kernel(const unsigned short* __restrict__ got,
++                                      const unsigned short* __restrict__ expected, std::size_t n,
++                                      unsigned* __restrict__ failed) {
++  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++  if (i < n && got[i] != expected[i]) atomicExch(failed, 1u);
 +}
 +
 +bool run_fc2_overlap_test(int dev0, int dev1, std::size_t rows_sz, int cols, int iters, std::size_t chunk_bytes,
@@ -904,6 +913,7 @@ index 0000000..c582705
 +      CUDA_CHECK(cudaMemcpy(h_out1.data(), d_h1, bytes, cudaMemcpyDeviceToHost));
 +    }
 +
++    std::vector<__nv_bfloat16> refs[2] = {h_h0, h_h0};
 +    std::size_t bit_mismatches = 0;
 +    std::size_t peer_mismatches = 0;
 +    float max_err = 0.0f;
@@ -926,6 +936,10 @@ index 0000000..c582705
 +          const __nv_bfloat16 ysum = __float2bfloat16_rn(__bfloat162float(h_y0[idx]) + __bfloat162float(h_y1[idx]));
 +          const float g = h_scale[std::size_t(mod) * stride + c];
 +          expected = __float2bfloat16_rn(std::fma(__bfloat162float(ysum), g, __bfloat162float(h_h0[idx])));
++          refs[0][idx] = expected;
++          const __nv_bfloat16 negsum =
++              __float2bfloat16_rn(-__bfloat162float(h_y0[idx]) - __bfloat162float(h_y1[idx]));
++          refs[1][idx] = __float2bfloat16_rn(std::fma(__bfloat162float(negsum), g, __bfloat162float(h_h0[idx])));
 +        }
 +        std::uint16_t eb = 0, o0 = 0, o1 = 0;
 +        std::memcpy(&eb, &expected, 2);
@@ -937,9 +951,33 @@ index 0000000..c582705
 +      }
 +    }
 +
-+    // Multi-iter stress + exposed tail timing pass (also validates >342 iter timer rollover!)
++    // Multi-iter per-iteration alternating-input bit-exact stress + timer rollover (>342 iters)
++    struct CheckBuffers {
++      __nv_bfloat16* initial = nullptr;
++      __nv_bfloat16* ref[2] = {nullptr, nullptr};
++      unsigned* failed = nullptr;
++    } checks[2];
++    for (int r = 0; r < 2; ++r) {
++      tela::gpu::DeviceGuard dg(r ? dev1 : dev0);
++      auto& b = checks[r];
++      CUDA_CHECK(cudaMalloc(&b.initial, bytes));
++      CUDA_CHECK(cudaMemcpy(b.initial, h_h0.data(), bytes, cudaMemcpyHostToDevice));
++      for (int p = 0; p < 2; ++p) {
++        CUDA_CHECK(cudaMalloc(&b.ref[p], bytes));
++        CUDA_CHECK(cudaMemcpy(b.ref[p], refs[p].data(), bytes, cudaMemcpyHostToDevice));
++      }
++      CUDA_CHECK(cudaMalloc(&b.failed, sizeof(unsigned) * static_cast<std::size_t>(iters)));
++      CUDA_CHECK(cudaMemset(b.failed, 0, sizeof(unsigned) * static_cast<std::size_t>(iters)));
++      CUDA_CHECK(cudaDeviceSynchronize());
++    }
 +    comm.reset_stats();
 +    for (int it = 0; it < iters; ++it) {
++      for (int r = 0; r < 2; ++r) {
++        tela::gpu::DeviceGuard dg(r ? dev1 : dev0);
++        cudaStream_t st = r ? s1 : s0;
++        CUDA_CHECK(cudaMemcpyAsync(r ? d_h1 : d_h0, checks[r].initial, bytes, cudaMemcpyDeviceToDevice, st));
++        CUDA_CHECK(cudaMemsetAsync(r ? d_y1 : d_y0, r ? 0xA5 : 0x5A, bytes, st));
++      }
 +      if (!comm.begin_overlapped_ar_gate(d_y0, d_y1, rows, cols, ov_rows, g0, g1, s0, s1)) {
 +        run_ok = false;
 +        break;
@@ -948,27 +986,129 @@ index 0000000..c582705
 +        std::exception_ptr ep1 = nullptr;
 +        std::thread t1([&] {
 +          try {
-+            launch_rank(1, dev1, d_y1, d_src1, s1, 4, false);
++            launch_rank(1, dev1, d_y1, d_src1, s1, 4 + (it & 1), false);
 +          } catch (...) {
 +            ep1 = std::current_exception();
 +          }
 +        });
-+        launch_rank(0, dev0, d_y0, d_src0, s0, 4, false);
++        launch_rank(0, dev0, d_y0, d_src0, s0, 4 + (it & 1), false);
 +        t1.join();
 +        if (ep1) std::rethrow_exception(ep1);
 +      } else {
-+        launch_rank(0, dev0, d_y0, d_src0, s0, 4, false);
-+        launch_rank(1, dev1, d_y1, d_src1, s1, 4, false);
++        launch_rank(0, dev0, d_y0, d_src0, s0, 4 + (it & 1), false);
++        launch_rank(1, dev1, d_y1, d_src1, s1, 4 + (it & 1), false);
 +      }
 +      comm.finish_overlapped_ar_gate(s0, s1);
++      for (int r = 0; r < 2; ++r) {
++        tela::gpu::DeviceGuard dg(r ? dev1 : dev0);
++        cudaStream_t st = r ? s1 : s0;
++        const int blocks = static_cast<int>((count + 255) / 256);
++        check_fc2_bits_kernel<<<blocks, 256, 0, st>>>(
++            reinterpret_cast<const unsigned short*>(r ? d_h1 : d_h0),
++            reinterpret_cast<const unsigned short*>(checks[r].ref[it & 1]), count, checks[r].failed + it);
++        CUDA_CHECK(cudaGetLastError());
++      }
 +    }
 +    comm.flush_timing(s0);
++    int stress_fail0 = 0;
++    int stress_fail1 = 0;
++    for (int r = 0; r < 2; ++r) {
++      tela::gpu::DeviceGuard dg(r ? dev1 : dev0);
++      cudaStream_t st = r ? s1 : s0;
++      CUDA_CHECK(cudaStreamSynchronize(st));
++      std::vector<unsigned> flags(static_cast<std::size_t>(iters));
++      CUDA_CHECK(cudaMemcpy(flags.data(), checks[r].failed, sizeof(unsigned) * static_cast<std::size_t>(iters),
++                            cudaMemcpyDeviceToHost));
++      const int failures = static_cast<int>(std::count(flags.begin(), flags.end(), 1u));
++      if (r == 0) stress_fail0 = failures;
++      else stress_fail1 = failures;
++      run_ok = run_ok && (failures == 0);
++      for (auto* ref : checks[r].ref) CUDA_CHECK(cudaFree(ref));
++      CUDA_CHECK(cudaFree(checks[r].initial));
++      CUDA_CHECK(cudaFree(checks[r].failed));
++    }
 +    const double avg_tail_ms = comm.stats().allreduce_ms / std::max(1, iters);
 +
++    // Mid-flight abort + incomplete finish stream-drain & channel recovery regression test (once per case):
++    bool abort_ok = true;
++    {
++      const int total_chunks = (rows + ov_rows - 1) / ov_rows;
++      if (total_chunks >= 2) {
++        auto launch_partial = [&](int rank, int dev, __nv_bfloat16* y_dst, const __nv_bfloat16* y_src, cudaStream_t s,
++                                  int max_chunks) {
++          tela::gpu::DeviceGuard dg(dev);
++          for (int c = 0; c < max_chunks; ++c) {
++            const int r0 = c * ov_rows;
++            const int rlen = std::min(ov_rows, rows - r0);
++            const std::size_t off = std::size_t(r0) * static_cast<std::size_t>(cols);
++            const std::size_t nel = std::size_t(rlen) * static_cast<std::size_t>(cols);
++            const int blocks = static_cast<int>((nel + 255) / 256);
++            synth_fc2_chunk_kernel<<<blocks, 256, 0, s>>>(y_dst + off, y_src + off, nel, 20);
++            CUDA_CHECK(cudaGetLastError());
++            comm.notify_fc2_chunk_ready(rank, r0, rlen, s);
++          }
++        };
++        // (1) Explicit mid-flight abort_overlapped_ar_gate() with in-flight D2H/H2D/Gate work:
++        const bool s_ab = comm.begin_overlapped_ar_gate(d_y0, d_y1, rows, cols, ov_rows, g0, g1, s0, s1);
++        abort_ok = abort_ok && s_ab;
++        if (s_ab) {
++          launch_partial(0, dev0, d_y0, d_src0, s0, std::min(3, total_chunks - 1));
++          launch_partial(1, dev1, d_y1, d_src1, s1, std::min(2, total_chunks - 1));
++          comm.abort_overlapped_ar_gate();
++          abort_ok = abort_ok && !comm.is_poisoned();
++        }
++        // (2) Incomplete finish_overlapped_ar_gate() must throw AND drain streams cleanly:
++        const bool s_inc = comm.begin_overlapped_ar_gate(d_y0, d_y1, rows, cols, ov_rows, g0, g1, s0, s1);
++        abort_ok = abort_ok && s_inc;
++        if (s_inc) {
++          launch_partial(0, dev0, d_y0, d_src0, s0, 1);
++          bool caught = false;
++          try {
++            comm.finish_overlapped_ar_gate(s0, s1);
++          } catch (const std::logic_error&) {
++            caught = true;
++          }
++          abort_ok = abort_ok && caught && !comm.is_poisoned();
++        }
++        // (3) Immediately reuse the SAME PeerChannel and SAME buffers for a clean full overlapped pass:
++        for (int r = 0; r < 2; ++r) {
++          tela::gpu::DeviceGuard dg(r ? dev1 : dev0);
++          cudaStream_t st = r ? s1 : s0;
++          CUDA_CHECK(cudaStreamSynchronize(st));
++          CUDA_CHECK(cudaMemcpy(r ? d_h1 : d_h0, h_h0.data(), bytes, cudaMemcpyHostToDevice));
++          CUDA_CHECK(cudaDeviceSynchronize());
++          CUDA_CHECK(cudaMemsetAsync(r ? d_y1 : d_y0, r ? 0xA5 : 0x5A, bytes, st));
++        }
++        const bool s_rec = comm.begin_overlapped_ar_gate(d_y0, d_y1, rows, cols, ov_rows, g0, g1, s0, s1);
++        abort_ok = abort_ok && s_rec;
++        if (s_rec) {
++          launch_rank(0, dev0, d_y0, d_src0, s0, 4, false);
++          launch_rank(1, dev1, d_y1, d_src1, s1, 4, false);
++          comm.finish_overlapped_ar_gate(s0, s1);
++          comm.flush_timing(s0);
++          {
++            tela::gpu::DeviceGuard dg(dev0);
++            CUDA_CHECK(cudaStreamSynchronize(s0));
++            CUDA_CHECK(cudaMemcpy(h_out0.data(), d_h0, bytes, cudaMemcpyDeviceToHost));
++          }
++          {
++            tela::gpu::DeviceGuard dg(dev1);
++            CUDA_CHECK(cudaStreamSynchronize(s1));
++            CUDA_CHECK(cudaMemcpy(h_out1.data(), d_h1, bytes, cudaMemcpyDeviceToHost));
++          }
++          if (std::memcmp(h_out0.data(), refs[0].data(), bytes) != 0 ||
++              std::memcmp(h_out1.data(), refs[0].data(), bytes) != 0) {
++            abort_ok = false;
++          }
++        }
++      }
++    }
++    run_ok = run_ok && abort_ok;
++
 +    std::printf("[fc2_overlap:%s] ok=%s shape=[%d,%d] ov_rows=%d chunk_mb=%zu iters=%d | bit_mismatch=%zu "
-+                "peer_mismatch=%zu max_err=%.6g | exposed_tail=%.3f ms\n",
++                "peer_mismatch=%zu max_err=%.6g | stress_fail=(%d,%d)/%d abort_recover=%s | exposed_tail=%.3f ms\n",
 +                label, run_ok ? "yes" : "NO", rows, cols, ov_rows, chunk_bytes >> 20, iters, bit_mismatches,
-+                peer_mismatches, max_err, avg_tail_ms);
++                peer_mismatches, max_err, stress_fail0, stress_fail1, iters, abort_ok ? "PASS" : "FAIL", avg_tail_ms);
 +
 +    {
 +      tela::gpu::DeviceGuard dg(dev0);
@@ -2605,10 +2745,10 @@ index 135e3f1..812be0d 100644
    run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
 diff --git a/native/src/kernels/common/peer_comm.cu b/native/src/kernels/common/peer_comm.cu
 new file mode 100644
-index 0000000..4030941
+index 0000000..4f8456d
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.cu
-@@ -0,0 +1,1431 @@
+@@ -0,0 +1,1464 @@
 +#include "kernels/common/peer_comm.h"
 +
 +#include "core/check.h"
@@ -3417,6 +3557,7 @@ index 0000000..4030941
 +bool PeerChannel::allreduce_bf16_gate(const __nv_bfloat16* y0, const __nv_bfloat16* y1, int rows, int cols,
 +                                      const PeerGateSide& gate0, const PeerGateSide& gate1, cudaStream_t s0,
 +                                      cudaStream_t s1) {
++  require_healthy();
 +  if (mode_ != PeerMode::host_exchange) return false;
 +  if (rows <= 0 || cols <= 0 || (cols % 8) != 0) return false;
 +  if (!y0 || !y1 || !gate0.h || !gate1.h || !gate0.scale || !gate1.scale) return false;
@@ -3533,9 +3674,48 @@ index 0000000..4030941
 +  return true;
 +}
 +
++void PeerChannel::require_healthy() const {
++  if (poisoned_) {
++    throw std::runtime_error("PeerChannel: channel poisoned after failed abort stream drain; recreate before reuse");
++  }
++}
++
++void PeerChannel::drain_and_abort_overlap_locked() noexcept {
++  auto release_open = [&](int& slot) noexcept {
++    if (slot >= 0 && slot < pending_timers_ && !t_closed_[static_cast<std::size_t>(slot)]) {
++      if (active_timers_ > 0) --active_timers_;
++    }
++    slot = -1;
++  };
++  release_open(ov_.d2h_tslot);
++  release_open(ov_.h2d_tslot);
++  ov_.active = false;
++
++  if (!pipe_ready_) return;
++  auto drain_dev = [&](int dev, const char* tag, cudaStream_t s_d2h, cudaStream_t s_h2d, cudaStream_t s_gate) noexcept {
++    gpu::NothrowDeviceGuard dg(dev);
++    auto sync_one = [&](const char* name, cudaStream_t s) noexcept {
++      if (!s) return;
++      const cudaError_t err = cudaStreamSynchronize(s);
++      if (err != cudaSuccess) {
++        poisoned_ = true;
++        log("[tela:tp]", std::format("WARNING: abort_overlapped_ar_gate failed syncing {} {} (dev={}): {}; "
++                                     "marking PeerChannel poisoned",
++                                     tag, name, dev, cudaGetErrorString(err)));
++      }
++    };
++    sync_one("d2h", s_d2h);
++    sync_one("h2d", s_h2d);
++    sync_one("gate", s_gate);
++  };
++  drain_dev(dev0_, "rank0", d2h0_, h2d0_, gate0_);
++  drain_dev(dev1_, "rank1", d2h1_, h2d1_, gate1_);
++}
++
 +bool PeerChannel::begin_overlapped_ar_gate(const __nv_bfloat16* y0, const __nv_bfloat16* y1, int rows, int cols,
 +                                           int chunk_rows, const PeerGateSide& gate0, const PeerGateSide& gate1,
 +                                           cudaStream_t s0, cudaStream_t s1) {
++  require_healthy();
 +  if (ov_.active) return false;
 +  if (mode_ != PeerMode::host_exchange) return false;
 +  if (rows <= 0 || cols <= 0 || (cols % 8) != 0) return false;
@@ -3559,6 +3739,7 @@ index 0000000..4030941
 +  const std::size_t bytes = std::size_t(rows) * row_bytes;
 +  stats_.allreduce_count += 1;
 +  stats_.allreduce_bytes += bytes;
++  stats_.overlapped_ar_count += 1;
 +
 +  reserve_timer_slots(3, s0);
 +  ensure_pipe_resources();
@@ -3687,6 +3868,7 @@ index 0000000..4030941
 +}
 +
 +void PeerChannel::notify_fc2_chunk_ready(int rank, int row_begin, int row_count, cudaStream_t compute_stream) {
++  require_healthy();
 +  if (rank != 0 && rank != 1) {
 +    throw std::invalid_argument("PeerChannel::notify_fc2_chunk_ready: invalid rank");
 +  }
@@ -3715,6 +3897,7 @@ index 0000000..4030941
 +
 +void PeerChannel::finish_overlapped_ar_gate(cudaStream_t s0, cudaStream_t s1) {
 +  std::lock_guard<std::mutex> lk(ov_.mu);
++  require_healthy();
 +  if (!ov_.active) {
 +    throw std::logic_error("PeerChannel::finish_overlapped_ar_gate: overlap session not active");
 +  }
@@ -3723,18 +3906,14 @@ index 0000000..4030941
 +                         ov_.h2d_dispatched == ov_.n_chunks);
 +  const int used_slots = std::min(ov_.n_chunks, k_pipe_slots);
 +  if (!complete) {
-+    auto release_open = [&](int& slot) noexcept {
-+      if (slot >= 0 && slot < pending_timers_ && !t_closed_[static_cast<std::size_t>(slot)]) {
-+        if (active_timers_ > 0) --active_timers_;
-+      }
-+      slot = -1;
-+    };
-+    release_open(ov_.d2h_tslot);
-+    release_open(ov_.h2d_tslot);
-+    ov_.active = false;
++    const int r0_done = ov_.rank_ready[0];
++    const int r1_done = ov_.rank_ready[1];
++    const int disp = ov_.h2d_dispatched;
++    const int n_ch = ov_.n_chunks;
++    drain_and_abort_overlap_locked();
 +    throw std::logic_error(std::format(
 +        "PeerChannel::finish_overlapped_ar_gate: incomplete chunks (r0={}/{}, r1={}/{}, dispatched={}/{})",
-+        ov_.rank_ready[0], ov_.n_chunks, ov_.rank_ready[1], ov_.n_chunks, ov_.h2d_dispatched, ov_.n_chunks));
++        r0_done, n_ch, r1_done, n_ch, disp, n_ch));
 +  }
 +
 +  // Record ONLY the exposed tail wait on compute stream s0 (all hidden work on d2h/h2d/gate already ran).
@@ -3760,19 +3939,12 @@ index 0000000..4030941
 +void PeerChannel::abort_overlapped_ar_gate() noexcept {
 +  std::lock_guard<std::mutex> lk(ov_.mu);
 +  if (!ov_.active) return;
-+  auto release_open = [&](int& slot) noexcept {
-+    if (slot >= 0 && slot < pending_timers_ && !t_closed_[static_cast<std::size_t>(slot)]) {
-+      if (active_timers_ > 0) --active_timers_;
-+    }
-+    slot = -1;
-+  };
-+  release_open(ov_.d2h_tslot);
-+  release_open(ov_.h2d_tslot);
-+  ov_.active = false;
++  drain_and_abort_overlap_locked();
 +}
 +
 +void PeerChannel::allreduce_bf16(__nv_bfloat16* y0, __nv_bfloat16* y1, std::size_t count, cudaStream_t s0,
 +                                 cudaStream_t s1) {
++  require_healthy();
 +  if (count == 0) return;
 +  const std::size_t bytes = count * sizeof(__nv_bfloat16);
 +  stats_.allreduce_count += 1;
@@ -3928,6 +4100,7 @@ index 0000000..4030941
 +}
 +
 +void PeerChannel::broadcast_0_to_1(const void* src0, void* dst1, std::size_t bytes, cudaStream_t s0, cudaStream_t s1) {
++  require_healthy();
 +  if (bytes == 0) return;
 +  stats_.broadcast_count += 1;
 +  stats_.broadcast_bytes += bytes;
@@ -4042,10 +4215,10 @@ index 0000000..4030941
 +}
 diff --git a/native/src/kernels/common/peer_comm.h b/native/src/kernels/common/peer_comm.h
 new file mode 100644
-index 0000000..102c79f
+index 0000000..406ddfa
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.h
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,203 @@
 +#pragma once
 +
 +#include "core/cuda_raii.h"
@@ -4072,10 +4245,11 @@ index 0000000..102c79f
 +struct PeerStats {
 +  std::uint64_t allreduce_count = 0;
 +  std::uint64_t allreduce_bytes = 0;
++  std::uint64_t overlapped_ar_count = 0;
 +  std::uint64_t broadcast_count = 0;
 +  std::uint64_t broadcast_bytes = 0;
 +  double comm_ms = 0.0;        // Total comm (allreduce_ms + bcast_ms), backward-compatible
-+  double allreduce_ms = 0.0;   // AllReduce compute-stream time only (excludes bcast)
++  double allreduce_ms = 0.0;   // AllReduce compute-stream time only (excludes bcast; exposed wait when overlapped)
 +  double bcast_ms = 0.0;       // Broadcast time only
 +  double d2h_ms = 0.0;         // GPU0 D2H transfer stream time (host_exchange / host_pipeline)
 +  double h2d_ms = 0.0;         // GPU0 H2D transfer stream time (host_exchange / host_pipeline)
@@ -4117,6 +4291,7 @@ index 0000000..102c79f
 +  int dev1() const noexcept { return dev1_; }
 +  bool can_access_peer() const noexcept { return can_p2p_; }
 +  bool timing_enabled() const noexcept { return timing_enabled_; }
++  bool is_poisoned() const noexcept { return poisoned_; }
 +  std::size_t chunk_bytes() const noexcept { return chunk_bytes_; }
 +  int allocated_timer_slots() const noexcept { return static_cast<int>(t_begin_.size()); }
 +
@@ -4160,6 +4335,8 @@ index 0000000..102c79f
 +  void allreduce_host_exchange(__nv_bfloat16* y0, __nv_bfloat16* y1, std::size_t count, cudaStream_t s0,
 +                               cudaStream_t s1);
 +  void dispatch_overlap_locked();
++  void drain_and_abort_overlap_locked() noexcept;
++  void require_healthy() const;
 +  enum class TimerKind : std::uint8_t { allreduce, bcast, d2h, h2d };
 +
 +  void reserve_timer_slots(int needed, cudaStream_t s0);
@@ -4171,6 +4348,7 @@ index 0000000..102c79f
 +  bool can_p2p_ = false;
 +  PeerMode mode_ = PeerMode::emulate;
 +  bool timing_enabled_ = false;
++  bool poisoned_ = false;
 +  std::size_t chunk_bytes_ = k_default_chunk_bytes;
 +
 +  // Classic P2P / host_bounce staging buffers
@@ -4682,7 +4860,7 @@ index 4af131d..006a3e7 100644
                               " (must be a power of 4 >= 4 dividing cols)");
    return static_cast<int>(gs_u64);
 diff --git a/native/src/models/h3/dit.cpp b/native/src/models/h3/dit.cpp
-index 40c573f..a871bf0 100644
+index 40c573f..95b4f46 100644
 --- a/native/src/models/h3/dit.cpp
 +++ b/native/src/models/h3/dit.cpp
 @@ -1,5 +1,6 @@
@@ -4933,7 +5111,7 @@ index 40c573f..a871bf0 100644
    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
  }
  
-@@ -445,9 +494,514 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -445,9 +494,525 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                      const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
                      LiteCaPass* liteca = nullptr);
  
@@ -5276,6 +5454,17 @@ index 40c573f..a871bf0 100644
 +      const int max_safe = std::min({cap0, cap1, comm_cap});
 +      int desired = (overlap_rows_env > 0) ? std::min(overlap_rows_env, max_safe) : max_safe;
 +      desired &= ~127;  // Align to 128-row INT8 MMA M-tile boundary
++      static bool logged_overlap_clamp = false;
++      if (!logged_overlap_clamp && overlap_rows_env > 0 && overlap_rows_env > max_safe) {
++        logged_overlap_clamp = true;
++        const int need_chunk_mb = static_cast<int>(
++            div_up(std::size_t(overlap_rows_env) * hidden * sizeof(__nv_bfloat16), std::size_t(1) << 20));
++        log("[tela:tp]",
++            std::format("TELA_TP_OVERLAP_ROWS={} clamped to {} (max_safe={}, comm_cap={} from --tp-chunk-mb {}; "
++                        "pass --tp-chunk-mb {} to allow {} rows)",
++                        overlap_rows_env, desired, max_safe, comm_cap, rt.comm->chunk_bytes() >> 20, need_chunk_mb,
++                        overlap_rows_env));
++      }
 +      if (desired >= 256 && desired < prep0.n &&
 +          div_up(prep0.n, desired) <= PeerChannel::k_max_overlap_chunks) {
 +        constexpr int stride = 6 * hidden;
@@ -5448,7 +5637,7 @@ index 40c573f..a871bf0 100644
    const Weights& w = model.weights;
    const Buffers& b = model.buffers;
    const layout::Layout& layout = *view.layout;
-@@ -468,6 +1022,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -468,6 +1033,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
      ring->prefetch();
    }
    gpu::PaceWindow pace_window;
@@ -5460,7 +5649,7 @@ index 40c573f..a871bf0 100644
    for (int block = 0; block < block_count; ++block) {
      const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
      const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-@@ -486,7 +1045,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -486,7 +1056,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        const int p_base = (block - model.resident_blocks) * 4;
        run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
      } else {
@@ -5472,7 +5661,7 @@ index 40c573f..a871bf0 100644
        Block local =
            rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
        if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
-@@ -505,6 +1067,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -505,6 +1078,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
      }
    }
@@ -5516,7 +5705,7 @@ index 40c573f..a871bf0 100644
  }
  
  void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
-@@ -613,7 +1212,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -613,7 +1223,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const linear::Format format = precision.weights;
    const linear::Path lin_path = precision.linear;
    const bool fused_quant = linear::is_quantized(format);
@@ -5529,7 +5718,7 @@ index 40c573f..a871bf0 100644
  
    DitScratchBytes out;
    out.needs_full_y = !fuse_gate;
-@@ -624,7 +1227,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -624,7 +1238,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
    out.swiglu_quant = attention.swiglu_quant;
  
@@ -5538,7 +5727,7 @@ index 40c573f..a871bf0 100644
    const bool unaliased = out.head_groups > 1;
    if (out.qkv_chunk > 0) {
      out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
-@@ -632,9 +1235,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -632,9 +1246,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
        out.attn_ws =
            std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, g_heads, unaliased));
    } else {
@@ -5550,7 +5739,7 @@ index 40c573f..a871bf0 100644
    }
    out.attn_ws = round_up(out.attn_ws, std::size_t(256));
  
-@@ -648,14 +1251,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -648,14 +1262,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const nn::AdaNorm ada{.weight = &k_dummy_bf16, .eps = eps, .shift = &k_dummy_f32, .scale = &k_dummy_f32,
                          .stride = 6 * hidden, .ranges = &k_dummy_range, .count = 1};
    const nn::Tensor<__nv_bfloat16> h_text{nullptr, text, hidden}, attn_text{nullptr, text, k_inner};
@@ -5567,7 +5756,7 @@ index 40c573f..a871bf0 100644
      const std::size_t ref_attn_ws = round_up(attn::workspace_bytes(precision.dense, text, heads), std::size_t(256));
      scoped(ref_ac, [&] {
        make_linear(sized_weight(w.condition, hidden, text_dim), linear::Format::bf16, lin_path, w.condition_branch)
-@@ -694,29 +1297,29 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -694,29 +1308,29 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
      const linear::Path blk_path = path_for(blk_fmt, lin_path);
      scoped(ac, [&] {
        const nn::Linear qkv_lin =
@@ -5602,7 +5791,7 @@ index 40c573f..a871bf0 100644
                                   blk_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
      auto measure_mlp = [&](const nn::MlpHooks& hooks) {
        scoped(mc, [&] {
-@@ -978,6 +1581,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -978,6 +1592,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    Buffers& b = model.buffers;
    const Weights& w = model.weights;
    const gpu::Precision& precision = model.profile.precision;
@@ -5610,7 +5799,7 @@ index 40c573f..a871bf0 100644
    const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
    const int n = rows.active_rows;
    const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
-@@ -1020,7 +1624,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1020,7 +1635,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    }
  
    constexpr int stride = 6 * hidden;
@@ -5622,7 +5811,7 @@ index 40c573f..a871bf0 100644
    const float* table = b.adaln;
    const linear::Format blk_fmt = block.format;
    const linear::Path blk_path = path_for(blk_fmt, precision.linear);
-@@ -1078,6 +1685,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1078,6 +1696,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
      const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                      .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
      perf::Range nvtx_lin("linear");
@@ -5630,7 +5819,7 @@ index 40c573f..a871bf0 100644
      nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
      else {
-@@ -1106,6 +1714,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1106,6 +1725,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                   .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
      perf::Range nvtx_lin("linear");
@@ -5638,7 +5827,7 @@ index 40c573f..a871bf0 100644
      nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) {
        mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
-@@ -1114,6 +1723,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1114,6 +1734,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
        if (liteca != nullptr && liteca->cache->is_module_active(2 * at.block + 1)) {
          liteca_gate_add_accum(*liteca, 2 * at.block + 1, mlp_gate, b.y, stream);
        } else {
@@ -5646,7 +5835,7 @@ index 40c573f..a871bf0 100644
          nn::add_gated(mc, mlp_gate, y_t);
        }
      }
-@@ -1282,4 +1892,396 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
+@@ -1282,4 +1903,396 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
    capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);
  }
  
@@ -6537,7 +6726,7 @@ index 0957107..187dae4 100644
    if (skip_block_mask != 0) return {false, k_off_slg};
    if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
 diff --git a/native/src/models/h3/dit_sampler.cpp b/native/src/models/h3/dit_sampler.cpp
-index 6ee6e33..642a972 100644
+index 6ee6e33..645dce1 100644
 --- a/native/src/models/h3/dit_sampler.cpp
 +++ b/native/src/models/h3/dit_sampler.cpp
 @@ -15,6 +15,7 @@
@@ -6698,7 +6887,7 @@ index 6ee6e33..642a972 100644
    if (has_cfg) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
  
    const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
-@@ -1538,6 +1577,37 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
+@@ -1538,6 +1577,49 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
    DwdCapture dwd_capture{};
    run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
                     stream);
@@ -6719,12 +6908,24 @@ index 6ee6e33..642a972 100644
 +      const double comm_pct = dit_ms > 0.0 ? (100.0 * st.comm_ms / dit_ms) : 0.0;
 +      const double eff_uni_gbps =
 +          st.comm_ms > 0.0 ? (double(st.allreduce_bytes + st.broadcast_bytes) / 1e9) / (st.comm_ms / 1e3) : 0.0;
-+      log("[tela:tp]",
-+          std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
-+                      "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rank0_mib={:.1f} rank1_mib={:.1f}",
-+                      peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
-+                      result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allreduce_count,
-+                      st.broadcast_count, eff_uni_gbps, rank0_mib, rank1_mib));
++      if (st.overlapped_ar_count > 0) {
++        log("[tela:tp]",
++            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} "
++                        "exposed_comm_ms={:.1f} ({:.1f}%) dma_span_g0=(d2h={:.1f}ms,h2d={:.1f}ms) "
++                        "allreduces={} overlapped_ar={} bcasts={} eff_exposed_bw={:.2f}GB/s "
++                        "rank0_mib={:.1f} rank1_mib={:.1f}",
++                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
++                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.d2h_ms, st.h2d_ms,
++                        st.allreduce_count, st.overlapped_ar_count, st.broadcast_count, eff_uni_gbps, rank0_mib,
++                        rank1_mib));
++      } else {
++        log("[tela:tp]",
++            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
++                        "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rank0_mib={:.1f} rank1_mib={:.1f}",
++                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
++                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allreduce_count,
++                        st.broadcast_count, eff_uni_gbps, rank0_mib, rank1_mib));
++      }
 +    } else {
 +      log("[tela:tp]",
 +          std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms=N/A comm_ms=N/A "

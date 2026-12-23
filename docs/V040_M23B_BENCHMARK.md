@@ -102,7 +102,37 @@ Both groups ran with identical block residency (`resident=37/50` on rank 0, `38/
 
 ---
 
-## 4. Caveats & Next Steps
+## 4. Post-Review Hardening (P1/P2 Fixes & Per-Iteration Stress Suite)
+
+Following independent code audit and stress review, three hardening fixes were landed on `feat/v0.4.0-perf`:
+
+1. **P1 — Full Stream Drain & Fail-Closed Poisoning on Mid-Flight Abort (`peer_comm.{h,cu}`)**:
+   - `abort_overlapped_ar_gate()` and the incomplete-chunk path in `finish_overlapped_ar_gate()` now drain all six transfer/gate streams (`d2h0_/h2d0_/gate0_` on `dev0_`, `d2h1_/h2d1_/gate1_` on `dev1_`) via `cudaStreamSynchronize`.
+   - If any stream drain returns a CUDA error, the channel sets `poisoned_ = true` and every subsequent `PeerChannel` entry point (`allreduce_bf16`, `allreduce_bf16_gate`, `begin_overlapped_ar_gate`, `notify_fc2_chunk_ready`, `finish_overlapped_ar_gate`, `broadcast_0_to_1`) fails closed with `std::runtime_error`.
+2. **P2 — Exposed-Wait Bandwidth Telemetry Separation (`dit_sampler.cpp`, `peer_comm.h`)**:
+   - Added `PeerStats::overlapped_ar_count`. When overlapped AR#2 ran, `[tela:tp]` reports `exposed_comm_ms=...`, `dma_span_g0=(d2h=...,h2d=...)`, `overlapped_ar=...`, and `eff_exposed_bw=...GB/s` instead of bare `comm_ms` / `eff_bw`, preventing exposed tail bandwidth from being misread as raw PCIe hardware throughput.
+3. **P2 — `TELA_TP_OVERLAP_ROWS` Clamp Notice (`dit.cpp`)**:
+   - When `TELA_TP_OVERLAP_ROWS` exceeds `max_safe` (for example requesting `3072` rows under default `--tp-chunk-mb 16`, where `comm_cap=1560`), logs a one-time `[tela:tp]` notice reporting the clamped row count and exact `--tp-chunk-mb` needed (e.g. `--tp-chunk-mb 32` for `3072` rows).
+4. **Upgraded Per-Iteration Bit-Exact Stress & Abort-Recovery Suite (`p2p_bench.cu`)**:
+   - Merged alternating-sign (`+y` / `-y`), per-iteration buffer reset + `0x5A`/`0xA5` poisoning + GPU bit-exactness verification (`check_fc2_bits_kernel`) plus mid-flight `abort_overlapped_ar_gate()` and incomplete-`finish` stream-drain recovery checks directly into `p2p-bench --test-fc2-overlap`:
+     - `1001×5376`, `ov_rows=64`, `chunk_mb=1`, `iters=400` (`seq/thr × row_mod/ranges_gap`): **`stress_fail=(0,0)/400` (3,200/3,200 rank checks PASS)**, **`abort_recover=PASS` (4/4)**, `rc=0`.
+     - `17371×5376`, `ov_rows=3072`, `chunk_mb=32`, `iters=10` (4 cases): **`stress_fail=(0,0)/10`**, **`abort_recover=PASS` (4/4)**, `rc=0`.
+     - `20000×5376`, `ov_rows=1536`, `chunk_mb=16`, `iters=10` (4 cases): **`stress_fail=(0,0)/10`**, **`abort_recover=PASS` (4/4)**, `rc=0`.
+
+---
+
+## 5. Caveats & Physical Dual-GPU Validation Matrix
 
 - **Single-GPU Emulation Only (So Far)**: All H3 numbers in Section 3 were measured on a single RTX 2080 Ti using `--tp-emulate 2` (where both ranks share one GPU's SMs and one PCIe Gen3 x16 link). True physical dual-GPU speedup (e.g., Kaggle `2× Tesla T4` or Windows dual-GPU) must be measured directly before flipping `TELA_TP_FC2_OVERLAP` from `off` to `auto`.
-- **Next Validation**: Run the 3-way A/B/C ablation (`A` unfused, `B` M2.3-A, `C` M2.3-B, plus `TELA_TP_OVERLAP_ROWS` sweep `1024/1536/3072`) on physical `2× Tesla T4` (`1184×672, 73f, 8 steps, :branch LoRA`).
+- **Recommended Kaggle `2× Tesla T4` Matrix** (`1184×672, 73f, 8 steps, :branch LoRA`, fixed seed / `--qkv-chunk off`, Profiler OFF wall-clock first + Profiler ON diagnostic pass):
+
+| Group | `TELA_TP_AR_GATE_FUSE` | `TELA_TP_FC2_OVERLAP` | `TELA_TP_OVERLAP_ROWS` | `--tp-chunk-mb` |
+| :---: | :---: | :---: | ---: | ---: |
+| **A** | `off` | `off` | default | `16` |
+| **B** | `on` | `off` | default | `16` |
+| **C** | `on` | `on` | `1536` | `16` |
+| **D** | `on` | `off` | default | `32` |
+| **E** | `on` | `on` | `1024` | `32` |
+| **F** | `on` | `on` | `1536` | `32` |
+| **G** | `on` | `on` | `3072` | `32` |
+
