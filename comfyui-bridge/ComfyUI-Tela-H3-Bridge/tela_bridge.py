@@ -75,18 +75,28 @@ class TelaClient:
         self.base_path = parsed.path.rstrip("/")
         self.timeout_s = float(timeout_s)
         self.auto_free_vram = bool(auto_free_vram)
+        self._last_auto_free_vram = bool(auto_free_vram)
         self.is_resident = True
         self.gpu_indices: set[int] = {0}
         self.is_split_isolated: bool = False
         self._lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
 
-    def _get_conn(self) -> http.client.HTTPConnection:
+    def _get_conn(self, timeout_s: float | None = None) -> http.client.HTTPConnection:
+        eff_timeout = float(self.timeout_s if timeout_s is None else timeout_s)
         if self._conn is None:
             if self.scheme == "https":
-                self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout_s)
+                self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=eff_timeout)
             else:
-                self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+                self._conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
+        else:
+            self._conn.timeout = eff_timeout
+            sock = getattr(self._conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.settimeout(eff_timeout)
+                except Exception:
+                    pass
         return self._conn
 
     def _reset_conn(self) -> None:
@@ -103,6 +113,7 @@ class TelaClient:
         path: str,
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
+        timeout_s: float | None = None,
     ) -> tuple[int, bytes]:
         full_path = f"{self.base_path}{path}"
         hdrs = {"Connection": "keep-alive"}
@@ -110,7 +121,7 @@ class TelaClient:
             hdrs.update(headers)
         last_err: Exception | None = None
         for attempt in range(2):
-            conn = self._get_conn()
+            conn = self._get_conn(timeout_s=timeout_s)
             try:
                 conn.request(method, full_path, body=body, headers=hdrs)
                 resp = conn.getresponse()
@@ -123,17 +134,17 @@ class TelaClient:
                     continue
         raise RuntimeError(f"tela serve ({self.base_url}{path}) connection failed: {last_err}") from last_err
 
-    def health(self) -> dict[str, Any]:
+    def health(self, timeout_s: float | None = None) -> dict[str, Any]:
         with self._lock:
-            status, data = self._request("GET", "/health")
+            status, data = self._request("GET", "/health", timeout_s=timeout_s)
         if status != 200:
             raise RuntimeError(f"tela serve /health returned HTTP {status}: {data[:256]!r}")
         return json.loads(data.decode("utf-8"))
 
-    def free_vram(self) -> bool:
+    def free_vram(self, timeout_s: float | None = None) -> bool:
         with self._lock:
             try:
-                status, data = self._request("POST", "/free", body=b"")
+                status, data = self._request("POST", "/free", body=b"", timeout_s=timeout_s)
             except Exception as exc:
                 logger.warning("[TelaBridge] POST /free to %s failed: %s", self.base_url, exc)
                 return False
@@ -153,13 +164,16 @@ class TelaClient:
             logger.warning("[TelaBridge] POST /free returned HTTP %d: %s", status, data[:256])
             return False
 
-    def eval_step(self, req_bytes: bytes) -> bytes:
+    def eval_step(self, req_bytes: bytes, timeout_s: float | None = None, auto_free_vram: bool | None = None) -> bytes:
         with self._lock:
+            if auto_free_vram is not None:
+                self._last_auto_free_vram = bool(auto_free_vram)
             status, data = self._request(
                 "POST",
                 "/v1/h3/eval",
                 body=req_bytes,
                 headers={"Content-Type": "application/octet-stream"},
+                timeout_s=timeout_s,
             )
             if status != 200:
                 msg = data.decode("utf-8", errors="replace")[:512]
@@ -173,15 +187,14 @@ def _register_client(client: TelaClient) -> Any:
 
     Shared per-URL state: HTTP keep-alive connection, `is_resident`, `free_vram()`, `eval_step()`.
     Per-loader isolated state: `is_split_isolated`, `timeout_s`, `auto_free_vram`, `gpu_indices`
-    (so concurrent/cached workflows targeting the same URL never overwrite each other's isolation policy).
+    (so concurrent/cached workflows targeting the same URL never overwrite each other's isolation/timeout policy).
     """
     with _ACTIVE_CLIENTS_LOCK:
         shared = _ACTIVE_CLIENTS.get(client.base_url)
         if shared is None:
             shared = client
+            shared._last_auto_free_vram = bool(getattr(client, "auto_free_vram", True))
             _ACTIVE_CLIENTS[client.base_url] = shared
-        elif getattr(client, "auto_free_vram", True):
-            shared.auto_free_vram = True
     _install_free_memory_hook()
 
     class _PerLoaderTelaClient:
@@ -214,19 +227,26 @@ def _register_client(client: TelaClient) -> Any:
             self._shared.gpu_indices = vals
 
         def health(self) -> dict[str, Any]:
-            return self._shared.health()
+            try:
+                return self._shared.health(timeout_s=self.timeout_s)
+            except TypeError:
+                return self._shared.health()
 
         def free_vram(self) -> bool:
-            return self._shared.free_vram()
+            try:
+                return self._shared.free_vram(timeout_s=self.timeout_s)
+            except TypeError:
+                return self._shared.free_vram()
 
         def eval_step(self, req_bytes: bytes) -> bytes:
-            old_timeout = getattr(self._shared, "timeout_s", None)
             try:
-                self._shared.timeout_s = self.timeout_s
+                return self._shared.eval_step(
+                    req_bytes,
+                    timeout_s=self.timeout_s,
+                    auto_free_vram=self.auto_free_vram,
+                )
+            except TypeError:
                 return self._shared.eval_step(req_bytes)
-            finally:
-                if old_timeout is not None:
-                    self._shared.timeout_s = old_timeout
 
     return _PerLoaderTelaClient(
         shared,
@@ -280,7 +300,7 @@ def _install_free_memory_hook() -> None:
                     with _ACTIVE_CLIENTS_LOCK:
                         clients = list(_ACTIVE_CLIENTS.values())
                     for cli in clients:
-                        if cli.auto_free_vram and cli.is_resident and (req_idx in cli.gpu_indices):
+                        if getattr(cli, "_last_auto_free_vram", cli.auto_free_vram) and cli.is_resident and (req_idx in cli.gpu_indices):
                             cli.free_vram()
                             comfy.model_management.soft_empty_cache()
                             try:
@@ -1758,10 +1778,16 @@ class TelaH3RemoteModelLoader:
         unique_id=None,
     ):
         ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
-        # Include Split/Device binding graph fingerprint so editing downstream TelaH3SplitDeviceBind
-        # (e.g. changing aux_device or rewiring a VAE) invalidates cached Loader isolation state.
-        binder_sig: list[tuple[Any, ...]] = []
-        if isinstance(prompt, dict):
+        tp_norm = str(tp_devices or "auto").strip().lower()
+        split_capable = (tp_norm == "auto") or tp_norm.startswith("split")
+        # ComfyUI's execution.py evaluates IS_CHANGED with an empty hidden `prompt={}` (dynprompt=None),
+        # so downstream Split binder rewiring (e.g. bypassing an Audio VAE or changing aux_device) is
+        # invisible here. When Split Mode is possible and the full prompt graph is unavailable, return NaN
+        # so ComfyUI re-evaluates this lightweight (~1ms) Loader and its downstream TelaH3SplitDeviceBind
+        # with fresh graph isolation state (non-Split single/TP modes keep full caching).
+        has_prompt_graph = isinstance(prompt, dict) and len(prompt) > 0
+        if has_prompt_graph:
+            binder_sig: list[tuple[Any, ...]] = []
             for nid in sorted(prompt.keys(), key=str):
                 node = prompt.get(nid)
                 if not isinstance(node, dict):
@@ -1781,9 +1807,13 @@ class TelaH3RemoteModelLoader:
         if backend == "auto":
             use_tela = _is_tela_ready(tela_url, timeout_s=0.6) or _can_auto_launch_tela(tela_url, auto_launch)
             if use_tela:
+                if split_capable and not has_prompt_graph:
+                    return float("nan")
                 return (backend, tela_url, True, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig)
             return (backend, tela_url, False, auto_launch, sigma_shift_video, sigma_shift_audio)
         if backend == "tela":
+            if split_capable and not has_prompt_graph:
+                return float("nan")
             return (backend, tela_url, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig)
         return (backend, sigma_shift_video, sigma_shift_audio)
 
