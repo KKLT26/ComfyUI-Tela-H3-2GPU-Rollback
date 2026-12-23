@@ -11,7 +11,7 @@
    - `PeerChannel` (`peer_comm.{h,cu}`) now tracks `allreduce_ms` (compute-stream wait excluding Broadcast), `bcast_ms` (initial Broadcast only), and actual `d2h_ms` / `h2d_ms` DMA stream times on GPU 0 (`d2h0_` / `h2d0_`) for `host_exchange` and `host_pipeline`.
    - When `--tp-timing off`, Layer 4 explicitly prints `PeerChannel DMA : N/A (--tp-timing off; overlap ratio not computed)` instead of fabricating `0.0%`.
    - Verified on `--tp-emulate 2` (`host_exchange`, `rows=17,371, heads=28`):
-     - `--tp-timing on`: `AR Exposed (s0) = 3,604.59 ms` vs `PeerChannel AR = 3,603.84 ms` (`0.75 ms` delta), `Bcast = 43.56 ms` cleanly separated, `DMA Streams (g0): D2H=3,329.94 ms | H2D=3,581.11 ms | Duplex Overlap=47.8%`, **0 errors / 0 overflows**.
+     - `--tp-timing on`: `AR Exposed (s0) = 3,604.59 ms` vs `PeerChannel AR = 3,603.84 ms` (`0.75 ms` delta), `Bcast = 43.56 ms` cleanly separated, `DMA Spans (g0): D2H=3,329.94 ms | H2D=3,581.11 ms` *(note: stream spans include inter-stream sync/reuse waits and do not represent pure PCIe duplex efficiency)*, **0 errors / 0 overflows**.
      - `--tp-timing off`: `GPU 0 Compute = 7,249.12 ms | GPU 1 Compute = 6,985.75 ms`, `GPU 0 Step Strm = 11,072.36 ms | GPU 1 Step = 11,073.97 ms` (`1.6 ms` delta), `PeerChannel DMA : N/A`.
      - *(Note: single-GPU `--tp-emulate 2` confirms event-context isolation and zero-error telemetry; physical dual-GPU validation will follow in M2.3.)*
 3. **P1-2 Fixed — Simultaneous Dual-Rank `step_end` Stamping**:
@@ -67,7 +67,8 @@ Workload: `1184×672, 129 frames (5.9 s), 8 steps, --spark on, --audio generate,
 **Key Attribution Takeaways**:
 - **Pure SM75 Spark `16k` (`A -> B`)**: **-7.1 s DiT (-4.1%)** (matches profiled Spark Exact Sparse reduction).
 - **Pure SM75 GEMM `v2_auto` (`A -> C`)**: **-15.0 s DiT (-8.7%)** + **-1.0 s native Tela Video VAE** (note: workflows where ComfyUI decodes VAE will realize the DiT speedup directly, not the native Tela VAE delta).
-- **Combined Default (`D` / `D-prof`)**: **153.8 s – 156.7 s DiT (-16.7 s to -19.6 s / -9.6% to -11.3%)**, **182.5 s – 185.3 s total (-18.3 s to -21.1 s)**, with **both decoded video frames (`PSNR = inf dB`) and decoded audio PCM (`376,000` float32 samples, `max_abs = 0`, `bit_exact = True`) 100% identical** across every group. *(Latent tensors were not dumped separately, though bit-exact decoded video + audio from identical VAE weights confirms bit-exact DiT output in this test; alternating multi-round runs and physical 2× T4 runs remain recommended before stable release.)*
+- **Combined Default (`D`, Profiler OFF)**: **156.7 s DiT (-16.7 s / -9.6%)**, **185.3 s total (-18.3 s / -9.0%)** (headline figures use the fair Profiler-OFF `A vs D` comparison; `D-prof` ran `153.8 s / 182.5 s`, reflecting `~2.9 s` run-to-run GPU boost variance and interaction between `A->B (-7.1 s)` + `A->C (-15.0 s)` vs combined `A->D (-16.7 s)`).
+- **Verified Output Parity**: Across all groups (`B`, `C`, `D`, `D-prof` vs `A`), decoded video frames (`129` frames, `ffmpeg PSNR = inf dB`) and decoded audio PCM (`376,000` float32 samples, `max_abs = 0`, `rmse = 0`, `bit_exact = True`) were identical in this test. Raw DiT latent tensors were not dumped separately, so decoded A/V parity does not by itself prove bit-identical intermediate latents; direct latent checks and alternating multi-round / physical 2× T4 runs remain recommended before stable release.
 
 ### 2.3 Final Operator Breakdown (`D-prof`, Pristine Upstream `dense.cu`, 8-Step Sum)
 
