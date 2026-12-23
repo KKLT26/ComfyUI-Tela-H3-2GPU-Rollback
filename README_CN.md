@@ -49,7 +49,8 @@ tela serve --tp-devices 0,1 --preload-codecs off
 ## 技术规格
 
 ### 张量并行引擎（`tela-patch/`）
-- **零 NCCL 通信层（`PeerChannel`）**：支持 Windows / Linux 双平台（`native/src/kernels/common/peer_comm.{h,cu}`），自动探测直连 CUDA P2P（NVLink / PCIe P2P），执行 256B P2P 往返探针校验；若任一步失败或指定 `--tp-host-bounce on` / `TELA_TP_HOST_BOUNCE=1`，则平滑回退至锁页主机内存中转（Pinned Host Bounce），不会直接抛 CUDA 错误中断。
+- **零 NCCL 通信层（`PeerChannel`）**：支持 Windows / Linux 双平台（`native/src/kernels/common/peer_comm.{h,cu}`），自动探测直连 CUDA P2P（NVLink / PCIe P2P），执行 256B P2P 往返探针校验；无 P2P 拓扑下提供三种锁页主机中转路径：`host_bounce`（经典 4 跳保底默认）、`host_pipeline`（RS+AG 分块流水线）与 **`host_exchange`（2 跳完整交换 + 独立 D2H/H2D 全双工分块流水线，更省锁页缓冲，RTX 2080 Ti 单卡模拟 A/B 实测比 `host_bounce` 提速 `1.46×`）**，均通过 `--tp-transport` / `TELA_TP_TRANSPORT` 与 `--tp-chunk-mb` / `TELA_TP_CHUNK_MB` 切换。
+- **双卡硬件诊断工具（`p2p-bench.exe --diag --markdown`）**：零新增 DLL 依赖动态调用 NVML，自动读取系统/WDDM/驱动、两张卡真实 PCIe 代际与通道宽度、P2P 探测、多尺寸（`32–205 MiB`）与三种主机中转 A/B 扫测，并输出一键可复制的 Markdown 诊断报告。
 - **长时间运行稳定性（v0.1.1+）**：`PeerChannel` 生产默认关闭 CUDA Event 通信计时（`--tp-timing off`；开启时在每次 `evaluate_step()` 自动结算并设上限），双卡线程同步采用异常安全 `run_with_peer`（主卡异常时必等待副卡线程收束），避免长会话 Event 累积或悬空引用。
 - **权重与计算切分**：双卡切分注意力头（`56 -> 28`）与 FFN 隐藏维（`14336 -> 7168`），单卡 DiT 权重占用由约 `21 GB` 降至约 `10.5 GB`，在 `2× 16 GB–24 GB` 设备上实现 `50/50` 全层常驻。
 - **双卡 `:branch` LoRA 并行**：支持跨卡 BF16 LoRA 分支计算（`dit_branch.cpp`），同时兼容 `:fold`。
@@ -58,7 +59,7 @@ tela serve --tp-devices 0,1 --preload-codecs off
 
 ### ComfyUI 桥接与 17 帧潜空间回退插件（`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`）
 - **惰性后端调度（`TelaH3RemoteModelLoader`）**：支持 `auto` / `tela` / `native` 切换。在默认 `auto` 模式下，只要本地服务在线或已放置 `bin/tela.exe`（且通过 Windows CUDA 13 / VC++ 运行库预检，`auto_launch=True`），即通过 ComfyUI Lazy Input 跳过上游 PyTorch UNet 分配（`0 VRAM`），自动解析上游 `UNETLoader` 与启用中的 `LoraLoaderModelOnly`，无窗口托管后台 `bin/tela.exe` 子进程，推理前自动清理 ComfyUI `comfy-aimdo` 显存缓冲，并在推理间隔调用 `/free` 释放显存；未放置 `tela.exe` 或缺少 `cublasLt64_13.dll` 时零报错自动回退至原生 `spark-attn` 链路（并给出明确提示）。
-- **异构显卡防护与真实 TP 遥测（v0.1.1+）**：`tp_devices = auto` 自动校验两张卡的 SM 架构、显存与 SM 数量比例，检测到异构混插（如 4090 + 3060）自动回退单卡并提示（仍保留手动 `0,1` 强制开启），自动双卡启动失败时自动重试单卡；每步日志与 `active_backend` 输出真实 `TP=2(p2p/host_bounce,gpu=0,1)` 状态，复用外部单卡服务与节点配置不一致时主动告警。
+- **同构双卡 TP + 异构双卡分工（Split Mode）与真实遥测**：`tp_devices = auto` 自动校验两张卡的 SM 架构、显存与 SM 数量比例——同构双卡自动开启 2-GPU TP（`0,1`），异构混插（如 `4090 + 3060 12G`、`5090 + 3090`、`3090 + 2080 Ti`、甚至 `4090 + 1080 Ti`）自动切入 **Split Mode（主卡常驻 Tela DiT，副卡承担 Qwen3-VL 文本编码与视频/音频 VAE）**。配合新增节点 `TelaH3SplitDeviceBind`（遵循 ComfyUI 官方 `deepclone_multigpu` + `register_load_device` 规范，单卡环境自动无损透传）与按 GPU 隔离的显存钩子，实现主卡 50/50 热驻留不反复 `/free`、副卡编解码不被驱逐（仍保留 latent/条件经本机 HTTP 的轻量传输）。每步日志与 `active_backend` 实时显示 `TP=2(...)` 或 `SPLIT(dit=GPU0,aux=GPU1,hot)` 状态。
 - **全量潜空间归档（`MiniMaxH3Archive17F`）**：将单段与多段合并输出的视频、音频及 SelfLift 潜空间持久化至 `ComfyUI/user/h3_full_latents/`（`h3_multi_seg_v1`）。
 - **17 帧潜空间回退（`MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`）**：
   - 按 `17 × k` 帧边界直接裁切归档潜空间，跳过 VAE 二次编码，直接注入 `MiniMaxH3TimelinePlanner`（`Segment Plan`）。

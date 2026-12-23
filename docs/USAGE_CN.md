@@ -27,10 +27,18 @@
 | `backend` | `auto` / `tela` / `native` | `auto`（默认）：本地服务在线或已放置 `bin/tela.exe`（且 `auto_launch=True`）时自动拉起 Tela 并跳过上游 PyTorch UNet 分配；未放置 `tela.exe` 时零报错自动回退原生链路（`spark-attn`，需 ComfyUI `v0.49.0+` 与 `comfy-kitchen 0.2.44+`；旧版可切 `sol-attn` 或旁路该节点）。`tela` 强制走 Tela；`native` 强制走原生并停掉托管进程。 |
 | `tela_url` | `http://127.0.0.1:8765` | `tela serve` 服务地址。 |
 | `auto_launch` | `True` | `backend` 为 `auto` 或 `tela` 且指向本机地址时，自动在后台无窗口托管 `bin/tela.exe` 生命周期。 |
-| `tp_devices` | `auto` / `0,1` / `0` / `emulate2` | GPU 设备拓扑；`auto` 在检测到两张**同架构且显存/SM 数均衡**的显卡时自动启用 `0,1`（检测到异构混插如 4090+3060 自动回退单卡 `0` 并提示；双卡启动失败自动重试单卡）。如需强制指定或排查 WDDM P2P，可手动选 `0,1` 或设置 `TELA_TP_HOST_BOUNCE=1`。 |
+| `tp_devices` | `auto` / `0,1` / `split (auto)` / `split (dit=0, aux=1)` / `split (dit=1, aux=0)` / `0` / `1` / `emulate2` | GPU 工作模式：`auto` 在同构双卡下启用 2-GPU TP（`0,1`），在异构双卡（如 `4090 + 3060`、`5090 + 3090`、`3090 + 2080 Ti`）下自动切入 **Split Mode（主卡常驻 Tela DiT，副卡跑 Qwen3-VL / VAE）**，单卡下走 GPU 0。也可手动选 `split (...)`、`0,1` 或 `0/1`。非 P2P 双卡可通过环境变量 `TELA_TP_TRANSPORT=host_exchange`、`TELA_TP_CHUNK_MB=8` 切换高速 2 跳完整交换流水线。 |
 | `lora_mode` | `auto` / `branch` / `fold` | 默认 `auto`：双卡 TP 下自动使用 `branch`（BF16 旁路），单卡下自动使用 `fold`（INT8 折叠省显存）；也可手动指定。 |
 | `spark` | `on` / `auto` / `off` | Spark 稀疏注意力开关，默认 `on`（所有底模均启用 Spark，Pass 2 单步提速约 `1.6x–1.8x`）；`auto` 遵循 `tela` 预设（非官方默认底模回退 Dense）；`off` 强制纯 Dense（`mma_int8`）。 |
 | `auto_free_vram` | `True` | 进入 Tela 采样前自动清空 ComfyUI 模型及 `comfy-aimdo` DynamicVRAM cast buffer，采样结束后调用 `POST /free` 释放引擎侧显存。在 `≤ 64 GiB` 内存主机上（且临时盘剩余 `≥ 24 GiB`），插件自动附加 `--ram-budget 4gb --spill-dir <ComfyUI/temp/tela_spill>` 防止与 Qwen3-VL 争抢物理内存；可通过环境变量 `TELA_RAM_BUDGET`（如 `off` / `8gb`）与 `TELA_SPILL_DIR` 覆盖。 |
+
+### `TelaH3SplitDeviceBind`（异构双卡分工 · CLIP & VAE 副卡绑定）
+
+| 参数 / 输出 | 说明 |
+| :--- | :--- |
+| `aux_device` | `auto (split aux)`（默认）：自动把 Qwen3-VL（`clip`）与视频/音频 VAE 绑定到非 DiT 副卡；在单卡电脑上打开含该节点的工作流时自动无损透传、零报错。也可手动选 `gpu:1` / `gpu:0` / `default` / `cpu (clip only)`。 |
+| `clip` / `video_vae` / `audio_vae` | 可选接入原工作流中的 `CLIPLoader` 与两个 `VAELoader` 输出，原样连给下游导演台节点即可；隔离生效后主卡 Tela DiT 保持 50/50 常驻不反复 `/free`，副卡模型亦不被驱逐。 |
+| `backend_info` | 可选连入 `TelaH3RemoteModelLoader` 的 `active_backend`（连上可确保先执行分工决策；不连也能独立自动判定）。 |
 
 ### `MiniMaxH3Archive17F` / `MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`
 

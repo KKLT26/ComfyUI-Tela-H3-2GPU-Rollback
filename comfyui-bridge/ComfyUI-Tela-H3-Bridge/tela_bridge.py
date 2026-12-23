@@ -57,6 +57,22 @@ _WIN_REQUIRED_DLLS = (
     "VCRUNTIME140_1.dll",
 )
 _DLL_WARNED_KEYS: set[tuple[str, tuple[str, ...]]] = set()
+_TELA_SUPPORTED_SM = {(7, 5), (8, 6), (8, 9), (12, 0)}
+_SM_PERF_WEIGHT = {(12, 0): 3.0, (8, 9): 2.2, (8, 6): 1.6, (7, 5): 1.0}
+_ACTIVE_SPLIT_LOCK = threading.Lock()
+_ACTIVE_SPLIT_PLAN: tuple[int, int] | None = None
+
+
+def get_active_split_plan() -> tuple[int, int] | None:
+    """Return active `(dit_gpu, aux_gpu)` Split Mode plan, or None if not in Split Mode."""
+    with _ACTIVE_SPLIT_LOCK:
+        return _ACTIVE_SPLIT_PLAN
+
+
+def _set_active_split_plan(plan: tuple[int, int] | None) -> None:
+    global _ACTIVE_SPLIT_PLAN
+    with _ACTIVE_SPLIT_LOCK:
+        _ACTIVE_SPLIT_PLAN = plan
 
 
 class TelaClient:
@@ -74,6 +90,8 @@ class TelaClient:
         self.timeout_s = float(timeout_s)
         self.auto_free_vram = bool(auto_free_vram)
         self.is_resident = True
+        self.gpu_indices: set[int] = {0}
+        self.is_split_isolated: bool = False
         self._lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
 
@@ -206,6 +224,12 @@ def _install_free_memory_hook() -> None:
             keep_models = {getattr(m, "model", m) for m in (keep_loaded or [])}
             keep_tela = any(isinstance(m, TelaRemoteModelPatcher) for m in keep_models)
             if not keep_tela:
+                req_idx = device.index
+                if req_idx is None:
+                    try:
+                        req_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+                    except Exception:
+                        req_idx = 0
                 try:
                     real_free = torch.cuda.mem_get_info(device)[0]
                 except Exception:
@@ -215,7 +239,7 @@ def _install_free_memory_hook() -> None:
                     with _ACTIVE_CLIENTS_LOCK:
                         clients = list(_ACTIVE_CLIENTS.values())
                     for cli in clients:
-                        if cli.auto_free_vram and cli.is_resident:
+                        if cli.auto_free_vram and cli.is_resident and (req_idx in cli.gpu_indices):
                             cli.free_vram()
                             comfy.model_management.soft_empty_cache()
                             try:
@@ -528,17 +552,17 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             "spark": self._tela_spark,
         }
 
-        if self._tela_client.auto_free_vram and not self._tela_client.is_resident:
-            need_pre_evict = True
-            if torch.cuda.is_available():
-                try:
-                    dev_idx = device.index if (getattr(device, "type", None) == "cuda" and device.index is not None) else torch.cuda.current_device()
-                    free_b, total_b = torch.cuda.mem_get_info(dev_idx)
-                    need_pre_evict = (total_b - free_b) > (2 * (1024 ** 3))
-                except Exception:
-                    need_pre_evict = True
-            if need_pre_evict:
-                _evict_comfy_vram_for_tela(device if getattr(device, "type", None) == "cuda" else None)
+        if self._tela_client.auto_free_vram and not self._tela_client.is_resident and not self._tela_client.is_split_isolated:
+            for tela_dev_idx in sorted(self._tela_client.gpu_indices):
+                need_pre_evict = True
+                if torch.cuda.is_available():
+                    try:
+                        free_b, total_b = torch.cuda.mem_get_info(tela_dev_idx)
+                        need_pre_evict = (total_b - free_b) > (2 * (1024 ** 3))
+                    except Exception:
+                        need_pre_evict = True
+                if need_pre_evict:
+                    _evict_comfy_vram_for_tela(torch.device(f"cuda:{tela_dev_idx}") if torch.cuda.is_available() else None)
 
         t0 = time.perf_counter()
         req_bytes = st_save_bytes(tensors, metadata=metadata)
@@ -650,22 +674,32 @@ class TelaRemoteModelPatcher(comfy.model_patcher.ModelPatcher):
 
     def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
         cli = self._get_client()
-        if cli is not None and cli.auto_free_vram and device_to is not None and getattr(device_to, "type", None) == "cuda":
-            need_evict = not cli.is_resident
-            if not need_evict:
-                try:
-                    need_evict = comfy.model_management.get_free_memory(device_to) < (2 * (1024 ** 3))
-                except Exception:
-                    need_evict = True
-            if need_evict:
-                _evict_comfy_vram_for_tela(device_to, keep_patcher=self)
+        if (
+            cli is not None
+            and cli.auto_free_vram
+            and not cli.is_split_isolated
+            and device_to is not None
+            and getattr(device_to, "type", None) == "cuda"
+        ):
+            dev_idx = device_to.index if device_to.index is not None else (
+                int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+            )
+            if dev_idx in cli.gpu_indices:
+                need_evict = not cli.is_resident
+                if not need_evict:
+                    try:
+                        need_evict = comfy.model_management.get_free_memory(device_to) < (2 * (1024 ** 3))
+                    except Exception:
+                        need_evict = True
+                if need_evict:
+                    _evict_comfy_vram_for_tela(device_to, keep_patcher=self)
         return super().partially_load(device_to, extra_memory, force_patch_weights=force_patch_weights)
 
     def detach(self, unpatch_all=True):
         out = super().detach(unpatch_all=unpatch_all)
         if unpatch_all:
             cli = self._get_client()
-            if cli is not None and cli.auto_free_vram and cli.is_resident:
+            if cli is not None and cli.auto_free_vram and cli.is_resident and not cli.is_split_isolated:
                 cli.free_vram()
         return out
 
@@ -831,13 +865,65 @@ def _build_tela_child_env(exe_path: Path) -> dict[str, str]:
     return env
 
 
-def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
-    """Resolve effective TP device string and expected tp_world without allocating a CUDA context on GPU 1.
+def _select_split_plan(log: bool = True) -> tuple[int, int] | None:
+    """Choose `(dit_gpu, aux_gpu)` for Heterogeneous Split Mode without touching secondary GPU contexts.
 
-    Under `tp_devices == 'auto'`, 2-GPU TP is enabled only when GPU 0 and GPU 1 share the same
-    CUDA SM architecture and have balanced VRAM (>= 10 GiB, ratio >= 0.70) and SM counts
-    (ratio >= 0.65). Heterogeneous pairs fall back safely to single-GPU `'0'` while explicit
-    `'0,1'` remains allowed with a warning.
+    Prefers a Tela-supported GPU (`sm_75/86/89/120`) with >= 20 GiB VRAM and highest compute score
+    for `dit_gpu`, and assigns the best remaining GPU as `aux_gpu` (Qwen3-VL + Video/Audio VAEs).
+    """
+    if not torch.cuda.is_available():
+        return None
+    try:
+        gpu_count = int(torch.cuda.device_count())
+    except Exception:
+        return None
+    if gpu_count < 2:
+        return None
+
+    infos: list[tuple[int, str, tuple[int, int], float, int]] = []
+    for idx in range(gpu_count):
+        try:
+            p = torch.cuda.get_device_properties(idx)
+            cc = (int(p.major), int(p.minor))
+            vram = float(getattr(p, "total_memory", 0) or 0) / (1024.0 ** 3)
+            sms = int(getattr(p, "multi_processor_count", 0) or 0)
+            infos.append((idx, str(p.name), cc, vram, sms))
+        except Exception as exc:
+            if log:
+                logger.warning("[TelaBridge] Split planner failed to query GPU %d: %s", idx, exc)
+            return None
+
+    def _dit_score(item: tuple[int, str, tuple[int, int], float, int]):
+        idx, _name, cc, vram, sms = item
+        supported = 1 if cc in _TELA_SUPPORTED_SM else 0
+        weight = _SM_PERF_WEIGHT.get(cc, 0.8)
+        return (supported, 1 if vram >= 20.0 else 0, 1 if vram >= 14.0 else 0, sms * weight, vram, -idx)
+
+    ranked = sorted(infos, key=_dit_score, reverse=True)
+    dit_item = ranked[0]
+    if dit_item[2] not in _TELA_SUPPORTED_SM:
+        if log:
+            logger.warning("[TelaBridge] Split Mode: no Tela-supported GPU found among %d devices.", gpu_count)
+        return None
+    aux_item = ranked[1]
+    if log:
+        logger.info(
+            "[TelaBridge] Split Mode plan: DiT -> GPU%d (%s, sm_%d%d, %.1f GiB) | Aux (Qwen3-VL/VAE) -> GPU%d (%s, sm_%d%d, %.1f GiB)",
+            dit_item[0], dit_item[1], dit_item[2][0], dit_item[2][1], dit_item[3],
+            aux_item[0], aux_item[1], aux_item[2][0], aux_item[2][1], aux_item[3],
+        )
+    return (dit_item[0], aux_item[0])
+
+
+def _resolve_tp_topology_detail(tp_devices: str, log: bool = True) -> tuple[str, int, tuple[int, int] | None]:
+    """Resolve `(resolved_tp, expected_tp_world, split_plan)` without allocating a CUDA context on GPU 1.
+
+    - Under `tp_devices == 'auto'`:
+      * 1 GPU -> single GPU `'0'`
+      * 2 homogeneous Tela-compatible GPUs (same SM, VRAM >= 10 GiB & ratio >= 0.70, SM ratio >= 0.65) -> 2-GPU TP `'0,1'`
+      * 2 heterogeneous GPUs -> Heterogeneous Split Mode `(dit_gpu, aux_gpu)` if a Tela-compatible GPU exists, else `'0'`
+    - Under explicit `split (auto)` / `split (dit=0, aux=1)` / `split (dit=1, aux=0)`:
+      * Uses dedicated `dit_gpu` for Tela DiT and `aux_gpu` for Qwen3-VL + VAEs (falls back to `'0'` on 1-GPU systems).
     """
     gpu_count = 0
     if torch.cuda.is_available():
@@ -866,6 +952,8 @@ def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
             )
             if cc0 != cc1:
                 reasons.append(f"arch mismatch sm_{cc0[0]}{cc0[1]}!=sm_{cc1[0]}{cc1[1]}")
+            if cc0 not in _TELA_SUPPORTED_SM or cc1 not in _TELA_SUPPORTED_SM:
+                reasons.append("unsupported Tela SM architecture in pair")
             if vram0 > 0 and vram1 > 0:
                 if min(vram0, vram1) < 10.0:
                     reasons.append(f"min VRAM {min(vram0, vram1):.1f} GiB < 10.0 GiB")
@@ -882,11 +970,49 @@ def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
                 logger.warning("[TelaBridge] Failed to query GPU %d/%d properties: %s", d0, d1, exc)
         return reasons, summary
 
-    if tp_devices == "auto":
+    low = (tp_devices or "auto").strip().lower()
+    if low in ("split", "split (auto)"):
         if gpu_count < 2:
-            return "0", 1
+            if log:
+                logger.info("[TelaBridge] tp_devices=%r requested on single-GPU system; using GPU 0.", tp_devices)
+            return "0", 1, None
+        plan = _select_split_plan(log=log)
+        if plan is None:
+            return "0", 1, None
+        return str(plan[0]), 1, plan
+
+    if low in ("split (dit=0, aux=1)", "split:0,1"):
+        if gpu_count < 2:
+            if log:
+                logger.info("[TelaBridge] tp_devices=%r requested on single-GPU system; using GPU 0.", tp_devices)
+            return "0", 1, None
+        return "0", 1, (0, 1)
+
+    if low in ("split (dit=1, aux=0)", "split:1,0"):
+        if gpu_count < 2:
+            if log:
+                logger.info("[TelaBridge] tp_devices=%r requested on single-GPU system; using GPU 0.", tp_devices)
+            return "0", 1, None
+        return "1", 1, (1, 0)
+
+    if low == "auto":
+        if gpu_count < 2:
+            return "0", 1, None
         reasons, summary = _inspect_pair(0, 1)
         if reasons:
+            plan = _select_split_plan(log=False)
+            if plan is not None:
+                if log:
+                    logger.warning(
+                        "[TelaBridge] tp_devices='auto' detected heterogeneous/unbalanced GPUs (%s) [%s]. "
+                        "Switching to Heterogeneous Split Mode: DiT on GPU %d, Aux (Qwen3-VL/VAE) on GPU %d. "
+                        "Set tp_devices='0,1' explicitly to force 2-GPU TP.",
+                        summary,
+                        "; ".join(reasons),
+                        plan[0],
+                        plan[1],
+                    )
+                return str(plan[0]), 1, plan
             if log:
                 logger.warning(
                     "[TelaBridge] tp_devices='auto' detected heterogeneous/unbalanced GPUs (%s) [%s]. "
@@ -895,13 +1021,13 @@ def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
                     summary,
                     "; ".join(reasons),
                 )
-            return "0", 1
+            return "0", 1, None
         if log:
             logger.info("[TelaBridge] tp_devices='auto' selected 2-GPU TP ('0,1'): %s", summary)
-        return "0,1", 2
+        return "0,1", 2, None
 
-    if tp_devices == "emulate2":
-        return "emulate2", 2
+    if low == "emulate2":
+        return "emulate2", 2, None
 
     if "," in tp_devices:
         parts = [p.strip() for p in tp_devices.split(",") if p.strip()]
@@ -917,9 +1043,15 @@ def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
                         summary,
                         "; ".join(reasons),
                     )
-        return tp_devices, 2
+        return tp_devices, 2, None
 
-    return tp_devices or "0", 1
+    return tp_devices or "0", 1, None
+
+
+def _resolve_tp_topology(tp_devices: str, log: bool = True) -> tuple[str, int]:
+    """Backward-compatible wrapper returning `(resolved_tp, expected_tp_world)`."""
+    resolved_tp, expected_world, _plan = _resolve_tp_topology_detail(tp_devices, log=log)
+    return resolved_tp, expected_world
 
 
 def _extract_upstream_model_and_loras(
@@ -1061,6 +1193,42 @@ def _shutdown_all_managed_servers() -> None:
             _stop_managed_server(url)
 
 
+def _comfy_default_gpu_index() -> int:
+    try:
+        d = comfy.model_management.get_torch_device()
+        if getattr(d, "type", None) == "cuda":
+            if d.index is not None:
+                return int(d.index)
+            if torch.cuda.is_available():
+                return int(torch.cuda.current_device())
+    except Exception:
+        pass
+    return 0
+
+
+def _prompt_has_aux_device_binding(prompt: dict[str, Any] | None, dit_gpu: int | None = None) -> bool:
+    """Return True if the workflow graph binds CLIP/VAE away from `dit_gpu`."""
+    if not isinstance(prompt, dict):
+        return False
+    dit_tags = {f"gpu:{dit_gpu}", f"cuda:{dit_gpu}"} if dit_gpu is not None else set()
+    for node in prompt.values():
+        if not isinstance(node, dict):
+            continue
+        ctype = str(node.get("class_type") or "")
+        inp = node.get("inputs") or {}
+        if ctype == "TelaH3SplitDeviceBind":
+            aux = str(inp.get("aux_device") or "auto (split aux)").strip().lower()
+            if aux == "default" or aux in dit_tags:
+                continue
+            return True
+        if ctype in ("SelectCLIPDevice", "SelectVAEDevice"):
+            dev = str(inp.get("device") or "default").strip().lower()
+            if dev == "default" or dev in dit_tags:
+                continue
+            return True
+    return False
+
+
 def _ensure_managed_tela_serve(
     tela_url: str,
     tp_devices: str,
@@ -1084,8 +1252,23 @@ def _ensure_managed_tela_serve(
     exe = _find_tela_binary()
     ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
 
-    # Resolve GPU topology (homogeneous check under auto)
-    resolved_tp, expected_tp_world = _resolve_tp_topology(tp_devices, log=True)
+    # Resolve GPU topology (homogeneous TP vs heterogeneous Split Mode under auto)
+    resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=True)
+    _set_active_split_plan(split_plan)
+    split_isolated = bool(
+        split_plan is not None
+        and (split_plan[0] != _comfy_default_gpu_index() or _prompt_has_aux_device_binding(prompt, split_plan[0]))
+    )
+    if split_plan is not None and not split_isolated:
+        logger.info(
+            "[TelaBridge] Split Mode active (DiT=GPU%d, Aux=GPU%d), but ComfyUI default device is also GPU%d "
+            "and no `TelaH3SplitDeviceBind` node was detected in graph. Keeping safe /free VRAM guard active; "
+            "insert `TelaH3SplitDeviceBind` (or start ComfyUI with `--cuda-device %d`) for zero-eviction hot DiT!",
+            split_plan[0],
+            split_plan[1],
+            _comfy_default_gpu_index(),
+            split_plan[1],
+        )
     host_bounce_env = os.environ.get("TELA_TP_HOST_BOUNCE", "").strip().lower() in ("1", "true", "on", "yes")
     tp_transport_env = os.environ.get("TELA_TP_TRANSPORT", "").strip().lower()
     if tp_transport_env not in ("", "auto", "p2p", "host_bounce", "host-bounce", "host_pipeline", "host-pipeline", "host_exchange", "host-exchange"):
@@ -1239,9 +1422,15 @@ def _ensure_managed_tela_serve(
                 )
             if _is_tela_ready(base_url, 1.0):
                 logger.info("[TelaBridge] Managed tela serve ready in %.1fs (%s)", time.perf_counter() - t0, base_url)
-                if auto_free_vram:
+                if auto_free_vram and not split_isolated:
                     # Park immediately so Qwen3-VL encodes with full GPU 0 VRAM on the first prompt (~470ms restore).
                     TelaClient(base_url, timeout_s=30.0, auto_free_vram=True).free_vram()
+                elif split_isolated and split_plan is not None:
+                    logger.info(
+                        "[TelaBridge] Split Mode isolated (DiT=GPU%d, Aux=GPU%d): skipping initial /free so DiT stays permanently hot.",
+                        split_plan[0],
+                        split_plan[1],
+                    )
                 return
             time.sleep(0.5)
 
@@ -1286,8 +1475,11 @@ def _ensure_managed_tela_serve(
                 "(it will NOT be loaded into PyTorch RAM/VRAM when backend='tela')."
             )
 
-        # Free ComfyUI VRAM + aimdo cast buffers so tela serve loads 50/50 blocks cleanly on GPU 0
-        _evict_comfy_vram_for_tela()
+        # Free ComfyUI VRAM + aimdo cast buffers only on the GPU(s) Tela will occupy
+        if split_plan is not None and torch.cuda.is_available():
+            _evict_comfy_vram_for_tela(torch.device(f"cuda:{split_plan[0]}"))
+        else:
+            _evict_comfy_vram_for_tela()
 
     try:
         _launch_once(resolved_tp, lora_specs, desired_cfg)
@@ -1336,10 +1528,15 @@ class TelaH3RemoteModelLoader:
                     },
                 ),
                 "tp_devices": (
-                    ["auto", "0,1", "0", "emulate2"],
+                    ["auto", "0,1", "split (auto)", "split (dit=0, aux=1)", "split (dit=1, aux=0)", "0", "1", "emulate2"],
                     {
                         "default": "auto",
-                        "tooltip": "GPU topology for auto-launched tela serve: auto (0,1 if >=2 homogeneous GPUs else 0, with single-GPU retry), 0,1 (force 2-GPU TP), 0 (single GPU), emulate2 (single-GPU TP emulation).",
+                        "tooltip": (
+                            "GPU mode for auto-launched tela serve: "
+                            "auto (2-GPU TP on homogeneous pair, Split Mode on heterogeneous pair, GPU 0 on 1-GPU), "
+                            "0,1 (force 2-GPU TP), split (auto / dit=0,aux=1 / dit=1,aux=0 for heterogeneous DiT + CLIP/VAE split), "
+                            "0 / 1 (single GPU), emulate2 (single-GPU TP emulation)."
+                        ),
                     },
                 ),
                 "lora_mode": (
@@ -1484,8 +1681,10 @@ class TelaH3RemoteModelLoader:
                 prompt=prompt,
                 unique_id=unique_id,
             )
+            split_plan = get_active_split_plan()
         else:
-            _resolved_tp, expected_tp_world = _resolve_tp_topology(tp_devices, log=False)
+            _resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=False)
+            _set_active_split_plan(split_plan)
 
         client = _register_client(TelaClient(tela_url, timeout_s=timeout_s, auto_free_vram=auto_free_vram))
         info = client.health()
@@ -1500,6 +1699,27 @@ class TelaH3RemoteModelLoader:
         actual_res0 = info.get("resident_blocks")
         actual_res1 = info.get("peer_resident_blocks")
         source_tag = "managed" if is_managed else "external"
+
+        # Keep client GPU ownership exact so device-aware /free hook never evicts an unrelated GPU!
+        owned_gpus: set[int] = set()
+        if actual_dev0 is not None and int(actual_dev0) >= 0:
+            owned_gpus.add(int(actual_dev0))
+        if actual_tp_world is not None and actual_tp_world >= 2 and actual_dev1 is not None and int(actual_dev1) >= 0:
+            owned_gpus.add(int(actual_dev1))
+        if not owned_gpus:
+            if _resolved_tp.isdigit():
+                owned_gpus.add(int(_resolved_tp))
+            else:
+                owned_gpus.add(0)
+        client.gpu_indices = owned_gpus
+        split_isolated = bool(
+            split_plan is not None
+            and (actual_tp_world in (None, 1))
+            and (split_plan[0] in owned_gpus)
+            and (split_plan[1] not in owned_gpus)
+            and (split_plan[0] != _comfy_default_gpu_index() or _prompt_has_aux_device_binding(prompt, split_plan[0]))
+        )
+        client.is_split_isolated = split_isolated
 
         if actual_tp_world is not None and actual_tp_world != expected_tp_world:
             logger.warning(
@@ -1517,12 +1737,16 @@ class TelaH3RemoteModelLoader:
                 tp_devices,
             )
 
-        if actual_tp_world is None:
+        if split_plan is not None and (actual_tp_world in (None, 1)):
+            iso_tag = "hot" if split_isolated else "shared-guard"
+            tp_desc = f"SPLIT(dit=GPU{split_plan[0]},aux=GPU{split_plan[1]},{iso_tag})"
+        elif actual_tp_world is None:
             tp_desc = f"TP=?({tp_devices})"
         elif actual_tp_world >= 2 and actual_dev0 is not None and actual_dev1 is not None:
             tp_desc = f"TP={actual_tp_world}({actual_tp_mode},gpu={actual_dev0},{actual_dev1})"
         else:
-            tp_desc = f"TP={actual_tp_world}({actual_tp_mode})"
+            dev_tag = f",gpu={actual_dev0}" if actual_dev0 is not None and int(actual_dev0) >= 0 else ""
+            tp_desc = f"TP={actual_tp_world}({actual_tp_mode}{dev_tag})"
 
         if actual_res0 is not None:
             has_peer_res = (

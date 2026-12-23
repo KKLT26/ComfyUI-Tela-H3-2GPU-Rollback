@@ -11,6 +11,7 @@ from .rollback_17f import (
     MiniMaxH3RollbackContinuePlan,
     register_http_rollback_route,
 )
+from .split_device import TelaH3SplitDeviceBind
 from .tela_bridge import TelaBridgeFreeVRAM, TelaH3RemoteModelLoader
 
 register_http_rollback_route()
@@ -18,6 +19,7 @@ register_http_rollback_route()
 NODE_CLASS_MAPPINGS = {
     "TelaH3RemoteModelLoader": TelaH3RemoteModelLoader,
     "TelaBridgeFreeVRAM": TelaBridgeFreeVRAM,
+    "TelaH3SplitDeviceBind": TelaH3SplitDeviceBind,
     "MiniMaxH3Archive17F": MiniMaxH3Archive17F,
     "MiniMaxH3Rollback17F": MiniMaxH3Rollback17F,
     "MiniMaxH3RollbackContinuePlan": MiniMaxH3RollbackContinuePlan,
@@ -26,8 +28,9 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "TelaH3RemoteModelLoader": "MiniMax H3 Backend Switch (Auto / Tela 2-GPU TP / Native)",
+    "TelaH3RemoteModelLoader": "MiniMax H3 Backend Switch (Auto / Tela 2-GPU TP / Split / Native)",
     "TelaBridgeFreeVRAM": "Tela Bridge Free VRAM (/free)",
+    "TelaH3SplitDeviceBind": "MiniMax H3 Split GPU Binder (CLIP & VAE -> Aux GPU)",
     "MiniMaxH3Archive17F": "MiniMax H3 Full-Latent Archive (17f Rollback)",
     "MiniMaxH3Rollback17F": "MiniMax H3 17-Frame Latent Rollback",
     "MiniMaxH3RollbackContinuePlan": "MiniMax H3 Inject Rollback Latent -> Director Plan",
