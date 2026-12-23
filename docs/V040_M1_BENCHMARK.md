@@ -7,12 +7,12 @@
 ### A. Four-Layer Zero-Overhead H3 DiT + Spark Stage Profiler (`TELA_H3_PROFILE=1`)
 - **Default OFF** (`TELA_H3_PROFILE` unset or `0`): zero runtime allocations and zero overhead.
 - **Pre-allocated reusable per-device CUDA Event pool** (up to 8,192 events per GPU rank, single synchronization at step end, zero inter-operator `cudaStreamSynchronize()`).
-- **Covers both `qkv_chunk=OFF` and `qkv_chunk>0` execution paths**, achieving **99.6% – 100.0% GPU stream coverage** on real 50-layer MiniMax H3 steps:
-  - **Layer 1**: GPU / SM architecture, backend, attention mode, LoRA mode, TP topology & block residency, step wall / GPU stream time, GPU Compute, Weight Streaming stall, Communication exposed, and CPU/Sync Gap.
-  - **Layer 2**: Per-operator & Spark sub-stage breakdown (`AdaLN`, `QKV GEMM`, `Dense Attention`, `Spark Reblock`, `Spark Reblock Cache`, `Spark Quant QKV`, `Spark Summarize KV`, `Spark Route Score`, `Spark Route Top-K`, `Spark Exact Sparse`, `Spark Exact Dense Tail`, `Out Projection`, `MLP`, `AllReduce #1/#2`, `Residual Gate`, `Weight Streaming`).
-  - **Layer 3**: Live fusion & kernel state (`INT8 Direct GEMM`, `SwiGLU Fusion`, `SwiGLU Quant`, `Quant Norm`, `Gate Fusion`, `CUDA Graph`, `QKV Chunk / Head Groups`, `Transport`, `SM75 Spark Kernel`).
-  - **Layer 4**: Dual-GPU compute balance & exposed/hidden communication overlap ratio.
-- **Bit-exactness verified**: `TELA_H3_PROFILE=1` vs `OFF` on identical `vram_plan` + `qkv_chunk` produces **`ffmpeg PSNR = inf dB`** (zero pixel difference across all frames) with sub-1% timing delta (`34.92 s` vs `35.83 s` on 73-frame 4-step render).
+- **Covers both `qkv_chunk=OFF` and `qkv_chunk>0` execution paths**, achieving **99.6% – 100.0% accounted stream coverage** on real 50-layer MiniMax H3 steps (note: `Unaccounted Stream Time` measures gaps outside operator spans; inner-operator GPU idle / host launch bubbles require Nsight Systems for micro-level attribution):
+  - **Layer 1**: GPU / SM architecture, backend, attention mode, LoRA mode, TP topology & block residency, step wall / GPU stream time, Accounted Ops, Weight Streaming stall, Communication exposed, and Unaccounted Stream Time (plus per-rank CUDA event pool overflow / record error diagnostics).
+  - **Layer 2**: Per-operator, Spark sub-stage, and fine-grained Sub-MLP breakdown (`AdaLN`, `QKV GEMM`, `Dense Attention`, `Spark Reblock`, `Spark Reblock Cache`, `Spark Quant QKV`, `Spark Summarize KV`, `Spark Route Score`, `Spark Route Top-K`, `Spark Exact Sparse`, `Spark Exact Dense Tail`, `Out Projection`, `MLP Norm2+Quant`, `MLP FC1 (+SwiGLU)`, `MLP FC1 LoRA`, `MLP SwiGLU`, `MLP Act Quant`, `MLP FC2 (+Gate)`, `AllReduce #1/#2`, `Residual Gate`, `Weight Streaming`).
+  - **Layer 3**: Live runtime fusion & kernel state sourced directly from `perf::state().snapshot()` and active kernel dispatchers (zero inference/guessing).
+  - **Layer 4**: Dual-GPU compute balance (per-rank `RankGuard` + per-rank CUDA event pool matching device context) & exposed/hidden communication overlap ratio.
+- **Bit-exactness & overhead**: `TELA_H3_PROFILE=1` vs `OFF` on identical `vram_plan` + `qkv_chunk=OFF` (73f 4-step render) produces **`ffmpeg PSNR = inf dB`** (zero pixel difference across all frames). No measurable performance penalty was observed in current tests (`sample_ms` `34.92 s` vs `35.83 s`, `-2.54%` within run-to-run boost jitter; total wall `57.15 s` vs `57.51 s`, `0.63%`; note that enabling the Profiler intentionally disables CUDA Graph so per-op CUDA events execute).
 
 ### B. SM75 (Turing) Spark INT8 Sparse Attention Kernel (`sm75_16k_sb2`)
 - **Root Cause Found**: Upstream `exact_sparse_int8_kernel` declares `2 * (2 * 8 KiB + 512 B) = 33 KiB` of shared memory while intending `__launch_bounds__(128, 2)`. On Turing (`sm_75`: RTX 2080 Ti / Tesla T4), max shared memory per SM is `64 KiB` (`33 KiB × 2 = 66 KiB > 64 KiB`), capping occupancy to **1 block/SM (4 warps = 12.5%)**. Furthermore, `cp_async16` has no hardware async copy on `< sm_80` and falls back to synchronous loads/stores.
@@ -46,7 +46,11 @@ Workload: `rows=33,137`, `heads=56`, `INT8 ConvRot`, `44/50` resident blocks (`q
 |---|---:|---:|---:|---:|---|
 | `baseline` (33 KiB) | 4,881.2 ms | 29.29 s | 114.68 s | 172.26 s | Reference |
 | `32k` (`sm75_32k_db`) | 3,757.7 ms (-23.0%) | 22.55 s (-6.74 s) | 106.47 s (-7.2%) | 163.91 s (-8.35 s / -4.8%) | **`inf dB` (bit-exact)** |
-| **`16k` (`sm75_16k_sb2`, default)** | **3,730.7 ms (-23.6% / 1.31×)** | **22.38 s (-6.91 s)** | **106.08 s (-8.60 s / -7.5%)** | **162.05 s (-10.21 s / -5.9%)** | **`inf dB` (bit-exact)** |
+| `16k` (`sm75_16k_sb2`, default) | **3,730.7 ms (-23.6% / 1.31×)** | **22.38 s (-6.91 s)** | **106.08 s (-8.60 s / -7.5%)** | **162.05 s (-10.21 s / -5.9%)** | **`inf dB` (bit-exact)** |
+
+> **Methodology notes**:
+> - `Spark Exact Sparse` directly accounts for **6.91 s** of the `10.21 s` single-run full-DiT drop; the remaining `3.30 s` includes dense-step / system-level boost & memory-contention variance and should not be attributed solely to the sparse kernel.
+> - Between `16k` and `32k`, the single-run sparse delta is small (`~0.72%`, `3,730.7 ms` vs `3,757.7 ms`); `16k` is retained as the current SM75 default based on its `+5.1%` win on `16mp` Roofline (`21.13 ms` vs `22.28 ms`) and halved shared-memory footprint (`16 KiB` vs `32 KiB`), with `TELA_SM75_SPARK_MODE` preserved for multi-round alternating A/B verification.
 
 ### 2.3 Full 100%-Accounted Operator Breakdown (Default `sm75_16k_sb2`, `1184×672, 129f, rows=33,137`)
 
@@ -63,7 +67,7 @@ Workload: `rows=33,137`, `heads=56`, `INT8 ConvRot`, `44/50` resident blocks (`q
 | `Spark Route Score` + `Top-K` | — | 37.8 ms (0.2%) | 39.3 ms (0.3%) |
 | `Spark Reblock Cache` (H2D/D2H) | — | 0.30 ms (0.0%) | 1.89 ms (0.0%) |
 | `Weight Streaming` (4/50 blocks) | 0.01 ms (0.0%) | 0.01 ms (0.0%) | 0.01 ms (0.0%) |
-| `CPU / Sync Gap` | 4.10 ms (0.0%) | 5.15 ms (0.0%) | 72.70 ms (0.4%) |
+| `Unaccounted Stream Time` | 4.10 ms (0.0%) | 5.15 ms (0.0%) | 72.70 ms (0.4%) |
 
 ---
 
