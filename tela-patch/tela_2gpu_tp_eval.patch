@@ -14,10 +14,10 @@ index 07b0ca3..09a2e19 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..77bc84d
+index 0000000..5633fc1
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,661 @@
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
 +#include "kernels/common/peer_comm.h"
@@ -171,24 +171,45 @@ index 0000000..77bc84d
 +    CUDA_CHECK(cudaMalloc(&d1, bytes));
 +  }
 +
-+  // Numerical correctness check helper (pre-loop and post-loop with distinct seed offsets).
++  // Single-run numerical correctness helper (for pre-loop check).
 +  std::vector<__nv_bfloat16> h0(count), h1(count), out0(count), out1(count);
-+  auto run_numerical_check = [&](std::size_t seed_off, int repeat_runs) -> std::pair<float, int> {
++  auto fill_inputs = [&](std::vector<__nv_bfloat16>& a, std::vector<__nv_bfloat16>& b, std::size_t seed_off) {
 +    for (std::size_t i = 0; i < count; ++i) {
-+      h0[i] = __float2bfloat16_rn(float((i + seed_off) % 97) * 0.01f - 0.5f);
-+      h1[i] = __float2bfloat16_rn(float(((i + seed_off) * 7) % 89) * 0.01f - 0.4f);
++      a[i] = __float2bfloat16_rn(float((i + seed_off) % 97) * 0.01f - 0.5f);
++      b[i] = __float2bfloat16_rn(float(((i + seed_off) * 7) % 89) * 0.01f - 0.4f);
 +    }
-+    for (int r = 0; r < repeat_runs; ++r) {
-+      {
-+        tela::gpu::DeviceGuard dg(dev0);
-+        CUDA_CHECK(cudaMemcpyAsync(d0, h0.data(), bytes, cudaMemcpyHostToDevice, s0));
++  };
++  auto check_outputs = [&](const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b,
++                           const std::vector<__nv_bfloat16>& o0,
++                           const std::vector<__nv_bfloat16>& o1) -> std::pair<float, int> {
++    float err = 0.0f;
++    int mism = 0;
++    for (std::size_t i = 0; i < count; ++i) {
++      const float ref = __bfloat162float(__float2bfloat16_rn(__bfloat162float(a[i]) + __bfloat162float(b[i])));
++      const float v0 = __bfloat162float(o0[i]);
++      const float v1 = __bfloat162float(o1[i]);
++      if (!std::isfinite(v0) || !std::isfinite(v1)) {
++        err = std::numeric_limits<float>::infinity();
++        ++mism;
++      } else {
++        err = std::fmax(err, std::fabs(v0 - ref));
++        if (v0 != v1) ++mism;
 +      }
-+      {
-+        tela::gpu::DeviceGuard dg(dev1);
-+        CUDA_CHECK(cudaMemcpyAsync(d1, h1.data(), bytes, cudaMemcpyHostToDevice, s1));
-+      }
-+      ch.allreduce_bf16(d0, d1, count, s0, s1);
 +    }
++    return {err, mism};
++  };
++
++  auto run_pre_check = [&](std::size_t seed_off) -> std::pair<float, int> {
++    fill_inputs(h0, h1, seed_off);
++    {
++      tela::gpu::DeviceGuard dg(dev0);
++      CUDA_CHECK(cudaMemcpyAsync(d0, h0.data(), bytes, cudaMemcpyHostToDevice, s0));
++    }
++    {
++      tela::gpu::DeviceGuard dg(dev1);
++      CUDA_CHECK(cudaMemcpyAsync(d1, h1.data(), bytes, cudaMemcpyHostToDevice, s1));
++    }
++    ch.allreduce_bf16(d0, d1, count, s0, s1);
 +    {
 +      tela::gpu::DeviceGuard dg(dev0);
 +      CUDA_CHECK(cudaStreamSynchronize(s0));
@@ -199,25 +220,10 @@ index 0000000..77bc84d
 +      CUDA_CHECK(cudaStreamSynchronize(s1));
 +      CUDA_CHECK(cudaMemcpy(out1.data(), d1, bytes, cudaMemcpyDeviceToHost));
 +    }
-+    float err = 0.0f;
-+    int mism = 0;
-+    for (std::size_t i = 0; i < count; ++i) {
-+      const float ref = __bfloat162float(__float2bfloat16_rn(__bfloat162float(h0[i]) + __bfloat162float(h1[i])));
-+      const float v0 = __bfloat162float(out0[i]);
-+      const float v1 = __bfloat162float(out1[i]);
-+      const float diff = std::fabs(v0 - ref);
-+      if (!std::isfinite(v0) || !std::isfinite(v1)) {
-+        err = std::numeric_limits<float>::infinity();
-+        ++mism;
-+      } else {
-+        err = std::fmax(err, diff);
-+        if (v0 != v1) ++mism;
-+      }
-+    }
-+    return {err, mism};
++    return check_outputs(h0, h1, out0, out1);
 +  };
 +
-+  auto [pre_err, pre_mism] = run_numerical_check(0, 1);
++  auto [pre_err, pre_mism] = run_pre_check(0);
 +
 +  // Warmup + timed benchmark.
 +  for (int i = 0; i < 5; ++i) ch.allreduce_bf16(d0, d1, count, s0, s1);
@@ -236,8 +242,51 @@ index 0000000..77bc84d
 +  const double uni_gbps = avg_ms > 0.0 ? ((double(bytes) / 1e9) / (avg_ms / 1e3)) : 0.0;
 +  const double bi_gbps = uni_gbps * 2.0;
 +
-+  // Post-loop double-buffer reuse verification with fresh independent data (2 back-to-back calls).
-+  auto [post_err, post_mism] = run_numerical_check(37, 2);
++  // Post-loop strict double-buffer reuse verification:
++  // Enqueue 2 back-to-back AllReduces with DIFFERENT inputs into SEPARATE device buffers with NO sync in between,
++  // then synchronize once and verify BOTH outputs independently (catches stale/aliased double-buffer reuse).
++  auto run_dual_post_check = [&](std::size_t seed_a, std::size_t seed_b) -> std::pair<float, int> {
++    std::vector<__nv_bfloat16> h0_b(count), h1_b(count), out0_b(count), out1_b(count);
++    fill_inputs(h0, h1, seed_a);
++    fill_inputs(h0_b, h1_b, seed_b);
++    __nv_bfloat16 *d0_b = nullptr, *d1_b = nullptr;
++    {
++      tela::gpu::DeviceGuard dg(dev0);
++      CUDA_CHECK(cudaMalloc(&d0_b, bytes));
++      CUDA_CHECK(cudaMemcpyAsync(d0, h0.data(), bytes, cudaMemcpyHostToDevice, s0));
++      CUDA_CHECK(cudaMemcpyAsync(d0_b, h0_b.data(), bytes, cudaMemcpyHostToDevice, s0));
++    }
++    {
++      tela::gpu::DeviceGuard dg(dev1);
++      CUDA_CHECK(cudaMalloc(&d1_b, bytes));
++      CUDA_CHECK(cudaMemcpyAsync(d1, h1.data(), bytes, cudaMemcpyHostToDevice, s1));
++      CUDA_CHECK(cudaMemcpyAsync(d1_b, h1_b.data(), bytes, cudaMemcpyHostToDevice, s1));
++    }
++    // Back-to-back async submission without host sync between call A and call B:
++    ch.allreduce_bf16(d0, d1, count, s0, s1);
++    ch.allreduce_bf16(d0_b, d1_b, count, s0, s1);
++    {
++      tela::gpu::DeviceGuard dg(dev0);
++      CUDA_CHECK(cudaStreamSynchronize(s0));
++      CUDA_CHECK(cudaMemcpy(out0.data(), d0, bytes, cudaMemcpyDeviceToHost));
++      CUDA_CHECK(cudaMemcpy(out0_b.data(), d0_b, bytes, cudaMemcpyDeviceToHost));
++      CUDA_CHECK(cudaFree(d0_b));
++    }
++    {
++      tela::gpu::DeviceGuard dg(dev1);
++      CUDA_CHECK(cudaStreamSynchronize(s1));
++      CUDA_CHECK(cudaMemcpy(out1.data(), d1, bytes, cudaMemcpyDeviceToHost));
++      CUDA_CHECK(cudaMemcpy(out1_b.data(), d1_b, bytes, cudaMemcpyDeviceToHost));
++      CUDA_CHECK(cudaFree(d1_b));
++    }
++    auto [ea, ma] = check_outputs(h0, h1, out0, out1);
++    auto [eb, mb] = check_outputs(h0_b, h1_b, out0_b, out1_b);
++    const float e = (!std::isfinite(ea) || !std::isfinite(eb)) ? std::numeric_limits<float>::infinity()
++                                                               : std::fmax(ea, eb);
++    return {e, ma + mb};
++  };
++
++  auto [post_err, post_mism] = run_dual_post_check(37, 73);
 +  const float max_err = (!std::isfinite(pre_err) || !std::isfinite(post_err))
 +                            ? std::numeric_limits<float>::infinity()
 +                            : std::fmax(pre_err, post_err);
@@ -348,36 +397,39 @@ index 0000000..77bc84d
 +  ab_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, iters, tela::PeerTransport::host_pipeline, 16ull << 20, false));
 +  ab_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, iters, tela::PeerTransport::host_exchange, 16ull << 20, false));
 +
-+  // Chunk sweep for host_exchange (8 / 16 / 32 MiB)
-+  std::vector<BenchResult> chunk_results;
-+  for (std::size_t mb : {std::size_t(8), std::size_t(16), std::size_t(32)}) {
-+    chunk_results.push_back(run_bench(eff_d0, eff_d1, 20000, cols, std::max(10, iters / 2),
-+                                      tela::PeerTransport::host_exchange, mb << 20, false));
-+  }
-+
-+  // Pick fastest numerically-VALID real transport (disqualify any failed result)
++  // Pick fastest numerically-VALID real transport (NEVER fall back to a failed transport)
 +  const BenchResult* best = nullptr;
 +  for (const auto& r : ab_results) {
 +    if (!result_num_ok(r)) continue;
-+    if (!emulated && r.mode_name == "emulate") continue;
-+    if (emulated && r.mode_name == "emulate") continue;
++    if (r.mode_name == "emulate") continue;
 +    if (!best || r.avg_ms < best->avg_ms) best = &r;
 +  }
-+  if (!best) best = &ab_results.front();
++
++  // Sweep chunk sizes (8 / 16 / 32 MiB) on the winning chunked host transport (or host_exchange by default)
++  const bool sweep_pipeline = (best != nullptr && best->mode_name == "host_pipeline");
++  const tela::PeerTransport chunk_sweep_tr =
++      sweep_pipeline ? tela::PeerTransport::host_pipeline : tela::PeerTransport::host_exchange;
++  const char* chunk_sweep_name = sweep_pipeline ? "host_pipeline" : "host_exchange";
++  std::vector<BenchResult> chunk_results;
++  for (std::size_t mb : {std::size_t(8), std::size_t(16), std::size_t(32)}) {
++    chunk_results.push_back(
++        run_bench(eff_d0, eff_d1, 20000, cols, std::max(10, iters / 2), chunk_sweep_tr, mb << 20, false));
++  }
 +
 +  const BenchResult* best_chunk = nullptr;
 +  for (const auto& r : chunk_results) {
 +    if (!result_num_ok(r)) continue;
 +    if (!best_chunk || r.avg_ms < best_chunk->avg_ms) best_chunk = &r;
 +  }
-+  if (!best_chunk) best_chunk = &chunk_results.front();
 +
-+  // Multi-size sweep with the winning non-emulate transport (or best host_exchange chunk)
++  // Multi-size sweep only when a numerically-valid transport exists
 +  tela::PeerTransport sweep_tr = tela::PeerTransport::host_bounce;
-+  std::size_t sweep_chunk = best_chunk->chunk_mb << 20;
-+  if (best->mode_name == "p2p") sweep_tr = tela::PeerTransport::p2p;
-+  else if (best->mode_name == "host_pipeline") sweep_tr = tela::PeerTransport::host_pipeline;
-+  else if (best->mode_name == "host_exchange") sweep_tr = tela::PeerTransport::host_exchange;
++  std::size_t sweep_chunk = best_chunk ? (best_chunk->chunk_mb << 20) : (16ull << 20);
++  if (best) {
++    if (best->mode_name == "p2p") sweep_tr = tela::PeerTransport::p2p;
++    else if (best->mode_name == "host_pipeline") sweep_tr = tela::PeerTransport::host_pipeline;
++    else if (best->mode_name == "host_exchange") sweep_tr = tela::PeerTransport::host_exchange;
++  }
 +
 +  struct SizePoint {
 +    const char* label;
@@ -390,11 +442,14 @@ index 0000000..77bc84d
 +      {"~205 MiB (672p ~10s / 720p ~5s)", 20000},
 +  };
 +  std::vector<BenchResult> size_results;
-+  for (const auto& sp : sizes) {
-+    size_results.push_back(run_bench(eff_d0, eff_d1, sp.rows, cols, std::max(10, iters / 2), sweep_tr, sweep_chunk, false));
++  if (best) {
++    for (const auto& sp : sizes) {
++      size_results.push_back(
++          run_bench(eff_d0, eff_d1, sp.rows, cols, std::max(10, iters / 2), sweep_tr, sweep_chunk, false));
++    }
 +  }
 +
-+  bool all_num_ok = true;
++  bool all_num_ok = (best != nullptr);
 +  int total_mismatch = 0;
 +  for (const auto& vec : {&ab_results, &chunk_results, &size_results}) {
 +    for (const auto& r : *vec) {
@@ -403,18 +458,24 @@ index 0000000..77bc84d
 +    }
 +  }
 +
-+  // Objective recommendation accounting for single-GPU residency vs comm cost.
++  const bool best_uses_chunk = best && (best->mode_name == "host_exchange" || best->mode_name == "host_pipeline");
++  const std::size_t rec_chunk_mb = (best_uses_chunk && best_chunk) ? best_chunk->chunk_mb : 16;
++
++  // Objective recommendation accounting for numerical validity & single-GPU residency vs comm cost.
 +  std::string rec;
-+  if (emulated) {
++  if (!best || !all_num_ok) {
++    rec = "No valid transport (numerical verification FAILED - do not enable TP until resolved)";
++  } else if (emulated) {
 +    rec = "Single-GPU Emulation only (attach 2nd GPU to benchmark real PCIe/P2P)";
 +  } else if (p0.major != p1.major || p0.minor != p1.minor) {
 +    rec = "Heterogeneous SM architectures -> Single-GPU or Split Mode recommended (TP experimental)";
 +  } else if (std::min(vram0, vram1) < 20.0) {
 +    rec = std::string("2-GPU Tensor Parallel strongly recommended (single GPU cannot hold 50/50 blocks; best=") +
-+          best->mode_name + ", chunk=" + std::to_string(best_chunk->chunk_mb) + "MiB)";
++          best->mode_name + (best_uses_chunk ? (", chunk=" + std::to_string(rec_chunk_mb) + "MiB)") : ")");
 +  } else if (best->uni_gbps >= 8.0) {
 +    rec = std::string("2-GPU Tensor Parallel recommended (best=") + best->mode_name +
-+          ", chunk=" + std::to_string(best_chunk->chunk_mb) + "MiB; verify E2E vs single-GPU)";
++          (best_uses_chunk ? (", chunk=" + std::to_string(rec_chunk_mb) + "MiB") : "") +
++          "; verify E2E vs single-GPU)";
 +  } else {
 +    rec = std::string("Low inter-GPU BW (") + std::to_string(int(best->uni_gbps * 10) / 10) +
 +          " GB/s) on >=20GiB GPUs -> verify E2E speedup vs Single-GPU / Split Mode";
@@ -445,25 +506,34 @@ index 0000000..77bc84d
 +  std::printf("----------------------------------------------------------------------\n");
 +  std::printf("  Transport A/B Benchmark @ 205.1 MiB BF16 [20000 x %d], %d iters:\n", cols, iters);
 +  for (const auto& r : ab_results) {
-+    std::printf("    %-14s | avg=%7.3f ms | 100x(1 step)=%7.1f ms | %6.2f GB/s uni (%6.2f bidir)\n",
-+                r.mode_name.c_str(), r.avg_ms, r.step100_ms, r.uni_gbps, r.bi_gbps);
++    std::printf("    %-14s | avg=%7.3f ms | 100x(1 step)=%7.1f ms | %6.2f GB/s uni (%6.2f bidir) [%s]\n",
++                r.mode_name.c_str(), r.avg_ms, r.step100_ms, r.uni_gbps, r.bi_gbps,
++                result_num_ok(r) ? "PASS" : "FAIL");
 +  }
-+  std::printf("  host_exchange Chunk Sweep @ 205.1 MiB:\n");
++  std::printf("  %s Chunk Sweep @ 205.1 MiB:\n", chunk_sweep_name);
 +  for (const auto& r : chunk_results) {
-+    std::printf("    chunk=%2zu MiB   | avg=%7.3f ms | 100x(1 step)=%7.1f ms | %6.2f GB/s uni\n", r.chunk_mb, r.avg_ms,
-+                r.step100_ms, r.uni_gbps);
++    std::printf("    chunk=%2zu MiB   | avg=%7.3f ms | 100x(1 step)=%7.1f ms | %6.2f GB/s uni [%s]\n", r.chunk_mb,
++                r.avg_ms, r.step100_ms, r.uni_gbps, result_num_ok(r) ? "PASS" : "FAIL");
 +  }
 +  std::printf("----------------------------------------------------------------------\n");
-+  std::printf("  Multi-Size Sweep (transport=%s, chunk=%zu MiB):\n", best->mode_name.c_str(), best_chunk->chunk_mb);
-+  for (std::size_t i = 0; i < size_results.size(); ++i) {
-+    const auto& r = size_results[i];
-+    std::printf("    %-32s | avg=%7.3f ms | 1 step(100 AR)=%6.2f s | %6.2f GB/s\n", sizes[i].label, r.avg_ms,
-+                r.step100_ms / 1000.0, r.uni_gbps);
++  if (best && !size_results.empty()) {
++    std::printf("  Multi-Size Sweep (transport=%s, chunk=%zu MiB):\n", best->mode_name.c_str(), rec_chunk_mb);
++    for (std::size_t i = 0; i < size_results.size(); ++i) {
++      const auto& r = size_results[i];
++      std::printf("    %-32s | avg=%7.3f ms | 1 step(100 AR)=%6.2f s | %6.2f GB/s [%s]\n", sizes[i].label, r.avg_ms,
++                  r.step100_ms / 1000.0, r.uni_gbps, result_num_ok(r) ? "PASS" : "FAIL");
++    }
++    std::printf("----------------------------------------------------------------------\n");
 +  }
-+  std::printf("----------------------------------------------------------------------\n");
 +  std::printf("  Recommendation  : %s\n", rec.c_str());
-+  std::printf("  Hint            : Set TELA_TP_TRANSPORT=%s TELA_TP_CHUNK_MB=%zu\n", best->mode_name.c_str(),
-+              best_chunk->chunk_mb);
++  if (best && all_num_ok) {
++    if (best_uses_chunk) {
++      std::printf("  Hint            : Set TELA_TP_TRANSPORT=%s TELA_TP_CHUNK_MB=%zu\n", best->mode_name.c_str(),
++                  rec_chunk_mb);
++    } else {
++      std::printf("  Hint            : Set TELA_TP_TRANSPORT=%s\n", best->mode_name.c_str());
++    }
++  }
 +  std::printf("======================================================================\n");
 +
 +  if (emit_markdown) {
@@ -478,13 +548,16 @@ index 0000000..77bc84d
 +      std::printf("- **P2P**: %s\n", p2p_ok ? "Yes" : "No");
 +    }
 +    std::printf("- **Numerical Check**: %s (peer_mismatch=%d)\n\n", all_num_ok ? "PASS" : "FAIL", total_mismatch);
-+    std::printf("| Transport (205 MiB) | Avg (ms) | 100x AllReduce (ms) | Eff BW (GB/s uni) |\n");
-+    std::printf("| :--- | ---: | ---: | ---: |\n");
++    std::printf("| Transport (205 MiB) | Avg (ms) | 100x AllReduce (ms) | Eff BW (GB/s uni) | Status |\n");
++    std::printf("| :--- | ---: | ---: | ---: | :---: |\n");
 +    for (const auto& r : ab_results) {
-+      std::printf("| `%s` | %.3f | %.1f | %.2f |\n", r.mode_name.c_str(), r.avg_ms, r.step100_ms, r.uni_gbps);
++      std::printf("| `%s` | %.3f | %.1f | %.2f | %s |\n", r.mode_name.c_str(), r.avg_ms, r.step100_ms, r.uni_gbps,
++                  result_num_ok(r) ? "PASS" : "FAIL");
 +    }
-+    std::printf("\n- **Best host_exchange chunk**: `%zu MiB` (%.3f ms, %.2f GB/s)\n", best_chunk->chunk_mb,
-+                best_chunk->avg_ms, best_chunk->uni_gbps);
++    if (best_chunk) {
++      std::printf("\n- **Best %s chunk**: `%zu MiB` (%.3f ms, %.2f GB/s)\n", chunk_sweep_name, best_chunk->chunk_mb,
++                  best_chunk->avg_ms, best_chunk->uni_gbps);
++    }
 +    std::printf("- **Recommendation**: %s\n", rec.c_str());
 +    std::printf("```\n");
 +  }
@@ -545,6 +618,21 @@ index 0000000..77bc84d
 +    }
 +  }
 +
++  if (iters <= 0 || rows == 0 || cols <= 0 || chunk_mb < 1 || chunk_mb > 128) {
++    std::fprintf(stderr,
++                 "Invalid benchmark arguments: require --iters >= 1, --rows >= 1, --chunk-mb in [1, 128] "
++                 "(got iters=%d, rows=%zu, chunk_mb=%zu).\n",
++                 iters, rows, chunk_mb);
++    return 1;
++  }
++  if (transport_str != "all" && transport_str != "auto" && transport_str != "p2p" &&
++      transport_str != "host_bounce" && transport_str != "host-bounce" &&
++      transport_str != "host_pipeline" && transport_str != "host-pipeline" &&
++      transport_str != "host_exchange" && transport_str != "host-exchange") {
++    std::fprintf(stderr, "Invalid --transport value '%s'.\n", transport_str.c_str());
++    return 1;
++  }
++
 +  int count = 0;
 +  CUDA_CHECK(cudaGetDeviceCount(&count));
 +  NvmlApi nvml;
@@ -552,6 +640,10 @@ index 0000000..77bc84d
 +
 +  if (count <= 0) {
 +    std::fprintf(stderr, "No CUDA devices found.\n");
++    return 1;
++  }
++  if (dev0 < 0 || dev0 >= count || (!force_emulate && count >= 2 && (dev1 < 0 || dev1 >= count))) {
++    std::fprintf(stderr, "Invalid --devices %d,%d for %d available CUDA device(s).\n", dev0, dev1, count);
 +    return 1;
 +  }
 +

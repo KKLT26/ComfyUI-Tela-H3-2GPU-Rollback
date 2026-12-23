@@ -1192,10 +1192,14 @@ def _comfy_default_gpu_index() -> int:
     return 0
 
 
-def _prompt_has_aux_device_binding(prompt: dict[str, Any] | None, dit_gpu: int | None = None) -> bool:
-    """Return True ONLY when the workflow graph genuinely routes BOTH CLIP and VAE(s) away from `dit_gpu`.
-
-    Checks actual input links, downstream consumption, and excludes CPU-only / default / same-GPU / orphan nodes.
+def _prompt_has_aux_device_binding(
+    prompt: dict[str, Any] | None,
+    dit_gpu: int | None = None,
+    loader_id: Any = None,
+) -> bool:
+    """Return True ONLY when the active execution branch of `loader_id` genuinely binds ALL active
+    CLIP + VAE loaders away from `dit_gpu`, with outputs consumed downstream and (under `auto`) wired
+    to `loader_id`'s own `device_plan`.
     """
     if not isinstance(prompt, dict):
         return False
@@ -1204,64 +1208,131 @@ def _prompt_has_aux_device_binding(prompt: dict[str, Any] | None, dit_gpu: int |
     def _is_link(val: Any) -> bool:
         return isinstance(val, list) and len(val) >= 2 and isinstance(val[0], (str, int))
 
-    # Build map of consumed (source_node_id_str, output_slot_int) across the prompt graph
-    consumed: set[tuple[str, int]] = set()
-    vae_loader_count = 0
-    for _nid, node in prompt.items():
-        if not isinstance(node, dict):
-            continue
-        if str(node.get("class_type") or "") == "VAELoader":
-            vae_loader_count += 1
-        inp = node.get("inputs") or {}
-        for v in inp.values():
-            if _is_link(v):
-                try:
-                    consumed.add((str(v[0]), int(v[1])))
-                except Exception:
-                    pass
+    nodes: dict[str, dict[str, Any]] = {str(k): v for k, v in prompt.items() if isinstance(v, dict)}
+    if not nodes:
+        return False
 
-    # 1) All-in-one TelaH3SplitDeviceBind node
-    for nid, node in prompt.items():
-        if not isinstance(node, dict):
-            continue
-        if str(node.get("class_type") or "") != "TelaH3SplitDeviceBind":
-            continue
+    # Build forward (src_id, src_slot) -> [(dst_id, inp_key)] and reverse dst_id -> [src_id] graphs
+    consumers_of: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    upstream_of: dict[str, list[str]] = {nid: [] for nid in nodes}
+    for nid, node in nodes.items():
+        inp = node.get("inputs") or {}
+        for ikey, val in inp.items():
+            if _is_link(val):
+                try:
+                    sid, sslot = str(val[0]), int(val[1])
+                except Exception:
+                    continue
+                consumers_of.setdefault((sid, sslot), []).append((nid, str(ikey)))
+                upstream_of[nid].append(sid)
+
+    # Scope analysis to the execution subgraph reachable from THIS loader's MODEL output (slot 0)
+    loader_s = str(loader_id) if (loader_id is not None and str(loader_id) in nodes) else None
+    if loader_s is not None:
+        downstream: set[str] = set()
+        queue: list[str] = [dst for dst, _ in consumers_of.get((loader_s, 0), [])]
+        while queue:
+            cur = queue.pop()
+            if cur in downstream:
+                continue
+            downstream.add(cur)
+            for (sid, _sslot), dsts in consumers_of.items():
+                if sid == cur:
+                    for nxt, _ in dsts:
+                        if nxt not in downstream:
+                            queue.append(nxt)
+        if not downstream:
+            return False
+        active_nodes: set[str] = set(downstream)
+        up_queue: list[str] = list(downstream)
+        while up_queue:
+            cur = up_queue.pop()
+            for parent in upstream_of.get(cur, []):
+                if parent in nodes and parent not in active_nodes:
+                    active_nodes.add(parent)
+                    up_queue.append(parent)
+    else:
+        active_nodes = set(nodes.keys())
+
+    def _is_valid_split_binder(nid: str) -> bool:
+        node = nodes.get(nid)
+        if not node or str(node.get("class_type") or "") != "TelaH3SplitDeviceBind":
+            return False
         inp = node.get("inputs") or {}
         aux = str(inp.get("aux_device") or "auto (split aux)").strip().lower()
         # cpu (clip only) leaves VAEs on dit_gpu; default / same-gpu do not isolate!
         if aux in ("default", "cpu", "cpu (clip only)") or aux in dit_tags:
-            continue
-        # If aux_device is auto, require device_plan (or backend_info) to be wired so it actually receives Split plan
-        if aux == "auto (split aux)" and not (_is_link(inp.get("device_plan")) or _is_link(inp.get("backend_info"))):
-            continue
-        nid_s = str(nid)
-        clip_wired = _is_link(inp.get("clip")) and (nid_s, 0) in consumed
-        vvae_wired = _is_link(inp.get("video_vae")) and (nid_s, 1) in consumed
-        avae_wired = _is_link(inp.get("audio_vae")) and (nid_s, 2) in consumed
-        bound_vae_cnt = int(vvae_wired) + int(avae_wired)
-        min_vaes_needed = 2 if vae_loader_count >= 2 else 1
-        if clip_wired and bound_vae_cnt >= min_vaes_needed:
-            return True
+            return False
+        if aux == "auto (split aux)":
+            plan_lnk = inp.get("device_plan")
+            info_lnk = inp.get("backend_info")
+            lnk = plan_lnk if _is_link(plan_lnk) else (info_lnk if _is_link(info_lnk) else None)
+            if lnk is None:
+                return False
+            if loader_s is not None and str(lnk[0]) != loader_s:
+                return False
+        return True
 
-    # 2) Stock ComfyUI SelectCLIPDevice + SelectVAEDevice nodes (both must be wired & consumed away from dit_gpu)
-    clip_bound_ok = False
-    vae_bound_cnt = 0
-    for nid, node in prompt.items():
-        if not isinstance(node, dict):
-            continue
-        ctype = str(node.get("class_type") or "")
+    def _is_valid_stock_binder(nid: str, expected_type: str) -> bool:
+        node = nodes.get(nid)
+        if not node or str(node.get("class_type") or "") != expected_type:
+            return False
         inp = node.get("inputs") or {}
         dev = str(inp.get("device") or "default").strip().lower()
-        if dev in ("default", "cpu") or dev in dit_tags:
-            continue
-        nid_s = str(nid)
-        if ctype == "SelectCLIPDevice" and _is_link(inp.get("clip")) and (nid_s, 0) in consumed:
-            clip_bound_ok = True
-        elif ctype == "SelectVAEDevice" and _is_link(inp.get("vae")) and (nid_s, 0) in consumed:
-            vae_bound_cnt += 1
+        return dev not in ("default", "cpu") and dev not in dit_tags
 
-    min_vaes_needed = 2 if vae_loader_count >= 2 else 1
-    return bool(clip_bound_ok and vae_bound_cnt >= min_vaes_needed)
+    def _consumed_in_active(nid: str, slot: int) -> bool:
+        return any(dst in active_nodes for dst, _ in consumers_of.get((nid, slot), []))
+
+    # Every active VAELoader and CLIPLoader MUST route exclusively through a valid isolating binder!
+    clip_loader_types = {"CLIPLoader", "DualCLIPLoader", "CLIPLoaderGGUF"}
+    active_vae_loaders = [nid for nid in active_nodes if str(nodes[nid].get("class_type") or "") == "VAELoader"]
+    active_clip_loaders = [nid for nid in active_nodes if str(nodes[nid].get("class_type") or "") in clip_loader_types]
+
+    for vid in active_vae_loaders:
+        out_edges = [(dst, ikey) for dst, ikey in consumers_of.get((vid, 0), []) if dst in active_nodes]
+        if not out_edges:
+            continue
+        for dst, ikey in out_edges:
+            ok_split = _is_valid_split_binder(dst) and ikey in ("video_vae", "audio_vae")
+            ok_stock = _is_valid_stock_binder(dst, "SelectVAEDevice") and ikey == "vae"
+            if not (ok_split or ok_stock):
+                return False
+
+    for cid in active_clip_loaders:
+        out_edges = [(dst, ikey) for dst, ikey in consumers_of.get((cid, 0), []) if dst in active_nodes]
+        if not out_edges:
+            continue
+        for dst, ikey in out_edges:
+            ok_split = _is_valid_split_binder(dst) and ikey == "clip"
+            ok_stock = _is_valid_stock_binder(dst, "SelectCLIPDevice") and ikey == "clip"
+            if not (ok_split or ok_stock):
+                return False
+
+    # Verify positive evidence of bound & consumed CLIP and VAE(s) inside active_nodes
+    bound_clip_cnt = 0
+    bound_vae_cnt = 0
+    for nid in active_nodes:
+        if _is_valid_split_binder(nid):
+            inp = nodes[nid].get("inputs") or {}
+            if _is_link(inp.get("clip")) and _consumed_in_active(nid, 0):
+                bound_clip_cnt += 1
+            if _is_link(inp.get("video_vae")) and _consumed_in_active(nid, 1):
+                bound_vae_cnt += 1
+            if _is_link(inp.get("audio_vae")) and _consumed_in_active(nid, 2):
+                bound_vae_cnt += 1
+        elif _is_valid_stock_binder(nid, "SelectCLIPDevice"):
+            inp = nodes[nid].get("inputs") or {}
+            if _is_link(inp.get("clip")) and _consumed_in_active(nid, 0):
+                bound_clip_cnt += 1
+        elif _is_valid_stock_binder(nid, "SelectVAEDevice"):
+            inp = nodes[nid].get("inputs") or {}
+            if _is_link(inp.get("vae")) and _consumed_in_active(nid, 0):
+                bound_vae_cnt += 1
+
+    min_clips = max(1, len(active_clip_loaders))
+    min_vaes = max(1, len(active_vae_loaders))
+    return bool(bound_clip_cnt >= min_clips and bound_vae_cnt >= min_vaes)
 
 
 def _ensure_managed_tela_serve(
@@ -1291,7 +1362,10 @@ def _ensure_managed_tela_serve(
     resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=True)
     split_isolated = bool(
         split_plan is not None
-        and (split_plan[0] != _comfy_default_gpu_index() or _prompt_has_aux_device_binding(prompt, split_plan[0]))
+        and (
+            split_plan[0] != _comfy_default_gpu_index()
+            or _prompt_has_aux_device_binding(prompt, split_plan[0], loader_id=unique_id)
+        )
     )
     if split_plan is not None and not split_isolated:
         logger.info(
@@ -1751,13 +1825,38 @@ class TelaH3RemoteModelLoader:
                 owned_gpus.add(int(_resolved_tp))
             else:
                 owned_gpus.add(0)
+        # If an active (typically external) tela serve is running on a DIFFERENT GPU than Split plan's DiT GPU,
+        # never emit a conflicting Split device_plan (which could put Aux models onto the same GPU as DiT!).
+        if (
+            split_plan is not None
+            and (actual_tp_world in (None, 1))
+            and actual_dev0 is not None
+            and int(actual_dev0) >= 0
+            and int(actual_dev0) != int(split_plan[0])
+        ):
+            logger.warning(
+                "[TelaBridge] WARNING: Active %s tela serve at %s is running on GPU%d, "
+                "which conflicts with Split plan (DiT=GPU%d, Aux=GPU%d). "
+                "Disabling Split Mode for this run (safe passthrough + /free guard) to avoid VRAM collision on GPU%d.",
+                source_tag,
+                tela_url,
+                int(actual_dev0),
+                split_plan[0],
+                split_plan[1],
+                int(actual_dev0),
+            )
+            split_plan = None
+
         client.gpu_indices = owned_gpus
         split_isolated = bool(
             split_plan is not None
             and (actual_tp_world in (None, 1))
             and (split_plan[0] in owned_gpus)
             and (split_plan[1] not in owned_gpus)
-            and (split_plan[0] != _comfy_default_gpu_index() or _prompt_has_aux_device_binding(prompt, split_plan[0]))
+            and (
+                split_plan[0] != _comfy_default_gpu_index()
+                or _prompt_has_aux_device_binding(prompt, split_plan[0], loader_id=unique_id)
+            )
         )
         client.is_split_isolated = split_isolated
 
