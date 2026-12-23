@@ -299,15 +299,56 @@ class TelaH3SplitDeviceBind:
         device_plan: dict[str, Any] | None = None,
         backend_info: str | None = None,
     ):
+        def _revoke_split_isolation(reason: str) -> None:
+            if isinstance(device_plan, dict):
+                fn = device_plan.get("_set_split_isolation")
+                if callable(fn):
+                    fn(False)
+                elif "split_isolated" in device_plan:
+                    device_plan["split_isolated"] = False
+            logger.warning(
+                "[TelaSplit] Revoking Split VRAM isolation (%s); keeping safe /free guard active.",
+                reason,
+            )
+
         target_dev, desc, should_apply = _resolve_aux_device(
             aux_device, device_plan=device_plan, backend_info=backend_info
         )
         if not should_apply:
+            if isinstance(device_plan, dict) and device_plan.get("split_isolated"):
+                _revoke_split_isolation(desc)
             return (clip, video_vae, audio_vae, desc)
 
         out_clip = _bind_clip(clip, target_dev)
         out_vvae = _bind_vae(video_vae, target_dev)
         out_avae = _bind_vae(audio_vae, target_dev)
+
+        # Verify actual post-bind device placement; if any retarget failed or landed on DiT GPU / CPU-only,
+        # immediately revoke the upstream Loader's Split isolation flag so safe /free runs before OOM!
+        bind_failed: list[str] = []
+        dit_gpu = device_plan.get("dit_gpu") if isinstance(device_plan, dict) else None
+        dit_str = f"cuda:{dit_gpu}" if isinstance(dit_gpu, int) else None
+        if target_dev is None or getattr(target_dev, "type", "") == "cpu":
+            if isinstance(device_plan, dict) and device_plan.get("split_isolated"):
+                _revoke_split_isolation(f"aux_device={aux_device} does not isolate VAEs from DiT GPU")
+        else:
+            target_str = str(target_dev)
+            if out_clip is not None:
+                c_dev = str(getattr(getattr(out_clip, "patcher", None), "load_device", ""))
+                if c_dev != target_str or (dit_str is not None and c_dev == dit_str):
+                    bind_failed.append(f"CLIP={c_dev}")
+            if out_vvae is not None:
+                vv_dev = str(getattr(out_vvae, "device", ""))
+                vv_pdev = str(getattr(getattr(out_vvae, "patcher", None), "load_device", vv_dev))
+                if vv_dev != target_str or vv_pdev != target_str or (dit_str is not None and vv_dev == dit_str):
+                    bind_failed.append(f"VideoVAE={vv_dev}")
+            if out_avae is not None:
+                av_dev = str(getattr(out_avae, "device", ""))
+                av_pdev = str(getattr(getattr(out_avae, "patcher", None), "load_device", av_dev))
+                if av_dev != target_str or av_pdev != target_str or (dit_str is not None and av_dev == dit_str):
+                    bind_failed.append(f"AudioVAE={av_dev}")
+            if bind_failed:
+                _revoke_split_isolation(f"retarget to {target_str} incomplete ({', '.join(bind_failed)})")
 
         bound_parts = []
         if out_clip is not None:
@@ -317,5 +358,7 @@ class TelaH3SplitDeviceBind:
         if out_avae is not None:
             bound_parts.append(f"AudioVAE->{getattr(out_avae, 'device', '?')}")
         summary = f"{desc} [{', '.join(bound_parts)}]" if bound_parts else desc
+        if bind_failed:
+            summary += " [RETARGET FAILED -> safe /free active]"
         logger.info("[TelaSplit] Bound auxiliary models: %s", summary)
         return (out_clip, out_vvae, out_avae, summary)

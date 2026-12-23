@@ -91,7 +91,9 @@ tela serve --tp-devices 0,1 --preload-codecs off
 | `p2p`（PCIe PHB 直连） | `44.797 ms` | `4,479.7 ms` | `4.80 / 9.60 GB/s` | `1.53×` | `PASS` |
 | **`host_exchange`（`16 MiB` 分块）** | **`41.783 ms`** | **`4,178.3 ms`** | **`5.15 / 10.29 GB/s`** | **`1.64×`** | **`PASS`** |
 
-- **物理 `2× T4` 真实 `1184×672, 73f, 6 步` 生成对比（`seed=42`, `50/50` 常驻）**：`host_bounce` 通信耗时 `35.85 s`（占 DiT `27.7%`，实测带宽 `3.16 GB/s`，DiT 总计 `129.40 s`） → **`host_exchange` 通信耗时 `21.14 s`（占 DiT `17.1%`，下降 `41.0%`，实测带宽 `5.35 GB/s` / `1.69×`，DiT 总计 `123.58 s`）**，两支成片 `ffmpeg PSNR = inf dB`（全像素比特级一致）。
+- **物理 `2× T4` 真实 `1184×672, 73f` 生成对比（`seed=42`, `50/50` 常驻）**：
+  - 无 LoRA 6 步：`host_bounce` 通信 `35.85 s`（占 DiT `27.7%`，带宽 `3.16 GB/s`，DiT `129.40 s`）→ **`host_exchange` 通信 `21.14 s`（占 DiT `17.1%`，通信降 `41.0%`，带宽 `5.35 GB/s` / `1.69×`，DiT 降 `4.5%` 至 `123.58 s`）**，解码视频帧像素完全一致（`PSNR = inf dB`）。
+  - Turbo 8 步 `:branch` LoRA（`0.75`）：`host_bounce` DiT `197.63 s`（总 `303.89 s`）→ **`host_exchange` DiT `187.42 s`（省 `10.21 s` / `-5.2%`，总 `294.04 s`，峰值显存 `12.81 GiB`）**，解码视频帧像素完全一致（`PSNR = inf dB`）。
 - **Windows 单卡模拟参考（`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM）**：`host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms`（通信层 `1.44×–1.46×`；真实 Windows 物理双卡实测数据持续征集中）。
 
 ### 2. 纯潜空间对齐与连续续接（`RTX 2080 Ti 22 GB`）

@@ -168,16 +168,71 @@ class TelaClient:
             return data
 
 
-def _register_client(client: TelaClient) -> TelaClient:
+def _register_client(client: TelaClient) -> Any:
+    """Share HTTP transport & server residency by URL while isolating per-loader policies.
+
+    Shared per-URL state: HTTP keep-alive connection, `is_resident`, `free_vram()`, `eval_step()`.
+    Per-loader isolated state: `is_split_isolated`, `timeout_s`, `auto_free_vram`, `gpu_indices`
+    (so concurrent/cached workflows targeting the same URL never overwrite each other's isolation policy).
+    """
     with _ACTIVE_CLIENTS_LOCK:
-        existing = _ACTIVE_CLIENTS.get(client.base_url)
-        if existing is not None:
-            existing.timeout_s = client.timeout_s
-            existing.auto_free_vram = client.auto_free_vram
-            return existing
-        _ACTIVE_CLIENTS[client.base_url] = client
+        shared = _ACTIVE_CLIENTS.get(client.base_url)
+        if shared is None:
+            shared = client
+            _ACTIVE_CLIENTS[client.base_url] = shared
+        elif getattr(client, "auto_free_vram", True):
+            shared.auto_free_vram = True
     _install_free_memory_hook()
-    return client
+
+    class _PerLoaderTelaClient:
+        def __init__(self, backend_client, timeout_s: float, auto_free_vram: bool):
+            self._shared = backend_client
+            self.base_url = backend_client.base_url
+            self.timeout_s = float(timeout_s)
+            self.auto_free_vram = bool(auto_free_vram)
+            self.is_split_isolated: bool = False
+            self._local_gpu_indices: set[int] | None = None
+
+        @property
+        def is_resident(self) -> bool:
+            return bool(getattr(self._shared, "is_resident", True))
+
+        @is_resident.setter
+        def is_resident(self, val: bool) -> None:
+            self._shared.is_resident = bool(val)
+
+        @property
+        def gpu_indices(self) -> set[int]:
+            if self._local_gpu_indices is not None:
+                return self._local_gpu_indices
+            return getattr(self._shared, "gpu_indices", {0})
+
+        @gpu_indices.setter
+        def gpu_indices(self, val: set[int]) -> None:
+            vals = set(val)
+            self._local_gpu_indices = vals
+            self._shared.gpu_indices = vals
+
+        def health(self) -> dict[str, Any]:
+            return self._shared.health()
+
+        def free_vram(self) -> bool:
+            return self._shared.free_vram()
+
+        def eval_step(self, req_bytes: bytes) -> bytes:
+            old_timeout = getattr(self._shared, "timeout_s", None)
+            try:
+                self._shared.timeout_s = self.timeout_s
+                return self._shared.eval_step(req_bytes)
+            finally:
+                if old_timeout is not None:
+                    self._shared.timeout_s = old_timeout
+
+    return _PerLoaderTelaClient(
+        shared,
+        timeout_s=getattr(client, "timeout_s", 600.0),
+        auto_free_vram=getattr(client, "auto_free_vram", True),
+    )
 
 
 def _install_free_memory_hook() -> None:
@@ -1360,11 +1415,16 @@ def _ensure_managed_tela_serve(
 
     # Resolve GPU topology (homogeneous TP vs heterogeneous Split Mode under auto)
     resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=True)
+    has_any_binder = isinstance(prompt, dict) and any(
+        isinstance(v, dict) and str(v.get("class_type") or "") in ("TelaH3SplitDeviceBind", "SelectCLIPDevice", "SelectVAEDevice")
+        for v in prompt.values()
+    )
     split_isolated = bool(
         split_plan is not None
         and (
-            split_plan[0] != _comfy_default_gpu_index()
-            or _prompt_has_aux_device_binding(prompt, split_plan[0], loader_id=unique_id)
+            _prompt_has_aux_device_binding(prompt, split_plan[0], loader_id=unique_id)
+            if has_any_binder
+            else (split_plan[0] != _comfy_default_gpu_index())
         )
     )
     if split_plan is not None and not split_isolated:
@@ -1698,13 +1758,33 @@ class TelaH3RemoteModelLoader:
         unique_id=None,
     ):
         ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
+        # Include Split/Device binding graph fingerprint so editing downstream TelaH3SplitDeviceBind
+        # (e.g. changing aux_device or rewiring a VAE) invalidates cached Loader isolation state.
+        binder_sig: list[tuple[Any, ...]] = []
+        if isinstance(prompt, dict):
+            for nid in sorted(prompt.keys(), key=str):
+                node = prompt.get(nid)
+                if not isinstance(node, dict):
+                    continue
+                ctype = str(node.get("class_type") or "")
+                inp = node.get("inputs") or {}
+                if ctype in ("TelaH3SplitDeviceBind", "SelectCLIPDevice", "SelectVAEDevice"):
+                    items = tuple((str(k), repr(inp[k])) for k in sorted(inp.keys()))
+                    binder_sig.append((str(nid), ctype, items))
+            iso_sig = (
+                _prompt_has_aux_device_binding(prompt, 0, loader_id=unique_id),
+                _prompt_has_aux_device_binding(prompt, 1, loader_id=unique_id),
+                tuple(binder_sig),
+            )
+        else:
+            iso_sig = ()
         if backend == "auto":
             use_tela = _is_tela_ready(tela_url, timeout_s=0.6) or _can_auto_launch_tela(tela_url, auto_launch)
             if use_tela:
-                return (backend, tela_url, True, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras))
+                return (backend, tela_url, True, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig)
             return (backend, tela_url, False, auto_launch, sigma_shift_video, sigma_shift_audio)
         if backend == "tela":
-            return (backend, tela_url, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras))
+            return (backend, tela_url, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig)
         return (backend, sigma_shift_video, sigma_shift_audio)
 
     def check_lazy_status(
@@ -1848,15 +1928,29 @@ class TelaH3RemoteModelLoader:
             split_plan = None
 
         client.gpu_indices = owned_gpus
+        # Conservative Split isolation guard:
+        # 1) Server DiT GPU must be confirmed (managed launch or explicit tp_dev0 from /health); never assume
+        #    isolation when an external server omits GPU telemetry.
+        # 2) If ANY explicit binder node exists in the graph, never short-circuit on Comfy default GPU != DiT GPU
+        #    (otherwise explicit `aux_device=gpu:0` with Comfy default GPU=1 would wrongly mark isolated=True!).
+        gpu_confirmed = is_managed or (actual_dev0 is not None and int(actual_dev0) >= 0)
+        has_any_binder = isinstance(prompt, dict) and any(
+            isinstance(v, dict)
+            and str(v.get("class_type") or "") in ("TelaH3SplitDeviceBind", "SelectCLIPDevice", "SelectVAEDevice")
+            for v in prompt.values()
+        )
+        graph_isolated = (
+            _prompt_has_aux_device_binding(prompt, split_plan[0], loader_id=unique_id)
+            if (split_plan is not None and has_any_binder)
+            else (split_plan is not None and split_plan[0] != _comfy_default_gpu_index())
+        )
         split_isolated = bool(
             split_plan is not None
+            and gpu_confirmed
             and (actual_tp_world in (None, 1))
             and (split_plan[0] in owned_gpus)
             and (split_plan[1] not in owned_gpus)
-            and (
-                split_plan[0] != _comfy_default_gpu_index()
-                or _prompt_has_aux_device_binding(prompt, split_plan[0], loader_id=unique_id)
-            )
+            and graph_isolated
         )
         client.is_split_isolated = split_isolated
 
@@ -1959,6 +2053,13 @@ class TelaH3RemoteModelLoader:
             "server": tela_url.rstrip("/"),
             "split_isolated": split_isolated,
         }
+
+        def _set_split_isolation(flag: bool) -> None:
+            val = bool(flag)
+            client.is_split_isolated = val
+            device_plan["split_isolated"] = val
+
+        device_plan["_set_split_isolation"] = _set_split_isolation
         return (patcher, label, device_plan)
 
 

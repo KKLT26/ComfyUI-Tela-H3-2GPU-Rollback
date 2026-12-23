@@ -91,7 +91,9 @@ tela serve --tp-devices 0,1 --preload-codecs off
 | `p2p` (PCIe PHB direct) | `44.797 ms` | `4,479.7 ms` | `4.80 / 9.60 GB/s` | `1.53×` | `PASS` |
 | **`host_exchange` (`16 MiB` chunk)** | **`41.783 ms`** | **`4,178.3 ms`** | **`5.15 / 10.29 GB/s`** | **`1.64×`** | **`PASS`** |
 
-- **Physical `2× T4` Real `1184×672, 73f, 6-step` Render Parity (`seed=42`, `50/50` resident)**: `host_bounce` comm `35.85 s` (`27.7%` of DiT, `3.16 GB/s`, DiT `129.40 s`) → **`host_exchange` comm `21.14 s` (`17.1%` of DiT, `-41.0%` comm time, `5.35 GB/s` / `1.69×`, DiT `123.58 s`)**; `ffmpeg` output comparison: **`PSNR = inf dB`** (bit-identical frames).
+- **Physical `2× T4` Real `1184×672, 73f` Render Parity (`seed=42`, `50/50` resident)**:
+  - 6-step base (no LoRA): `host_bounce` comm `35.85 s` (`27.7%` of DiT, `3.16 GB/s`, DiT `129.40 s`) → **`host_exchange` comm `21.14 s` (`17.1%` of DiT, `-41.0%` comm time, `5.35 GB/s` / `1.69×`, `-4.5%` DiT at `123.58 s`)**; decoded frames matched pixel-for-pixel (`PSNR = inf dB`).
+  - 8-step Turbo `:branch` LoRA (`0.75`): `host_bounce` DiT `197.63 s` (`303.89 s` total) → **`host_exchange` DiT `187.42 s` (`-10.21 s` / `-5.2%`, `294.04 s` total, `12.81 GiB` peak VRAM)**; decoded frames matched pixel-for-pixel (`PSNR = inf dB`).
 - **Windows Single-GPU Emulated Reference (`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM)**: `host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms` (`1.44×–1.46×` comm layer speedup; physical Windows dual-GPU community benchmarks welcome).
 
 ### 2. Pure-Latent Parity & Continuation (`RTX 2080 Ti 22 GB`)
