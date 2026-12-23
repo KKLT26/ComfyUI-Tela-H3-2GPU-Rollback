@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8)
         shell: bash
@@ -39,6 +39,7 @@ jobs:
             echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
+          sudo apt-get clean
           cmake --version
           g++-13 --version
           /usr/local/cuda-12.8/bin/nvcc --version
@@ -72,7 +73,10 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DTELA_TESTS=OFF
-          cmake --build build --parallel --target tela tela-cli p2p-bench
+          cmake --build build --parallel --target tela-cli p2p-bench
+          # On Linux, `tela-cli` outputs `build/tela`, which shadows CMake's logical `tela` shared-lib target in Ninja.
+          ninja -C build libtela.so
+          ls -lh build/tela build/libtela.so build/p2p-bench
           LD_LIBRARY_PATH="/usr/local/cuda-12.8/targets/x86_64-linux/lib" ./build/tela --version
 
       - name: Package Linux artifact
@@ -83,10 +87,11 @@ jobs:
           cp build/tela build/libtela.so build/p2p-bench dist/tela-2gpu-tp-linux-x64/
           cp tela-patch/LICENSE-BUSL-1.1 tela-patch/NOTICE.md dist/tela-2gpu-tp-linux-x64/
           tar -czf dist/tela-2gpu-tp-linux-x64.tar.gz -C dist tela-2gpu-tp-linux-x64
+          tar -tzf dist/tela-2gpu-tp-linux-x64.tar.gz
           sha256sum dist/tela-2gpu-tp-linux-x64.tar.gz
 
       - name: Upload Linux binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tela-2gpu-tp-linux-x64
           path: dist/tela-2gpu-tp-linux-x64.tar.gz
