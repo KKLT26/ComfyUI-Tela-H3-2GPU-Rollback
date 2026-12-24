@@ -8,11 +8,12 @@
 
 ## Patch Summary (48 Files)
 
-1. **Zero-NCCL 2-GPU Megatron Tensor Parallelism (`--tp-devices 0,1` / `TELA_TP_DEVICES=0,1`)**
+1. **Zero-NCCL 2-GPU Megatron Tensor Parallelism (`TP2`) & Ulysses Sequence Parallelism (`SP2`)**
    - Native Windows + Linux `PeerChannel` (`native/src/kernels/common/peer_comm.{h,cu}`): auto-selects direct CUDA P2P (NVLink / PCIe P2P) and falls back to Pinned Host Bounce (`host_bounce`), chunked pipeline (`host_pipeline`), or bidirectional full-exchange (`host_exchange`) on non-P2P topologies.
-   - Shards weights and compute across 2 GPUs (`56 → 28` attention heads, `14336 → 7168` FFN), halving per-GPU weight VRAM (`~10.5 GB/GPU`) for `50/50` DiT residency on `2× 16 GB–24 GB` GPUs.
-   - Environment-variable activation (`TELA_TP_DEVICES=0,1`, `TELA_TP_EMULATE=2`, `TELA_TP_TRANSPORT=host_exchange`, `TELA_TP_AR_GATE_FUSE`, `TELA_TP_FC2_OVERLAP`) across CLI, `tela serve`, and `tela.dll`/`libtela.so` C API callers.
-   - **TP `:branch` BF16 LoRA Slicing** (`dit_branch.cpp`): preserves full BF16 LoRA quality across both shards.
+   - **TP2 (`--tp-devices 0,1` / `TELA_TP_DEVICES=0,1`)**: shards weights and compute across 2 GPUs (`56 → 28` attention heads, `14336 → 7168` FFN), halving per-GPU weight VRAM (`~10.5 GB/GPU`) for `50/50` DiT residency on `2× 16 GB–24 GB` GPUs.
+   - **SP2 (`--sp-devices 0,1` / `TELA_SP_DEVICES=0,1`, `--sp-emulate 2`)**: Ulysses 2-GPU sequence parallelism (`AllGather h` + 28-head QKV/Attention + `AllToAll attn_out` + local half-sequence OutProj/MLP with `norm::Range`/`row_mod` alignment and local Gate fusion), cutting per-layer activation communication volume by **-58.3%** (`-57.6%` measured on `host_exchange`, `2.36×` faster comm) and halving OutProj/MLP activation scratch while preserving bit-exact Dense parity with single GPU.
+   - Environment-variable activation (`TELA_TP_DEVICES`, `TELA_SP_DEVICES`, `TELA_TP_EMULATE`, `TELA_SP_EMULATE`, `TELA_TP_TRANSPORT=host_exchange`, `TELA_TP_AR_GATE_FUSE`, `TELA_TP_FC2_OVERLAP`) across CLI, `tela serve`, and `tela.dll`/`libtela.so` C API callers.
+   - **TP2 / SP2 `:branch` BF16 LoRA Slicing** (`dit_branch.cpp`): preserves full BF16 LoRA quality across both shards (`QKV` halved in SP2; all 4 linears sharded in TP2).
 2. **SM75 (Turing) CUDA Kernel Optimizations & 4-Layer H3 Profiler (`v0.4.0` / `v0.4.1 M2.4`)**
    - **SM75 Spark INT8 Attention (`exact.cu`)**: `16 KiB` single-buffer SMEM + register prefetch (`TELA_SM75_SPARK_MODE=16k|32k|baseline`, default `16k`).
    - **SM75 INT8 GEMM (`int8_sm75.cu`)**: double-buffered fragment preload, 2 blocks/SM `dual_swiglu`, shape-adaptive L2 swizzle `v2_auto(sw4/sw8)` (`TELA_SM75_GEMM_MODE=auto|baseline|v2|v2s8`).
@@ -23,7 +24,7 @@
    - In-memory `safetensors` velocity endpoint supporting 1-GPU CUDA Graph and 2-GPU TP (`:fold` / `:branch`), session/refiner/cond caching, Drift-Control per-row `video_rows_t` / `audio_rows_t`, PDD & HorizonBasis heads.
    - `--preload-codecs off` leaves Qwen3-VL / Video VAE / Audio VAE in ComfyUI while `tela serve` allocates only DiT weights.
 4. **Micro-Benchmark (`p2p-bench`) & Checkpoint Compatibility**
-   - Measures real AllReduce bandwidth (`--diag --markdown`), tests FC2 overlap (`--test-fc2-overlap`) and INT8 SwiGLU multi-branch accuracy (`--test-int8-swiglu-branch`); adds compatibility for ComfyUI-packaged `qwen3vl` and INT8 ConvRot checkpoints.
+   - Measures real AllReduce bandwidth (`--diag --markdown`), tests FC2 overlap (`--test-fc2-overlap`), INT8 SwiGLU multi-branch accuracy (`--test-int8-swiglu-branch`), and SP2 AllGather/AllToAll correctness + TP2-vs-SP2 comm speed (`--test-sp2-comm`); adds compatibility for ComfyUI-packaged `qwen3vl` and INT8 ConvRot checkpoints.
 
 ## Build Instructions
 
