@@ -238,7 +238,10 @@ def parse_metrics(out: str, wall_s: float):
         m = re.search(pat, out)
         return m.group(1) if m else default
 
-    m_perf = re.search(r"\[tela:perf\].*?streamed_blocks=(\d+/\d+).*?load=([\d.]+)s.*?enc=([\d.]+)s.*?dit=([\d.]+)s.*?vae=([\d.]+)s.*?total=([\d.]+)s.*?peak_vram=([\d.]+)GiB", out)
+    m_perf = re.search(
+        r"\[tela:perf\].*?streamed_blocks=(\d+/\d+).*?(?:load=([\d.]+)s.*?)?enc=([\d.]+)s.*?dit=([\d.]+)s.*?vae=([\d.]+)s.*?total=([\d.]+)s.*?peak_vram=([\d.]+)GiB",
+        out,
+    )
     m_load = re.search(r"\[tela:(?:tp|sp)\] loaded .*?rank0_mib=([\d.]+)\(br=([\d.]+),(\d+/\d+)\) rank1_mib=([\d.]+)\(br=([\d.]+),(\d+/\d+)\)", out)
     m_sum = re.search(r"\[tela:(tp|sp)\] world=2 mode=(\S+).*?dit_ms=([\d.]+) compute_ms=([\d.]+) (?:exposed_)?comm_ms=([\d.]+) \(([\d.]+)%\).*?rb=(\S+) rank0_mib=([\d.]+)\(br=([\d.]+)\) rank1_mib=([\d.]+)\(br=([\d.]+)\)", out)
     coord_lines = [l.strip() for l in out.splitlines() if "reblock_cache coord=" in l]
@@ -248,13 +251,16 @@ def parse_metrics(out: str, wall_s: float):
     bcast_ms = m1(r"bcast_ms=([\d.]+)", "0")
     bw = m1(r"bidir_bw=([\d.]+GB/s per_gpu_bw=[\d.]+GB/s)", m1(r"eff(?:_exposed)?_bw=([\d.]+GB/s)", "N/A"))
     dit_streams = re.findall(r"dit_stream resident=(\d+/\d+) streamed=(\d+) ring=(\S+)", out)
+    dit_ms_val = float(m_sum.group(3)) if m_sum else 0.0
+    perf_dit_val = float(m_perf.group(4)) if m_perf else (dit_ms_val / 1000.0)
 
     return {
         "wall_s": round(wall_s, 2),
-        "dit_s": float(m_perf.group(4)) if m_perf else 0.0,
+        "dit_ms": dit_ms_val,
+        "dit_s": perf_dit_val,
         "vae_s": float(m_perf.group(5)) if m_perf else 0.0,
         "total_s": float(m_perf.group(6)) if m_perf else 0.0,
-        "load_s": float(m_perf.group(2)) if m_perf else 0.0,
+        "load_s": float(m_perf.group(2)) if (m_perf and m_perf.group(2)) else 0.0,
         "enc_s": float(m_perf.group(3)) if m_perf else 0.0,
         "peak_vram_gib": float(m_perf.group(7)) if m_perf else 0.0,
         "streamed_blocks": m_perf.group(1) if m_perf else "?",
@@ -385,7 +391,7 @@ def main():
 
     fieldnames = [
         "run_id", "group", "mode", "reblock_req", "profile",
-        "dit_s", "total_s", "wall_s", "vae_s", "load_s", "enc_s",
+        "dit_ms", "dit_s", "total_s", "wall_s", "vae_s", "load_s", "enc_s",
         "comm_ms", "comm_pct", "ag_ms", "a2a_ms", "bcast_ms", "bw",
         "res_r0", "res_r1", "streamed_blocks", "peak_vram_gib",
         "rank0_mib", "rank1_mib", "rb", "coord",
@@ -448,12 +454,15 @@ def main():
             f"{com_m:.2f}s ({pct_m:.1f}%) | `{arr[0]['res_r0']}`, `{arr[0]['res_r1']}` | `{arr[0]['rb']}` |"
         )
 
+    def pct_delta(num: float, den: float) -> str:
+        return f"{((num - den) / den * 100):+.2f}%" if den > 0.0 else "N/A"
+
     lines.extend([
         "",
-        f"- **B vs A (SP2 vs TP2, Reblock off)**: DiT `{((meds['B'][0] - meds['A'][0]) / meds['A'][0] * 100):+.2f}%` ({meds['B'][0]:.2f}s vs {meds['A'][0]:.2f}s), Comm `{meds['B'][3]:.2f}s` vs `{meds['A'][3]:.2f}s`",
-        f"- **D vs C (SP2 vs TP2, Reblock default)**: DiT `{((meds['D'][0] - meds['C'][0]) / meds['C'][0] * 100):+.2f}%` ({meds['D'][0]:.2f}s vs {meds['C'][0]:.2f}s), Comm `{meds['D'][3]:.2f}s` vs `{meds['C'][3]:.2f}s`",
-        f"- **C vs A (TP2 Reblock default vs off)**: DiT `{((meds['C'][0] - meds['A'][0]) / meds['A'][0] * 100):+.2f}%`",
-        f"- **D vs B (SP2 Reblock default vs off)**: DiT `{((meds['D'][0] - meds['B'][0]) / meds['B'][0] * 100):+.2f}%`",
+        f"- **B vs A (SP2 vs TP2, Reblock off)**: DiT `{pct_delta(meds['B'][0], meds['A'][0])}` ({meds['B'][0]:.2f}s vs {meds['A'][0]:.2f}s), Comm `{meds['B'][3]:.2f}s` vs `{meds['A'][3]:.2f}s`",
+        f"- **D vs C (SP2 vs TP2, Reblock default)**: DiT `{pct_delta(meds['D'][0], meds['C'][0])}` ({meds['D'][0]:.2f}s vs {meds['C'][0]:.2f}s), Comm `{meds['D'][3]:.2f}s` vs `{meds['C'][3]:.2f}s`",
+        f"- **C vs A (TP2 Reblock default vs off)**: DiT `{pct_delta(meds['C'][0], meds['A'][0])}`",
+        f"- **D vs B (SP2 Reblock default vs off)**: DiT `{pct_delta(meds['D'][0], meds['B'][0])}`",
         "",
         "## Parity",
         *[f"- {p}" for p in parity_lines],
