@@ -2790,7 +2790,7 @@ index e2a06b3..c141a36 100644
  
  struct Family {
 diff --git a/native/src/kernels/attn/attn.cu b/native/src/kernels/attn/attn.cu
-index d736dfc..bd1ed0f 100644
+index d736dfc..95b7e4a 100644
 --- a/native/src/kernels/attn/attn.cu
 +++ b/native/src/kernels/attn/attn.cu
 @@ -29,7 +29,8 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
@@ -2799,24 +2799,25 @@ index d736dfc..bd1ed0f 100644
    const SparkArgs spark{.rows = args.rows, .heads = args.heads, .video_tokens = plan.sparse_rows, .topk = plan.topk,
 -                        .query_permutation = plan.query_permutation, .key_permutation = plan.key_permutation};
 +                        .query_permutation = plan.query_permutation, .key_permutation = plan.key_permutation,
-+                        .split_heads = args.split_heads};
++                        .split_heads = args.split_heads, .split_sms = args.split_sms};
    spark::run_spark_ordered(src, spark, plan.order, args.workspace, args.out, args.path, stream);
  }
  
 diff --git a/native/src/kernels/attn/attn.h b/native/src/kernels/attn/attn.h
-index db150f7..cf9a6c4 100644
+index db150f7..ae80c72 100644
 --- a/native/src/kernels/attn/attn.h
 +++ b/native/src/kernels/attn/attn.h
-@@ -77,6 +77,7 @@ struct Args {
+@@ -77,6 +77,8 @@ struct Args {
    const __nv_bfloat16* v = nullptr;
    long long q_row_stride = 0, kv_row_stride = 0;
    int kv_rows = 0;
 +  int split_heads = 0;
++  int split_sms = 0;
  };
  
  std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0);
 diff --git a/native/src/kernels/attn/chunked.cu b/native/src/kernels/attn/chunked.cu
-index 06d9e71..92c2cc1 100644
+index 06d9e71..ce22187 100644
 --- a/native/src/kernels/attn/chunked.cu
 +++ b/native/src/kernels/attn/chunked.cu
 @@ -7,6 +7,7 @@
@@ -2833,7 +2834,7 @@ index 06d9e71..92c2cc1 100644
  
 -void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
 +void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
-+                          int split_heads) {
++                          int split_heads, int split_sms) {
    const int eff_out_heads = out_heads > 0 ? out_heads : ctx.total_heads;
    const dim3 tile_grid(ctx.dims.tiles, ctx.dims.heads);
 -  if (ctx.mode == SparkMode::odd_direct) {
@@ -2919,12 +2920,12 @@ index 06d9e71..92c2cc1 100644
    spark::route(ctx.dims, ctx.b, stream);
 -  spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads);
 +  spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads,
-+                   split_heads);
++                   split_heads, split_sms);
  }
  
  }
 diff --git a/native/src/kernels/attn/chunked.h b/native/src/kernels/attn/chunked.h
-index 63cb570..c22e155 100644
+index 63cb570..45706f8 100644
 --- a/native/src/kernels/attn/chunked.h
 +++ b/native/src/kernels/attn/chunked.h
 @@ -125,6 +125,7 @@ void spark_consume_reuse_tail(const SparkCtx& ctx, const __nv_bfloat16* reuse_kv
@@ -2933,23 +2934,24 @@ index 63cb570..c22e155 100644
  
 -void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0);
 +void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0,
-+                          int split_heads = 0);
++                          int split_heads = 0, int split_sms = 0);
  
  }
 diff --git a/native/src/kernels/attn/phases.h b/native/src/kernels/attn/phases.h
-index d027299..137f32c 100644
+index d027299..b2ddaa5 100644
 --- a/native/src/kernels/attn/phases.h
 +++ b/native/src/kernels/attn/phases.h
-@@ -92,6 +92,7 @@ struct SparkArgs {
+@@ -92,6 +92,8 @@ struct SparkArgs {
    float topk = 0;
    const std::int32_t* query_permutation = nullptr;
    const std::int32_t* key_permutation = nullptr;
 +  int split_heads = 0;
++  int split_sms = 0;
  };
  
  std::size_t spark_bytes(int rows, int heads);
 diff --git a/native/src/kernels/attn/spark/buffers.h b/native/src/kernels/attn/spark/buffers.h
-index 606ef7d..902cd4d 100644
+index 606ef7d..f278c0b 100644
 --- a/native/src/kernels/attn/spark/buffers.h
 +++ b/native/src/kernels/attn/spark/buffers.h
 @@ -60,7 +60,8 @@ void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::i
@@ -2958,12 +2960,12 @@ index 606ef7d..902cd4d 100644
  void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& buffers,
 -               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8 = false, int out_heads = 0);
 +               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8 = false, int out_heads = 0,
-+               int split_heads = 0);
++               int split_heads = 0, int split_sms = 0);
  
  void run_spark_fp4_120a(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
                          const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& buffers,
 diff --git a/native/src/kernels/attn/spark/exact.cu b/native/src/kernels/attn/spark/exact.cu
-index d5da08d..666ce76 100644
+index d5da08d..e69232a 100644
 --- a/native/src/kernels/attn/spark/exact.cu
 +++ b/native/src/kernels/attn/spark/exact.cu
 @@ -5,11 +5,14 @@
@@ -3218,18 +3220,20 @@ index d5da08d..666ce76 100644
  template <bool use_fp8>
 -void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
 +void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, int split_heads,
-+              cudaStream_t stream) {
++              int split_sms, cudaStream_t stream) {
    if constexpr (use_fp8) {
      if (!v_already_fp8) {
        const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
-@@ -954,6 +1188,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
+@@ -954,7 +1188,8 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
    }
    const int dense_rows = dims.rows - dims.sink_first * tile;
    if (dense_rows > 0) {
+-    const int sms = ptx::device_sm_count();
 +    tela::prof::Scope _p_dense(tela::prof::Op::spark_exact_dense, stream);
-     const int sms = ptx::device_sm_count();
++    const int sms = (split_sms > 0) ? split_sms : ptx::device_sm_count();
      const std::size_t per_split_o = std::size_t(dims.heads) * dense_rows * head_dim * sizeof(__half);
      const std::size_t per_split_ml = std::size_t(dims.heads) * dense_rows * sizeof(float2);
+     const std::size_t per_split_bytes = round_up(per_split_o, 256) + round_up(per_split_ml, 256);
 @@ -972,17 +1207,22 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
          dpm.split_ml = reinterpret_cast<float2*>(b.split_scratch + o_bytes);
        }
@@ -3312,7 +3316,7 @@ index d5da08d..666ce76 100644
  void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
 -               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads) {
 +               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads,
-+               int split_heads) {
++               int split_heads, int split_sms) {
    const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
    if (path == Path::mma_fp4) {
      run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8,
@@ -3322,8 +3326,8 @@ index d5da08d..666ce76 100644
                         dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
 -  if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);
 -  else dispatch<false>(dims, b, pm, false, stream);
-+  if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, split_heads, stream);
-+  else dispatch<false>(dims, b, pm, false, split_heads, stream);
++  if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, split_heads, split_sms, stream);
++  else dispatch<false>(dims, b, pm, false, split_heads, split_sms, stream);
  }
  
  }
@@ -3365,7 +3369,7 @@ index 8f7b9f4..382c7dc 100644
  
  }
 diff --git a/native/src/kernels/attn/spark/spark.cu b/native/src/kernels/attn/spark/spark.cu
-index 135e3f1..e68aa75 100644
+index 135e3f1..a8dc71c 100644
 --- a/native/src/kernels/attn/spark/spark.cu
 +++ b/native/src/kernels/attn/spark/spark.cu
 @@ -1,4 +1,5 @@
@@ -3402,7 +3406,7 @@ index 135e3f1..e68aa75 100644
    }
    route(dims, b, stream);
 -  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
-+  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v, 0, a.split_heads);
++  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v, 0, a.split_heads, a.split_sms);
  }
  
  void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
@@ -7034,7 +7038,7 @@ index 4af131d..006a3e7 100644
                               " (must be a power of 4 >= 4 dividing cols)");
    return static_cast<int>(gs_u64);
 diff --git a/native/src/models/h3/dit.cpp b/native/src/models/h3/dit.cpp
-index 40c573f..b3cc68f 100644
+index 40c573f..d1d0cdc 100644
 --- a/native/src/models/h3/dit.cpp
 +++ b/native/src/models/h3/dit.cpp
 @@ -1,5 +1,6 @@
@@ -7204,7 +7208,7 @@ index 40c573f..b3cc68f 100644
      } else {
        std::int32_t* g_key_perm = key_perm + std::size_t(h0) * st.sparse_rows;
        std::int32_t* g_query_perm =
-@@ -342,29 +376,41 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
+@@ -342,29 +376,42 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
            precision.sparse, total_rows, n, g_heads, st.sparse_rows, attention.topk, want_reuse, has_lagged,
            attn_ws.data, b.attn, st.order + std::size_t(h0) * total_rows, st.q_samples, st.sample_slot,
            st.sample_count, g_query_perm, g_key_perm, block.q_norm, block.k_norm, b.rope, eps, g_k_mean, g_v_peak,
@@ -7238,7 +7242,8 @@ index 40c573f..b3cc68f 100644
        }
 -      attn::chunked::spark_finish_and_run(sctx, g_out, stream, heads);
 +      const int split_heads = model.is_multi_gpu() ? heads : 0;
-+      attn::chunked::spark_finish_and_run(sctx, g_out, stream, l_heads, split_heads);
++      const int split_sms = model.is_multi_gpu() ? model.tp_ref_sms : 0;
++      attn::chunked::spark_finish_and_run(sctx, g_out, stream, l_heads, split_heads, split_sms);
      }
    }
  
@@ -7253,7 +7258,7 @@ index 40c573f..b3cc68f 100644
    b.qkv_stats_valid[stat_slot] = true;
  }
  
-@@ -374,24 +420,34 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
+@@ -374,24 +421,35 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
    const gpu::Precision& precision = model.profile.precision;
    const Buffers& b = model.buffers;
    const cudaStream_t stream = ac.stream;
@@ -7279,7 +7284,8 @@ index 40c573f..b3cc68f 100644
 -                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
 +                  .rows = at.layout->rows, .heads = l_heads, .device = gpu::device(model.profile.facts),
 +                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn,
-+                  .split_heads = model.is_multi_gpu() ? heads : 0};
++                  .split_heads = model.is_multi_gpu() ? heads : 0,
++                  .split_sms = model.is_multi_gpu() ? model.tp_ref_sms : 0};
    perf::Range nvtx_attn("attention");
    const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
 -  if (plan.keys != attn::Keys::all) args.path = precision.sparse;
@@ -7294,7 +7300,7 @@ index 40c573f..b3cc68f 100644
    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
  }
  
-@@ -445,9 +501,969 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -445,9 +503,969 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                      const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
                      LiteCaPass* liteca = nullptr);
  
@@ -8264,7 +8270,7 @@ index 40c573f..b3cc68f 100644
    const Weights& w = model.weights;
    const Buffers& b = model.buffers;
    const layout::Layout& layout = *view.layout;
-@@ -468,6 +1484,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -468,6 +1486,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
      ring->prefetch();
    }
    gpu::PaceWindow pace_window;
@@ -8276,7 +8282,7 @@ index 40c573f..b3cc68f 100644
    for (int block = 0; block < block_count; ++block) {
      const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
      const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-@@ -486,7 +1507,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -486,7 +1509,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        const int p_base = (block - model.resident_blocks) * 4;
        run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
      } else {
@@ -8288,7 +8294,7 @@ index 40c573f..b3cc68f 100644
        Block local =
            rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
        if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
-@@ -505,6 +1529,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -505,6 +1531,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
      }
    }
@@ -8332,7 +8338,7 @@ index 40c573f..b3cc68f 100644
  }
  
  void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
-@@ -613,18 +1674,24 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -613,18 +1676,24 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const linear::Format format = precision.weights;
    const linear::Path lin_path = precision.linear;
    const bool fused_quant = linear::is_quantized(format);
@@ -8361,7 +8367,7 @@ index 40c573f..b3cc68f 100644
    const bool unaliased = out.head_groups > 1;
    if (out.qkv_chunk > 0) {
      out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
-@@ -632,9 +1699,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -632,9 +1701,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
        out.attn_ws =
            std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, g_heads, unaliased));
    } else {
@@ -8373,7 +8379,7 @@ index 40c573f..b3cc68f 100644
    }
    out.attn_ws = round_up(out.attn_ws, std::size_t(256));
  
-@@ -648,14 +1715,15 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -648,14 +1717,15 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const nn::AdaNorm ada{.weight = &k_dummy_bf16, .eps = eps, .shift = &k_dummy_f32, .scale = &k_dummy_f32,
                          .stride = 6 * hidden, .ranges = &k_dummy_range, .count = 1};
    const nn::Tensor<__nv_bfloat16> h_text{nullptr, text, hidden}, attn_text{nullptr, text, k_inner};
@@ -8392,7 +8398,7 @@ index 40c573f..b3cc68f 100644
      const std::size_t ref_attn_ws = round_up(attn::workspace_bytes(precision.dense, text, heads), std::size_t(256));
      scoped(ref_ac, [&] {
        make_linear(sized_weight(w.condition, hidden, text_dim), linear::Format::bf16, lin_path, w.condition_branch)
-@@ -694,34 +1762,34 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -694,34 +1764,34 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
      const linear::Path blk_path = path_for(blk_fmt, lin_path);
      scoped(ac, [&] {
        const nn::Linear qkv_lin =
@@ -8435,7 +8441,7 @@ index 40c573f..b3cc68f 100644
        });
      };
      measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2});
-@@ -978,11 +2046,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -978,11 +2048,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    Buffers& b = model.buffers;
    const Weights& w = model.weights;
    const gpu::Precision& precision = model.profile.precision;
@@ -8449,7 +8455,7 @@ index 40c573f..b3cc68f 100644
    const int ref_end = h3_layout ? std::min(h3_layout->ref_video_end, n) : 0;
    const bool ref_active = model.ref_lora != nullptr && ref_end > ref_begin && model.ref_lora->has_block(at.block);
    const RefBlock ref_blk =
-@@ -1020,7 +2090,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1020,7 +2092,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    }
  
    constexpr int stride = 6 * hidden;
@@ -8461,7 +8467,7 @@ index 40c573f..b3cc68f 100644
    const float* table = b.adaln;
    const linear::Format blk_fmt = block.format;
    const linear::Path blk_path = path_for(blk_fmt, precision.linear);
-@@ -1076,7 +2149,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1076,7 +2151,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
      nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
      out_lin.chunk_rows = b.qkv_chunk;
      const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
@@ -8471,7 +8477,7 @@ index 40c573f..b3cc68f 100644
      perf::Range nvtx_lin("linear");
      nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
-@@ -1106,6 +2180,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1106,6 +2182,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                   .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
      perf::Range nvtx_lin("linear");
@@ -8479,7 +8485,7 @@ index 40c573f..b3cc68f 100644
      nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) {
        mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
-@@ -1114,6 +2189,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1114,6 +2191,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
        if (liteca != nullptr && liteca->cache->is_module_active(2 * at.block + 1)) {
          liteca_gate_add_accum(*liteca, 2 * at.block + 1, mlp_gate, b.y, stream);
        } else {
@@ -8487,7 +8493,7 @@ index 40c573f..b3cc68f 100644
          nn::add_gated(mc, mlp_gate, y_t);
        }
      }
-@@ -1282,4 +2358,397 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
+@@ -1282,4 +2360,403 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
    capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);
  }
  
@@ -8605,7 +8611,7 @@ index 40c573f..b3cc68f 100644
 +  detail::upload(b.ones, std::vector<float>(hidden, 1.f), s);
 +  b.qkv_stats_valid.fill(false);
 +  b.qkv_cfg_branch = 0;
-+  plan::begin(attn, lay.plan, m.local_plan_dims(), m.plan, b.plan_state, s);
++  plan::begin(attn, lay.plan, m.local_plan_dims(), m.plan, b.plan_state, s, true, m.is_multi_gpu() ? m.tp_rank : -1);
 +}
 +
 +void upload_eval_step_mod(Model& m, int step_idx, const Modulation& mod, bool upload_heads, cudaStream_t s) {
@@ -8724,8 +8730,11 @@ index 40c573f..b3cc68f 100644
 +    init_eval_static_tables(model, session.req.layout, in.text_rows, eff_attn, true, stream);
 +    if (model.tp_rt && model.tp_rt->peer) {
 +      TpRuntime& rt = *model.tp_rt;
-+      gpu::DeviceGuard dg(rt.dev1);
-+      init_eval_static_tables(*rt.peer, session.req.layout, in.text_rows, eff_attn, false, rt.peer_stream);
++      {
++        gpu::DeviceGuard dg(rt.dev1);
++        init_eval_static_tables(*rt.peer, session.req.layout, in.text_rows, eff_attn, false, rt.peer_stream);
++      }
++      plan::coordinate_reblock_caches(eff_attn, session.req.layout.plan, model.plan, rt.dev0, rt.peer->plan, rt.dev1);
 +      rt.comm->reset_stats();
 +    }
 +    gpu::sync_setup(stream);
@@ -8759,13 +8768,16 @@ index 40c573f..b3cc68f 100644
 +    if (step_idx == 0 || step_idx <= session.last_step_idx) {
 +      model.buffers.qkv_stats_valid.fill(false);
 +      plan::begin(eff_attn, session.req.layout.plan, model.local_plan_dims(), model.plan, model.buffers.plan_state,
-+                  stream);
++                  stream, true, model.is_multi_gpu() ? model.tp_rank : -1);
 +      if (model.tp_rt && model.tp_rt->peer) {
 +        TpRuntime& rt = *model.tp_rt;
-+        gpu::DeviceGuard dg(rt.dev1);
-+        rt.peer->buffers.qkv_stats_valid.fill(false);
-+        plan::begin(eff_attn, session.req.layout.plan, rt.peer->local_plan_dims(), rt.peer->plan,
-+                    rt.peer->buffers.plan_state, rt.peer_stream);
++        {
++          gpu::DeviceGuard dg(rt.dev1);
++          rt.peer->buffers.qkv_stats_valid.fill(false);
++          plan::begin(eff_attn, session.req.layout.plan, rt.peer->local_plan_dims(), rt.peer->plan,
++                      rt.peer->buffers.plan_state, rt.peer_stream, true, rt.peer->tp_rank);
++        }
++        plan::coordinate_reblock_caches(eff_attn, session.req.layout.plan, model.plan, rt.dev0, rt.peer->plan, rt.dev1);
 +      }
 +    }
 +  }
@@ -8886,7 +8898,7 @@ index 40c573f..b3cc68f 100644
 +
  }
 diff --git a/native/src/models/h3/dit.h b/native/src/models/h3/dit.h
-index b6a3b06..b0eab7a 100644
+index b6a3b06..1ab5c75 100644
 --- a/native/src/models/h3/dit.h
 +++ b/native/src/models/h3/dit.h
 @@ -49,6 +49,8 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
@@ -8907,13 +8919,14 @@ index b6a3b06..b0eab7a 100644
    float *adaln = nullptr, *head_adaln = nullptr, *head_rows = nullptr;
    HeadScratch head_scratch;
    void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
-@@ -313,6 +317,20 @@ struct Model {
+@@ -313,6 +317,21 @@ struct Model {
    std::unique_ptr<liteca::Cache> liteca_cache;
    std::atomic<std::uint64_t> heap_parks{0};
    std::unique_ptr<ControlNet> controlnet;
 +  int tp_world = 1;
 +  int tp_rank = 0;
 +  int tp_device = -1;
++  int tp_ref_sms = 0;
 +  bool tp_emulate = false;
 +  ParallelMode parallel_mode = ParallelMode::none;
 +  std::unique_ptr<TpRuntime> tp_rt;
@@ -8928,7 +8941,7 @@ index b6a3b06..b0eab7a 100644
  
    Model();
    ~Model();
-@@ -356,6 +374,16 @@ struct W4A4LoadOptions {
+@@ -356,6 +375,16 @@ struct W4A4LoadOptions {
    std::uint64_t keep_int8_blocks_mask = 0;
    CalibrateProgress on_calibrate;
    std::vector<float> dial_condition_bias;
@@ -8945,7 +8958,7 @@ index b6a3b06..b0eab7a 100644
  };
  
  std::uint64_t parse_keep_int8_blocks(std::string_view value, int max_blocks = block_count);
-@@ -430,4 +458,74 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
+@@ -430,4 +459,74 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
  
  Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
  
@@ -9395,7 +9408,7 @@ index 0957107..8aebdc0 100644
    if (skip_block_mask != 0) return {false, k_off_slg};
    if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
 diff --git a/native/src/models/h3/dit_sampler.cpp b/native/src/models/h3/dit_sampler.cpp
-index 6ee6e33..8b3dfb2 100644
+index 6ee6e33..f2a18b5 100644
 --- a/native/src/models/h3/dit_sampler.cpp
 +++ b/native/src/models/h3/dit_sampler.cpp
 @@ -15,6 +15,7 @@
@@ -9406,25 +9419,27 @@ index 6ee6e33..8b3dfb2 100644
  #include "models/h3/dit_liteca.h"
  #include "models/h3/dit_spectral.h"
  #include "models/common/spectral_kernels.h"
-@@ -137,7 +138,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
+@@ -137,7 +138,8 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
        upload(b.dial_shift, request.dial_shift, stream);
      }
    }
 -  plan::begin(attention, layout.plan, k_plan_dims, model.plan, b.plan_state, stream);
-+  plan::begin(attention, layout.plan, model.local_plan_dims(), model.plan, b.plan_state, stream);
++  plan::begin(attention, layout.plan, model.local_plan_dims(), model.plan, b.plan_state, stream, true,
++              model.is_multi_gpu() ? model.tp_rank : -1);
    plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
  }
  
-@@ -147,7 +148,7 @@ void rebind_layout(Model& model, const plan::Settings& attention, const layout::
+@@ -147,7 +149,8 @@ void rebind_layout(Model& model, const plan::Settings& attention, const layout::
    upload(b.positions, lay.positions, stream);
    embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
    plan::release_caches(res);
 -  plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
-+  plan::begin(attention, lay.plan, model.local_plan_dims(), res, state, stream);
++  plan::begin(attention, lay.plan, model.local_plan_dims(), res, state, stream, true,
++              model.is_multi_gpu() ? model.tp_rank : -1);
  }
  
  }
-@@ -689,19 +690,20 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
+@@ -689,19 +692,20 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
    const int l2_default = fused_quant ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
    const bool auto_qkv = attention.qkv_chunk < 0;
  
@@ -9448,7 +9463,7 @@ index 6ee6e33..8b3dfb2 100644
            if (record_notes) perf::state().note("head_groups_capped", "unslicable_lokr");
            return false;
          }
-@@ -803,7 +805,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
+@@ -803,7 +807,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
    const detail::DitScratchBytes sc =
        detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode);
  
@@ -9459,7 +9474,7 @@ index 6ee6e33..8b3dfb2 100644
    const bool has_control = request != nullptr && !request->control_latent.empty();
    b = {};
    b.timesteps = s.timesteps;
-@@ -858,7 +862,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
+@@ -858,7 +864,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
    }
    if (request) {
      slots.add(b.plan_state,
@@ -9468,7 +9483,7 @@ index 6ee6e33..8b3dfb2 100644
                setup, head);
    }
    slots.add(b.text_rope, std::size_t(s.text) * 3 * rope_freqs * 4, setup, head);
-@@ -869,9 +873,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
+@@ -869,9 +875,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
    slots.add(b.dial_shift, hidden, setup, head);
    if (b.qkv_chunk > 0) {
      const int stat_blocks = block_count + (has_control ? max_control_blocks : 0);
@@ -9480,7 +9495,7 @@ index 6ee6e33..8b3dfb2 100644
    }
  
    if (s.spectral.active()) {
-@@ -903,10 +907,19 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
+@@ -903,10 +909,19 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
    slots.add(b.adaln, std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
    if (request) {
      slots.add(b.plan_scratch,
@@ -9502,22 +9517,26 @@ index 6ee6e33..8b3dfb2 100644
    slots.add(b.y, std::size_t(sc.needs_full_y ? s.rows : s.text) * hidden, attention_out, mlp);
    slots.add(b.attn_scratch, std::max<std::size_t>(b.attn_scratch_bytes, 256), inputs, attend);
    slots.add(b.out_scratch, std::max<std::size_t>(b.out_scratch_bytes, 256), attention_out, attention_out);
-@@ -1256,6 +1269,14 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
+@@ -1256,6 +1271,18 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
          rebind(cfg.req.active_layout(ev.sigma), cfg.rope, cfg.plan, cfg.plan_state);
        rebind(request.active_layout(ev.sigma), b.rope, model.plan, b.plan_state);
        b.qkv_stats_valid.fill(false);
 +      if (model.tp_rt && model.tp_rt->peer) {
-+        gpu::DeviceGuard dg(model.tp_rt->dev1);
 +        Model& peer = *model.tp_rt->peer;
-+        const plan::Settings peer_attn = apply_skip_reuse(attention, peer.buffers.skip_reuse);
-+        detail::rebind_layout(peer, peer_attn, request.active_layout(ev.sigma), peer.buffers.rope, peer.plan,
-+                              peer.buffers.plan_state, model.tp_rt->peer_stream);
-+        peer.buffers.qkv_stats_valid.fill(false);
++        {
++          gpu::DeviceGuard dg(model.tp_rt->dev1);
++          const plan::Settings peer_attn = apply_skip_reuse(attention, peer.buffers.skip_reuse);
++          detail::rebind_layout(peer, peer_attn, request.active_layout(ev.sigma), peer.buffers.rope, peer.plan,
++                                peer.buffers.plan_state, model.tp_rt->peer_stream);
++          peer.buffers.qkv_stats_valid.fill(false);
++        }
++        plan::coordinate_reblock_caches(attention, request.active_layout(ev.sigma).plan, model.plan,
++                                        model.tp_rt->dev0, peer.plan, model.tp_rt->dev1);
 +      }
        prev_no_kf = cur_no_kf;
      }
      detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
-@@ -1378,6 +1399,9 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
+@@ -1378,6 +1405,9 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
      const bool skip = (step + 1 < run_steps) && cache.should_skip(attention, step, steps);
      const int eval_h = trace.video_h(request), eval_w = trace.video_w(request);
      result.step_ms.push_back(timer.elapsed_ms(stream, [&] { run_one_step(step, eval_idx, sub, skip); }));
@@ -9527,7 +9546,7 @@ index 6ee6e33..8b3dfb2 100644
      const int done_eval = eval_idx + (sub ? 1 : 0);
      eval_idx += sub ? 2 : 1;
      cache.finish_snapshot();
-@@ -1501,6 +1525,16 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
+@@ -1501,6 +1531,16 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
    const plan::Settings eff_attn = effective_step_attention(request, attention, false);
    controlnet::prepare(model, request, eff_attn, stream);
    prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
@@ -9544,25 +9563,28 @@ index 6ee6e33..8b3dfb2 100644
  }
  
  Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-@@ -1519,6 +1553,17 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
+@@ -1519,6 +1559,20 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
    b.qkv_cfg_branch = 0;
    upload_request_inputs(model, request, stream);
    detail::init_render_tables(model, request, eff_attn, stream);
 +  if (model.tp_rt && model.tp_rt->peer) {
 +    TpRuntime& rt = *model.tp_rt;
-+    gpu::DeviceGuard dg(rt.dev1);
 +    Model& peer = *rt.peer;
-+    const plan::Settings peer_attn =
-+        apply_skip_reuse(effective_step_attention(request, attention, false), peer.buffers.skip_reuse);
-+    peer.buffers.qkv_stats_valid.fill(false);
-+    peer.buffers.qkv_cfg_branch = 0;
-+    detail::init_render_tables(peer, request, peer_attn, rt.peer_stream);
++    {
++      gpu::DeviceGuard dg(rt.dev1);
++      const plan::Settings peer_attn =
++          apply_skip_reuse(effective_step_attention(request, attention, false), peer.buffers.skip_reuse);
++      peer.buffers.qkv_stats_valid.fill(false);
++      peer.buffers.qkv_cfg_branch = 0;
++      detail::init_render_tables(peer, request, peer_attn, rt.peer_stream);
++    }
++    plan::coordinate_reblock_caches(eff_attn, request.layout.plan, model.plan, rt.dev0, peer.plan, rt.dev1);
 +    rt.comm->reset_stats();
 +  }
    if (has_cfg) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
  
    const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
-@@ -1538,6 +1583,77 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
+@@ -1538,6 +1592,91 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
    DwdCapture dwd_capture{};
    run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
                     stream);
@@ -9580,6 +9602,20 @@ index 6ee6e33..8b3dfb2 100644
 +    const double br1_mib = double(rt.peer->branch_heap.mapped()) / 1048576.0;
 +    const double rank0_mib = double(model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity()) / 1048576.0;
 +    const double rank1_mib = double(rt.peer->heap.mapped() + rt.peer->branch_heap.mapped() + rt.peer->arena.capacity()) / 1048576.0;
++    const auto fmt_rb = [&]() -> std::string {
++      if (eff_attn.variant != plan::Variant::spark) return "n/a";
++      const plan::ReblockCache* c0 = model.plan.reblock_cache.get();
++      const plan::ReblockCache* c1 = rt.peer->plan.reblock_cache.get();
++      if (c0 && c0->is_ready() && c1 && c1->is_ready()) {
++        return std::format("on(r0={}/{},r1={}/{})", c0->hits(), c0->stores(), c1->hits(), c1->stores());
++      }
++      const char* r0 = (c0 && c0->disabled_reason()[0]) ? c0->disabled_reason()
++                                                        : (eff_attn.reblock_reuse ? "inactive" : "disabled_by_user");
++      const char* r1 = (c1 && c1->disabled_reason()[0]) ? c1->disabled_reason()
++                                                        : (eff_attn.reblock_reuse ? "inactive" : "disabled_by_user");
++      return std::format("off(r0={},r1={})", r0, r1);
++    };
++    const std::string rb_desc = fmt_rb();
 +    if (model.is_sp()) {
 +      if (rt.comm->timing_enabled()) {
 +        const double compute_ms = std::max(0.0, dit_ms - st.comm_ms);
@@ -9591,19 +9627,19 @@ index 6ee6e33..8b3dfb2 100644
 +        log("[tela:sp]",
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
 +                        "({:.1f}%) ag_ms={:.1f} a2a_ms={:.1f} bcast_ms={:.1f} allgathers={} alltoalls={} bcasts={} "
-+                        "bidir_bw={:.2f}GB/s per_gpu_bw={:.2f}GB/s rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
++                        "bidir_bw={:.2f}GB/s per_gpu_bw={:.2f}GB/s rb={} rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allgather_ms,
 +                        st.alltoall_ms, st.bcast_ms, st.allgather_count, st.alltoall_count, st.broadcast_count,
-+                        bidir_gbps, per_gpu_gbps, rank0_mib, br0_mib, rank1_mib, br1_mib));
++                        bidir_gbps, per_gpu_gbps, rb_desc, rank0_mib, br0_mib, rank1_mib, br1_mib));
 +      } else {
 +        log("[tela:sp]",
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms=N/A comm_ms=N/A "
-+                        "(timing=off) allgathers={} alltoalls={} bcasts={} bidir_bw=N/A per_gpu_bw=N/A "
++                        "(timing=off) allgathers={} alltoalls={} bcasts={} bidir_bw=N/A per_gpu_bw=N/A rb={} "
 +                        "rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, st.allgather_count, st.alltoall_count, st.broadcast_count,
-+                        rank0_mib, br0_mib, rank1_mib, br1_mib));
++                        rb_desc, rank0_mib, br0_mib, rank1_mib, br1_mib));
 +      }
 +    } else if (rt.comm->timing_enabled()) {
 +      const double compute_ms = std::max(0.0, dit_ms - st.comm_ms);
@@ -9614,26 +9650,26 @@ index 6ee6e33..8b3dfb2 100644
 +        log("[tela:tp]",
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} "
 +                        "exposed_comm_ms={:.1f} ({:.1f}%) dma_span_g0=(d2h={:.1f}ms,h2d={:.1f}ms) "
-+                        "allreduces={} overlapped_ar={} bcasts={} eff_exposed_bw={:.2f}GB/s "
++                        "allreduces={} overlapped_ar={} bcasts={} eff_exposed_bw={:.2f}GB/s rb={} "
 +                        "rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.d2h_ms, st.h2d_ms,
-+                        st.allreduce_count, st.overlapped_ar_count, st.broadcast_count, eff_uni_gbps, rank0_mib,
-+                        br0_mib, rank1_mib, br1_mib));
++                        st.allreduce_count, st.overlapped_ar_count, st.broadcast_count, eff_uni_gbps, rb_desc,
++                        rank0_mib, br0_mib, rank1_mib, br1_mib));
 +      } else {
 +        log("[tela:tp]",
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
-+                        "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
++                        "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rb={} rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allreduce_count,
-+                        st.broadcast_count, eff_uni_gbps, rank0_mib, br0_mib, rank1_mib, br1_mib));
++                        st.broadcast_count, eff_uni_gbps, rb_desc, rank0_mib, br0_mib, rank1_mib, br1_mib));
 +      }
 +    } else {
 +      log("[tela:tp]",
 +          std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms=N/A comm_ms=N/A "
-+                      "(timing=off) allreduces={} bcasts={} eff_bw=N/A rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
++                      "(timing=off) allreduces={} bcasts={} eff_bw=N/A rb={} rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                      peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
-+                      result.step_ms.size(), dit_ms, st.allreduce_count, st.broadcast_count, rank0_mib, br0_mib,
++                      result.step_ms.size(), dit_ms, st.allreduce_count, st.broadcast_count, rb_desc, rank0_mib, br0_mib,
 +                      rank1_mib, br1_mib));
 +    }
 +  }
@@ -9771,7 +9807,7 @@ index 0000000..537ba8b
 +
 +}
 diff --git a/native/src/models/h3/dit_weights.cpp b/native/src/models/h3/dit_weights.cpp
-index 2bcf66f..e97540c 100644
+index 2bcf66f..182a6bd 100644
 --- a/native/src/models/h3/dit_weights.cpp
 +++ b/native/src/models/h3/dit_weights.cpp
 @@ -1,4 +1,5 @@
@@ -10110,7 +10146,7 @@ index 2bcf66f..e97540c 100644
    }
  
    if (scratch.used() > 0) {
-@@ -1016,6 +1184,60 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -1016,6 +1184,62 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    }
    uploader.drain();
    gpu::sync_setup(stream);
@@ -10147,6 +10183,8 @@ index 2bcf66f..e97540c 100644
 +      peer_opts.on_calibrate = {};
 +      load(*rt->peer, checkpoint, stack, rt->peer_stream, peer_opts);
 +    }
++    model.tp_ref_sms = model.profile.facts.sms;
++    rt->peer->tp_ref_sms = model.profile.facts.sms;
 +    const PeerTransport tp_tr =
 +        (w4a4.tp_transport > 0)
 +            ? static_cast<PeerTransport>(w4a4.tp_transport)
@@ -11641,6 +11679,250 @@ index 56e6508..8571901 100644
  };
  
  struct Mlp {
+diff --git a/native/src/plan/cache.cu b/native/src/plan/cache.cu
+index a336c25..4583956 100644
+--- a/native/src/plan/cache.cu
++++ b/native/src/plan/cache.cu
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <format>
+ #include <limits>
+ #include <stdexcept>
+@@ -226,22 +227,62 @@ void ReblockCache::release() noexcept {
+   d2h_pending_ = false;
+ }
+ 
+-void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
++void ReblockCache::disable(const char* reason) noexcept {
++  release();
++  disabled_reason_ = (reason && *reason) ? reason : "disabled";
++}
++
++void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage, int rank) {
+   gpu::sync_setup(copy_);
++  hits_ = 0;
++  stores_ = 0;
++  disabled_reason_ = "";
+   perm_bytes_ = std::size_t(heads) * sparse * sizeof(std::int32_t);
+   slot_stride_ = round_up(perm_bytes_, 256);
+   const std::size_t need = std::size_t(blocks) * slot_stride_;
++
++  // Optional test hook to deterministically simulate single-rank pin-budget exhaustion.
++  static const int force_fail_rank = []() {
++    const char* v = std::getenv("TELA_REBLOCK_CACHE_FORCE_DISABLE_RANK");
++    if (!v || !*v) return -1;
++    if (v[0] == '0' && v[1] == '\0') return 0;
++    if (v[0] == '1' && v[1] == '\0') return 1;
++    return -1;
++  }();
++  if (rank >= 0 && rank == force_fail_rank) {
++    log("reblock_cache", std::format("rank={} disabled reason=injected_pin_budget need_gib={:.2f} cap_gib=0.00",
++                                     rank, double(need) / (1024.0 * 1024.0 * 1024.0)));
++    disable("injected_pin_budget");
++    return;
++  }
++
+   const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0);
+   if (need > cap) {
+-    log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
+-                                     double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
+-    pinned_.reset();
+-    dev_stage_.release();
+-    blocks_ = sparse_ = heads_ = 0, cached_step_.clear(), prefetched_block_ = -1, d2h_pending_ = false;
++    if (rank >= 0) {
++      log("reblock_cache", std::format("rank={} disabled reason=over_host_pin_budget need_gib={:.2f} cap_gib={:.2f}",
++                                       rank, double(need) / (1024.0 * 1024.0 * 1024.0),
++                                       double(cap) / (1024.0 * 1024.0 * 1024.0)));
++    } else {
++      log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
++                                       double(need) / (1024.0 * 1024.0 * 1024.0),
++                                       double(cap) / (1024.0 * 1024.0 * 1024.0)));
++    }
++    disable("over_host_pin_budget");
+     return;
+   }
+   if (need > 0 && (!pinned_ || pinned_->size() < need))
+     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
++  if (need > 0 && !pinned_) {
++    if (rank >= 0) {
++      log("reblock_cache", std::format("rank={} disabled reason=try_pin_failed need_gib={:.2f}",
++                                       rank, double(need) / (1024.0 * 1024.0 * 1024.0)));
++    } else {
++      log("reblock_cache", std::format("disabled reason=try_pin_failed need_gib={:.2f}",
++                                       double(need) / (1024.0 * 1024.0 * 1024.0)));
++    }
++    disable("try_pin_failed");
++    return;
++  }
+   if (!use_stage) {
+     dev_stage_.release();
+   } else if (perm_bytes_ > dev_stage_.capacity()) {
+@@ -271,8 +312,8 @@ void ReblockCache::invalidate(cudaStream_t compute) {
+ }
+ 
+ bool ReblockCache::can_reuse(int block, int step, int sparse, int heads) const {
+-  return sparse == sparse_ && heads == heads_ && block >= 0 && block < int(cached_step_.size()) &&
+-         cached_step_[block] == step - 1;
++  return pinned_ != nullptr && sparse == sparse_ && heads == heads_ && block >= 0 &&
++         block < int(cached_step_.size()) && cached_step_[block] == step - 1;
+ }
+ 
+ void ReblockCache::issue_prefetch_unlocked(int block) {
+@@ -282,11 +323,12 @@ void ReblockCache::issue_prefetch_unlocked(int block) {
+ }
+ 
+ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute) {
+-  if (block < 0 || block >= int(cached_step_.size()) || perm_bytes_ == 0) return;
++  if (!pinned_ || block < 0 || block >= int(cached_step_.size()) || perm_bytes_ == 0) return;
+   ready_.record(compute);
+   ready_.wait_on(copy_);
+   CUDA_CHECK(cudaMemcpyAsync(slot(block), dev_perm, perm_bytes_, cudaMemcpyDeviceToHost, copy_));
+   cached_step_[block] = step, prefetched_block_ = -1;
++  stores_ += 1;
+   d2h_done_.record(copy_);
+   d2h_pending_ = true;
+   if (dev_stage_.capacity() > 0 && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step)
+@@ -294,6 +336,8 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
+ }
+ 
+ void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute) {
++  if (!pinned_ || block < 0 || block >= int(cached_step_.size()) || perm_bytes_ == 0) return;
++  hits_ += 1;
+   if (dev_stage_.capacity() > 0 && prefetched_block_ == block) {
+     done_.wait_on(compute);
+     CUDA_CHECK(cudaMemcpyAsync(dev_perm, dev_stage_.at(0), perm_bytes_, cudaMemcpyDeviceToDevice, compute));
+diff --git a/native/src/plan/cache.h b/native/src/plan/cache.h
+index 8a7651c..484a33a 100644
+--- a/native/src/plan/cache.h
++++ b/native/src/plan/cache.h
+@@ -74,12 +74,18 @@ class ReblockCache {
+   ReblockCache(const ReblockCache&) = delete;
+   ReblockCache& operator=(const ReblockCache&) = delete;
+ 
+-  void prepare(int blocks, int sparse, int heads, bool use_stage = true);
++  void prepare(int blocks, int sparse, int heads, bool use_stage = true, int rank = -1);
+   void wait_d2h(cudaStream_t compute);
+   void invalidate(cudaStream_t compute);
+   bool can_reuse(int block, int step, int sparse, int heads) const;
+   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
+   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
++  bool is_ready() const noexcept { return pinned_ != nullptr && blocks_ > 0 && !cached_step_.empty(); }
++  std::uint64_t hits() const noexcept { return hits_; }
++  std::uint64_t stores() const noexcept { return stores_; }
++  const char* disabled_reason() const noexcept { return disabled_reason_; }
++  void disable(const char* reason) noexcept;
++  void reset_stats() noexcept { hits_ = 0; stores_ = 0; }
+   std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
+   void sync() const;
+   void release() noexcept;
+@@ -99,6 +105,9 @@ class ReblockCache {
+   int blocks_ = 0, sparse_ = 0, heads_ = 0;
+   int prefetched_block_ = -1;
+   bool d2h_pending_ = false;
++  std::uint64_t hits_ = 0;
++  std::uint64_t stores_ = 0;
++  const char* disabled_reason_ = "";
+ };
+ 
+ }
+diff --git a/native/src/plan/make.cpp b/native/src/plan/make.cpp
+index dd82f23..da1bead 100644
+--- a/native/src/plan/make.cpp
++++ b/native/src/plan/make.cpp
+@@ -341,7 +341,7 @@ std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout,
+ }
+ 
+ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims& dims, Resources& resources,
+-           void* state, cudaStream_t stream, bool prepare_reblock) {
++           void* state, cudaStream_t stream, bool prepare_reblock, int rank) {
+   const std::vector<std::int32_t> tables = dense::order(layout, dims.heads);
+   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+   std::size_t used = dense_state_bytes(layout, dims.heads);
+@@ -352,7 +352,9 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
+       spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only);
+       if (prepare_reblock && settings.reblock_reuse) {
+         if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
+-        resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
++        resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads, true, rank);
++      } else if (!settings.reblock_reuse && resources.reblock_cache) {
++        resources.reblock_cache->disable("disabled_by_user");
+       }
+       used += spark::state_bytes(layout, dims.heads);
+     } else if (layout.rows >= settings.min_rows) {
+@@ -376,6 +378,53 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
+   }
+ }
+ 
++bool coordinate_reblock_caches(const Settings& settings, const plan::Layout& layout, Resources& r0, int dev0,
++                               Resources& r1, int dev1) noexcept {
++  if (settings.variant != Variant::spark || !spark_eligible(settings, layout)) return false;
++  if (!settings.reblock_reuse) {
++    if (r0.reblock_cache) {
++      gpu::DeviceGuard dg(dev0);
++      r0.reblock_cache->disable("disabled_by_user");
++    }
++    if (r1.reblock_cache) {
++      gpu::DeviceGuard dg(dev1);
++      r1.reblock_cache->disable("disabled_by_user");
++    }
++    log("reblock_cache", "coord=off requested=off r0=off(disabled_by_user) r1=off(disabled_by_user)");
++    return false;
++  }
++  const bool ok0 = r0.reblock_cache && r0.reblock_cache->is_ready();
++  const bool ok1 = r1.reblock_cache && r1.reblock_cache->is_ready();
++  const char* reason0 =
++      (r0.reblock_cache && r0.reblock_cache->disabled_reason()[0]) ? r0.reblock_cache->disabled_reason() : "not_allocated";
++  const char* reason1 =
++      (r1.reblock_cache && r1.reblock_cache->disabled_reason()[0]) ? r1.reblock_cache->disabled_reason() : "not_allocated";
++  if (ok0 && ok1) {
++    log("reblock_cache",
++        std::format("coord=enabled requested=on r0=on({:.1f}MiB) r1=on({:.1f}MiB)",
++                    double(r0.reblock_cache->host_bytes()) / 1048576.0,
++                    double(r1.reblock_cache->host_bytes()) / 1048576.0));
++    return true;
++  }
++  if (ok0 != ok1) {
++    if (ok0) {
++      gpu::DeviceGuard dg(dev0);
++      r0.reblock_cache->disable("peer_disabled");
++    }
++    if (ok1) {
++      gpu::DeviceGuard dg(dev1);
++      r1.reblock_cache->disable("peer_disabled");
++    }
++    log("reblock_cache",
++        std::format("coord=disabled_asymmetric requested=on r0={}({}) r1={}({}) -> unified_off",
++                    ok0 ? "on" : "off", ok0 ? "peer_disabled" : reason0,
++                    ok1 ? "on" : "off", ok1 ? "peer_disabled" : reason1));
++    return false;
++  }
++  log("reblock_cache", std::format("coord=disabled_both requested=on r0=off({}) r1=off({})", reason0, reason1));
++  return false;
++}
++
+ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void*, __nv_bfloat16* h,
+                        cudaStream_t stream) {
+   const ReusePlan p = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get());
+diff --git a/native/src/plan/plan.h b/native/src/plan/plan.h
+index 35af7a9..b9dd4b4 100644
+--- a/native/src/plan/plan.h
++++ b/native/src/plan/plan.h
+@@ -122,7 +122,11 @@ std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, co
+ std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout, int heads);
+ 
+ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims& dims, Resources& resources,
+-           void* state, cudaStream_t stream, bool prepare_reblock = true);
++           void* state, cudaStream_t stream, bool prepare_reblock = true, int rank = -1);
++
++// Coordinate ReblockCache across 2 ranks (TP2 / SP2): all-or-nothing so one rank never reuses while the peer recomputes.
++bool coordinate_reblock_caches(const Settings& settings, const plan::Layout& layout, Resources& r0, int dev0,
++                               Resources& r1, int dev1) noexcept;
+ 
+ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,
+                        __nv_bfloat16* h, cudaStream_t stream);
 diff --git a/native/src/plan/spark.cpp b/native/src/plan/spark.cpp
 index cb297d7..ff19124 100644
 --- a/native/src/plan/spark.cpp

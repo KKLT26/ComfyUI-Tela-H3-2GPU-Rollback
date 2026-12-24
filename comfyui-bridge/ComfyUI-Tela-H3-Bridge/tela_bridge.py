@@ -1918,6 +1918,13 @@ class TelaH3RemoteModelLoader:
         raw_tp_world = info.get("tp_world")
         actual_tp_world = int(raw_tp_world) if raw_tp_world is not None else None
         actual_tp_mode = str(info.get("tp_mode") or ("single" if actual_tp_world == 1 else "unknown"))
+        raw_parallel_mode = str(info.get("parallel_mode") or "").strip().lower()
+        if raw_parallel_mode in ("single", "tp2", "sp2"):
+            actual_parallel_mode = raw_parallel_mode
+        elif actual_tp_world is not None and actual_tp_world >= 2:
+            actual_parallel_mode = "tp2"
+        else:
+            actual_parallel_mode = "single"
         actual_dev0 = info.get("tp_dev0")
         actual_dev1 = info.get("tp_dev1")
         actual_res0 = info.get("resident_blocks")
@@ -2006,7 +2013,8 @@ class TelaH3RemoteModelLoader:
         elif actual_tp_world is None:
             tp_desc = f"TP=?({tp_devices})"
         elif actual_tp_world >= 2 and actual_dev0 is not None and actual_dev1 is not None:
-            tp_desc = f"TP={actual_tp_world}({actual_tp_mode},gpu={actual_dev0},{actual_dev1})"
+            p_tag = "SP" if actual_parallel_mode == "sp2" else "TP"
+            tp_desc = f"{p_tag}={actual_tp_world}({actual_tp_mode},gpu={actual_dev0},{actual_dev1})"
         else:
             dev_tag = f",gpu={actual_dev0}" if actual_dev0 is not None and int(actual_dev0) >= 0 else ""
             tp_desc = f"TP={actual_tp_world}({actual_tp_mode}{dev_tag})"
@@ -2067,7 +2075,7 @@ class TelaH3RemoteModelLoader:
             plan_dit = int(split_plan[0])
             plan_aux = int(split_plan[1])
         elif actual_tp_world is not None and actual_tp_world >= 2:
-            plan_mode = "tp"
+            plan_mode = "sp2" if actual_parallel_mode == "sp2" else "tp"
             plan_dit = int(actual_dev0) if actual_dev0 is not None and int(actual_dev0) >= 0 else 0
             plan_aux = None
         else:
@@ -2076,6 +2084,7 @@ class TelaH3RemoteModelLoader:
             plan_aux = None
         device_plan = {
             "mode": plan_mode,
+            "parallel_mode": actual_parallel_mode,
             "dit_gpu": plan_dit,
             "aux_gpu": plan_aux,
             "tp_world": int(actual_tp_world) if actual_tp_world is not None else int(expected_tp_world),

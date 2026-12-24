@@ -37,18 +37,23 @@ After Block 49, a one-way `gather_1_to_0` copies GPU 1's `[N0, N)` tail to GPU 0
 1. **Zero-Add SP2 Collectives (`peer_comm.{h,cu}`)**:
    - Added `sp_all_gather_rows`, `sp_all_to_all_heads` (with vectorized `concat_halves_bf16` + odd-column scalar fallback), and `gather_1_to_0` built on a unified full-duplex `exchange_bytes_impl` supporting `emulate`, `p2p`, `host_bounce`, `host_pipeline`, and `host_exchange`.
    - Zero GPU intermediate staging or BF16 add kernels required for `AllGather`; supports arbitrary odd/unequal `n0` & `n1` splits (ready for future SP-N and heterogeneous load balancing).
-2. **Global-Head Spark Dense-Tail Split-KV Parity Fix (`exact.cu`, `buffers.h`, `spark.cu`, `chunked.{h,cu}`, `attn.{h,cu}`, `phases.h`, `dit.cpp`)**:
-   - **Root Cause**: In `exact_dense_int8_kernel` / `exact_dense_fp8_kernel`, the Split-KV heuristic `ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64)` originally used local `dims.heads` (`56` on 1-GPU -> `sp8 = 2`, vs `28` on SP2 -> `sp8 = 4`). Because the dense tail walks backwards from the sink tile (`kb = tiles - 1`) and prunes far video tiles via `pv_tau = -12.0f`, non-sink KV splits never see the sink tile's high `m_r`, creating a systematic `sp=2` vs `sp=4` output shift (`PSNR = 29.74–33.24 dB`) even without LoRA.
-   - **Fix**: Threaded unsharded global head count `split_heads` (`56` on multi-GPU, `0` -> `dims.heads` on 1-GPU) through both chunked (`--qkv-chunk 4096`) and non-chunked (`--qkv-chunk off`) Spark paths for both INT8 (`sm_75/80/86`) and FP8 (`sm_89/120`), while launching grids with local `dims.heads`.
-   - **Result**: **Zero 1-GPU bit change** AND **100% bit-exact 1-GPU vs SP2 parity (`PSNR = inf dB`, Audio `bit_exact = True`) across Dense, Dense+LoRA, Spark, and Spark+LoRA by default with ZERO environment variables** (optional `TELA_SPARK_DENSE_SPLIT=auto|off|1..4` override retained for diagnostics).
-3. **Exact Token / Audio-Video Alignment & Local Gate Fusion (`dit.cpp`, `dit_sampler.cpp`)**:
+2. **Global-Head + Reference-SM Spark Dense-Tail Split-KV Parity Fix (`exact.cu`, `buffers.h`, `spark.cu`, `chunked.{h,cu}`, `attn.{h,cu}`, `phases.h`, `dit.cpp`, `dit_weights.cpp`)**:
+   - **Root Cause**: In `exact_dense_int8_kernel` / `exact_dense_fp8_kernel`, `ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64)` originally used local `dims.heads` (`56` on 1-GPU -> `sp8 = 2`, vs `28` on SP2 -> `sp8 = 4`). Because the dense tail walks backwards from the sink tile (`kb = tiles - 1`) and prunes far video tiles via `pv_tau = -12.0f`, non-sink KV splits see different running maxima, creating a systematic `sp=2` vs `sp=4` output shift (`PSNR = 29.74–33.24 dB`) even without LoRA.
+   - **Fix**: Threaded unsharded global head count `split_heads` (`56` on multi-GPU, `0` -> `dims.heads` on 1-GPU) AND Rank-0 reference SM count `split_sms` (`tp_ref_sms`) through both chunked (`--qkv-chunk 4096`) and non-chunked (`--qkv-chunk off`) Spark paths for INT8 and FP8, while launching grids with local `dims.heads`.
+   - **Result**: **Zero 1-GPU bit change** AND **100% bit-exact 1-GPU vs SP2 parity on tested single-Spark-step renders** (`PSNR = inf dB`, Audio `bit_exact = True` across Dense, Dense+LoRA, Spark, and Spark+LoRA with zero env vars; optional `TELA_SPARK_DENSE_SPLIT=auto|off|1..4` override retained for diagnostics). *(Note: `sm_89/120` FP8, low-VRAM `head_groups > 1`, and physical heterogeneous GPUs still require dedicated hardware validation.)*
+3. **Coordinated Dual-GPU Spark `ReblockCache` (TP2 + SP2) & Null-Safety (`plan/cache.{h,cu}`, `plan/{plan.h,make.cpp}`, `dit.cpp`, `dit_sampler.cpp`)**:
+   - **Root Cause**: Previously, each rank independently checked `host_pin_budget_bytes()` inside `ReblockCache::prepare()`. Under tight host pinned memory, Rank 0 could enable caching (reusing Step `t-1` block permutations on heads `0..27`) while Rank 1 disabled it (recomputing fresh permutations on heads `28..55`), causing silent asymmetric half-head divergence on consecutive Spark steps (Step 3+ `video_out RMSE ≈ 0.18–0.21`). Additionally, a `nullptr` return from `try_pin()` was unguarded.
+   - **Fix**: Added `plan::coordinate_reblock_caches(...)` across all 4 dual-GPU `plan::begin` sites (`render`, layout `rebind_layout`, `evaluate_step` init, and `evaluate_step` step reset) for both TP2 and SP2:
+     - All-or-nothing coordination: reuse is enabled **only** if both ranks allocate valid pinned caches (`coord=enabled`); if either rank fails, the surviving rank is immediately disabled (`coord=disabled_asymmetric ... -> unified_off`) so both ranks deterministically recompute.
+     - Added null-safety guard on `try_pin()` failure (`reason=try_pin_failed`), per-rank disabled logs (`rank=0|1`), per-rank hit/store telemetry (`rb=on(r0=...,r1=...)` or `rb=off(r0=...,r1=...)`) in `[tela:sp]`/`[tela:tp]` summaries, and optional `TELA_REBLOCK_CACHE_FORCE_DISABLE_RANK=0|1` test hook for deterministic fault injection.
+4. **Exact Token / Audio-Video Alignment & Local Gate Fusion (`dit.cpp`, `dit_sampler.cpp`)**:
    - Clips `mod.ranges` to `[0, n0)` and `[n0, N)` (shifted by `-n0`, preserving original `mod` indices) and offsets `row_mod` by `+n0` on Rank 1 — preserving exact mixed video + audio + ref token conditioning and Drift-Control per-row timesteps.
    - Because `OutProj` and `MLP` run locally with full weights and zero post-AllReduce, **`attn_gate` and `mlp_gate` kernel fusion stays `ON`** (just like single GPU), and `OutProj`/`MLP` activation scratch is halved.
    - Arena lifetimes for `sp_attn_out` and `sp_peer_tmp` (`attention_out .. attention_out`) automatically recycle into `mlp_scratch` during MLP.
-4. **Full `:branch` LoRA, Weight Streaming & Production Hardening (`dit_weights.cpp`, `dit_branch.cpp`, `options.cpp`, `pipeline.{h,cpp}`, `routes.cpp`, `dit_sampler.cpp`)**:
+5. **Full `:branch` LoRA, Weight Streaming, Bridge & Production Hardening (`dit_weights.cpp`, `dit_branch.cpp`, `options.cpp`, `pipeline.{h,cpp}`, `routes.cpp`, `dit_sampler.cpp`, `tela_bridge.py`)**:
    - Shards `qkv_proj` weights and `qkv_proj` `:branch` LoRA factors 50/50 across ranks; keeps `out_proj`, `fc1`, `fc2` full per rank. Works seamlessly with block-level and `linear_2slot` weight streaming rings.
    - **Fail-closed conflict checks**: rejects conflicting CLI flags (`--tp-*` + `--sp-*`) AND conflicting active env vars (`TELA_SP_DEVICES`/`TELA_SP_EMULATE` + `TELA_TP_DEVICES`/`TELA_TP_EMULATE`) with non-zero exit code.
-   - **Explicit server & log telemetry**: exposes `"parallel_mode": "single" | "tp2" | "sp2"` in `/health` JSON and `/v1/h3/eval` `__metadata__` (preserving `tp_world` and `tp_mode` for backward compatibility); reports `branch_heap` explicitly in `[tela:sp]`/`[tela:tp]` VRAM totals (`rank0_mib=...(br=...)`), and separates `bidir_bw` (total cross-GPU payload) from `per_gpu_bw` (apples-to-apples with TP2's logical per-GPU `eff_bw`).
+   - **Explicit server, bridge & log telemetry**: exposes `"parallel_mode": "single" | "tp2" | "sp2"` in `/health` JSON and `/v1/h3/eval` `__metadata__` (preserving `tp_world` and `tp_mode`); `tela_bridge.py` parses `parallel_mode`, displays `SP=2(...)`, and sets `device_plan["mode"] = "sp2"` + `device_plan["parallel_mode"] = "sp2"` (preserving `split_device.py` passthrough); `[tela:sp]`/`[tela:tp]` reports `branch_heap` explicitly (`rank0_mib=...(br=...)`) and separates bidirectional `bidir_bw` from logical max-direction+bcast/gather `per_gpu_bw` (note: `per_gpu_bw` is a logical payload rate, not a physical single-GPU PCIe hardware counter).
 
 ---
 
@@ -84,28 +89,40 @@ After Block 49, a one-way `gather_1_to_0` copies GPU 1's `[N0, N)` tail to GPU 0
 | **Spark + Audio** (2 steps, `--qkv-chunk 4096`, no LoRA) | `1-GPU` vs **`SP2 (host_exchange)`** | **`PSNR = inf dB` (Y/U/V all `inf`)** ✅ | **`max_abs=0, rmse=0, bit_exact=True`** ✅ | `0 / 0` |
 | **Spark + Audio** (2 steps, `--qkv-chunk off`, no LoRA) | `1-GPU` vs **`SP2 (host_exchange)`** | **`PSNR = inf dB` (Y/U/V all `inf`)** ✅ | **`max_abs=0, rmse=0, bit_exact=True`** ✅ | `0 / 0` |
 | **Spark + `:branch` Turbo LoRA + Audio** (2 steps, `--qkv-chunk 4096`) | `1-GPU` vs **`SP2 (host_exchange)`** | **`PSNR = inf dB` (Y/U/V all `inf`)** ✅ | **`max_abs=0, rmse=0, bit_exact=True`** ✅ | `0 / 0` |
+| **4-Step Multi-Spark Render** (1 Dense + 3 Spark, `--spark-reblock-reuse off`) | `1-GPU` vs **`SP2 (host_exchange)`** | **`PSNR = inf dB` (Y/U/V all `inf`)** ✅ | **`max_abs=0, rmse=0, bit_exact=True`** ✅ | `0 / 0` |
 | **1-GPU Regression Check** (Spark 2 steps, pre-fix vs post-fix) | `pre-fix 1-GPU` vs `post-fix 1-GPU` | **`PSNR = inf dB` (Y/U/V all `inf`)** ✅ | **`max_abs=0, rmse=0, bit_exact=True`** ✅ | `0 / 0` |
 
-Representative `[tela:sp]` end-of-render summary from the Spark + `:branch` Turbo LoRA run (2 steps, `rows=17371`, `branch_stream=on`):
+Representative `[tela:sp]` end-of-render summary from the 4-step render (`rows=17371`, `1 Dense + 3 Spark`, `--spark-reblock-reuse off`):
+```text
+[tela:sp] world=2 mode=host_exchange devs=0,0 p2p=no steps=4 dit_ms=71545.4 compute_ms=61392.7 comm_ms=10152.7 (14.2%) ag_ms=3602.8 a2a_ms=6476.5 bcast_ms=73.5 allgathers=200 alltoalls=200 bcasts=4 bidir_bw=6.17GB/s per_gpu_bw=3.14GB/s rb=off(r0=disabled_by_user,r1=disabled_by_user) rank0_mib=7994.7(br=0.0) rank1_mib=7992.7(br=0.0)
+```
+And from the 2-step Spark + `:branch` Turbo LoRA run (`branch_stream=on`, confirming explicit `branch_heap` accounting):
 ```text
 [tela:sp] world=2 mode=host_exchange devs=0,0 p2p=no steps=2 dit_ms=40583.9 compute_ms=36976.0 comm_ms=3608.0 (8.9%) ag_ms=1850.0 a2a_ms=1719.6 bcast_ms=38.3 allgathers=100 alltoalls=100 bcasts=2 bidir_bw=8.68GB/s per_gpu_bw=4.42GB/s rank0_mib=8067.7(br=604.0) rank1_mib=7993.7(br=532.0)
 ```
 
-### 2.3 `/v1/h3/eval` Server Edge-Case Parity & `parallel_mode` Verification (`1-GPU` vs `SP2`)
+### 2.3 `/v1/h3/eval` Server Edge-Case Parity & `17,371`-Row Consecutive Spark Coordination (`1-GPU` vs `SP2`)
 
-Tested live against `tela.exe serve` (`GET /health` -> `"parallel_mode": "single"` vs `"sp2"`, and `POST /v1/h3/eval` `__metadata__` -> `"parallel_mode": "single"` vs `"sp2"`):
+Tested live against `tela.exe serve` (`GET /health` -> `"parallel_mode": "single"` vs `"sp2"`, and `POST /v1/h3/eval` `__metadata__` -> `"parallel_mode": "single"` vs `"sp2"`). Note that `<12,288`-row eval cases exercise Dense attention (`<1,088` sparse rows and `<12,288` Spark min-rows threshold) with `force_row_mod=true`; the **`17,371`-row** consecutive Step 3 + Step 4 cases genuinely execute **50 blocks of Spark Exact Sparse + Dense Tail** per step (confirmed via `TELA_H3_PROFILE=1`):
 
-| Eval Case | Odd Rows (`n0+n1`) & Modulation Stress | `video_out` (F32) | `audio_out` (F32) |
+| Eval Case | Odd Rows (`n0+n1`) & Coordination / Modulation Stress | `video_out` (F32) | `audio_out` (F32) |
 |---|---|---|---|
-| `dense_le16` | `913 (456+457)`, `<=16` ranges, non-uniform `video_rows_t` crossing `n0`, 1-row final audio segment | `max_abs=0`, **`bit_exact=True`** ✅ | `max_abs=0`, **`bit_exact=True`** ✅ |
-| `dense_gt16` | `913 (456+457)`, `31` ranges (`>16` -> `row_mod`), `video_rows_t` crossing `n0`, 1-row final segment | `max_abs=0`, **`bit_exact=True`** ✅ | `max_abs=0`, **`bit_exact=True`** ✅ |
-| `spark_gt16` | `913 (456+457)`, Spark ON, `31` ranges (`>16` -> `row_mod`), `video_rows_t` crossing `n0`, 1-row tail | `max_abs=0`, **`bit_exact=True`** ✅ | `max_abs=0`, **`bit_exact=True`** ✅ |
-| `audio_cross_n0_gt16` | `551 (275+276)`, `>16` ranges, non-uniform `audio_rows_t` straddling `n0`, video/audio boundary, 1-row tail | `max_abs=0`, **`bit_exact=True`** ✅ | `max_abs=0`, **`bit_exact=True`** ✅ |
+| `dense_le16` | `913 (456+457)`, non-uniform `video_rows_t` crossing `n0`, 1-row final audio tail | `max_abs=0`, **`bit_exact=True`** ✅ | `max_abs=0`, **`bit_exact=True`** ✅ |
+| `dense_gt16` | `913 (456+457)`, `31` ranges, `video_rows_t` crossing `n0`, 1-row final segment | `max_abs=0`, **`bit_exact=True`** ✅ | `max_abs=0`, **`bit_exact=True`** ✅ |
+| `audio_cross_n0_gt16` | `551 (275+276)`, `>16` ranges, `audio_rows_t` straddling `n0`, video/audio boundary, 1-row tail | `max_abs=0`, **`bit_exact=True`** ✅ | `max_abs=0`, **`bit_exact=True`** ✅ |
+| **`17371` Spark Step 3+4 (`coord=off`)** | `17,371 (8685+8686)`, `--spark-reblock-reuse off` vs `single_off` (2 consecutive real Spark steps) | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ |
+| **`17371` Spark Step 3+4 (`fail_r1`)** | `17,371`, injected Rank 1 pin failure -> `coord=disabled_asymmetric ... -> unified_off` vs `single_off` | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ |
+| **`17371` Spark Step 3+4 (`fail_r0`)** | `17,371`, injected Rank 0 pin failure -> `coord=disabled_asymmetric ... -> unified_off` vs `single_off` | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ |
+| **`17371` Spark Step 3+4 (`natural asym`)** | `17,371`, natural Windows pin budget (`r0=on, r1=off need=0.09 cap=0.03`) -> `coord=disabled_asymmetric -> unified_off` vs `single_off` | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ |
+| **`17371` Spark Step 3+4 (`disabled_both`)** | `17,371`, tight `--ram-budget 10gb` (`r0=off, r1=off`) -> `coord=disabled_both` vs `single_off` | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ | Step 3 & 4 **`max_abs=0, bit_exact=True`** ✅ |
+
+*(Note: when host RAM allows both ranks to pin `0.09 GiB` simultaneously (`coord=enabled`), both ranks reuse identical per-head permutations; verifying `coord=enabled` in physical 2-GPU runs with `>30 GB` host RAM is included in the physical 2× T4 A/B/C/D matrix below.)*
 
 ### 2.4 Full Regression, Conflict Guards, Binary & Patch Hygiene
 - **`p2p-bench` full regression**: `--test-sp2-comm` (`host_exchange` & `host_pipeline`, **6/6 PASS**), `--test-fc2-overlap --emulate --rows 1001 --chunk-mb 1 --iters 20` (**4/4 PASS**), `--test-int8-swiglu-branch` (**7/7 PASS**).
 - **CLI & Env mutual-exclusion**: `--tp-devices 0,1 --sp-devices 0,1` AND all 4 active env-var conflict pairs (`TELA_SP_DEVICES`/`TELA_SP_EMULATE` × `TELA_TP_DEVICES`/`TELA_TP_EMULATE`) fail closed with exit code `1`.
-- **Binaries & Patch**: `tela.exe` (`186.84 MB`), `tela.dll` (`185.67 MB`), `p2p-bench.exe` (`33.94 MB`), and `tela-patch/tela_2gpu_tp_eval.patch` (**53 files changed**, `9,315 insertions, 381 deletions`): **0 privacy leaks**, clean PE imports, `git apply --check` & `git apply` pass on pristine upstream `3fe81c80`, all 5 bridge `.py` files pass `py_compile`.
+- **ComfyUI Bridge**: `split_device._resolve_aux_device` dual-GPU passthrough verified for `mode="sp2"`; all 5 bridge `.py` files pass `py_compile`.
+- **Binaries & Patch**: `tela.exe` (`186.85 MB`), `tela.dll` (`185.68 MB`), `p2p-bench.exe` (`33.94 MB`), and `tela-patch/tela_2gpu_tp_eval.patch` (**57 files changed**, `9,471 insertions, 395 deletions`): **0 privacy leaks**, clean PE imports, `git apply --check` & `git apply` pass on pristine upstream `3fe81c80`.
 
 ---
 
@@ -128,6 +145,11 @@ $env:TELA_TP_CHUNK_MB = "16"
 ```
 
 ### Recommended Next Milestones
-1. **Physical Dual-GPU Head-to-Head (`TP2` vs `SP2`)**: Benchmark on physical `2× T4` (16 GB — measure weight-streaming overhead vs TP2's 50/50 residency) and large-VRAM Windows dual GPUs (`2× 2080 Ti 22 GB` / `2× 3090 24 GB` / `2× 4090 24 GB` — alternating warmed-up 3-run medians with Profiler OFF, plus Profiler ON comm telemetry).
+1. **Physical Dual-GPU 4-Group Head-to-Head (`TP2` vs `SP2` × `ReblockCache off/default`)**:
+   - Group A: `TP2 + --spark-reblock-reuse off`
+   - Group B: `SP2 + --spark-reblock-reuse off`
+   - Group C: `TP2 + default ReblockCache` (verify `coord=enabled` per-rank hit counts!)
+   - Group D: `SP2 + default ReblockCache` (verify `coord=enabled` per-rank hit counts!)
+   - Fixed `1184×672, 73f, 8 steps`, identical LoRA & seed, warmed up, Profiler OFF alternating 3-run medians (plus Profiler ON telemetry) on physical `2× T4` first, then large-VRAM dual GPUs (`2× 2080 Ti 22 GB` / `2× 3090 24 GB` / `2× 4090 24 GB`).
 2. **Auto-Selector (`--parallel auto`)**: Defer until physical dual-GPU measurements establish exact VRAM/PCIe crossover thresholds.
 3. **SP-N (`world = 2..8` GPUs & heterogeneous split ratios)**: Defer until physical 2-GPU SP2 vs TP2 validation completes.
