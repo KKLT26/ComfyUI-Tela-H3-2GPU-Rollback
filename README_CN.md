@@ -103,12 +103,12 @@ tela serve --tp-devices 0,1 --preload-codecs off
   - **`host_exchange` AR#2 + MLP 残差 Gate 融合（M2.3-A）**：`host_exchange` 下**默认开启**（`TELA_TP_AR_GATE_FUSE=auto|on|off`），详见 [`docs/V040_M23A_BENCHMARK.md`](./docs/V040_M23A_BENCHMARK.md)。
   - **FC2 分块计算通信重叠（M2.3-B）**：**默认关闭（实验性）**，需显式 `TELA_TP_FC2_OVERLAP=on`（可选 `TELA_TP_OVERLAP_ROWS=<n>`），详见 [`docs/V040_M23B_BENCHMARK.md`](./docs/V040_M23B_BENCHMARK.md)。
   - **四层 H3 DiT + Spark + 双卡 Profiler**：**默认关闭**（`TELA_H3_PROFILE=1` 开启）。
-  - **SM80+（RTX 30 / 40 / 50）**：完整保留上游原生执行路径，不受影响。
+  - **SM80+（RTX 30 / 40 / 50）**：本次 SM75 优化不改变这些架构的 Spark 和 INT8 GEMM 调度。双卡通信改动也适用于这些架构。
 - **单卡 RTX 2080 Ti 2×2 消融实测（`1184×672, 129f, 8 步, --qkv-chunk 4096 --vram-budget 19gb`, Profiler OFF）**：
   - 原版基线（`A`）：DiT `173.4 s` / 整片 `203.6 s` → Spark `16k`（`B`）：`166.3 s`（`-4.1%`）→ GEMM `v2_auto`（`C`）：`158.4 s`（`-8.7%`）→ **组合默认（`D`）**：**DiT `156.7 s`（`-9.6%`）/ 整片 `185.3 s`（`-9.0%`）**；解码视频 `PSNR = inf dB`，解码 `f32le` 音频（`376,000` 采样）`max_abs = 0, bit_exact = True`。
 - **物理 `2× Tesla T4` 实测（`bab71d7`, `1184×672, 73f, 8 步, :branch LoRA, 50/50 全常驻`）**：
-  - 默认 `host_exchange` + Gate 融合（B 组，Profiler OFF）：DiT **`173.662 s`**（`CLI 283.7 s`），相比历史同配置 `v0.3.0-beta.1` `host_exchange`（`187.42 s`，跨会话历史对照）描述性下降 **`7.34%`**。
-  - 实验性 FC2 重叠（`C/E/F/G`）：`AR#2` 末尾暴露等待降 `58%–60%` 且 14/14 音视频解码哈希逐位一致，但同 chunk 墙钟 DiT 变化在 `-0.22%` 至 `+0.82%` 区间内（因此 `TELA_TP_FC2_OVERLAP` 保持默认关闭）。
+  - B 组显式指定 `--tp-transport host_exchange --tp-chunk-mb 16`，启用 Gate 融合并关闭 Profiler。自动模式优先探测 P2P，不可用时回退至 `host_bounce`。B 组结果：DiT **`173.662 s`**（`CLI 283.7 s`），相比历史同配置 `v0.3.0-beta.1` `host_exchange`（`187.42 s`，跨会话历史对照）描述性下降 **`7.34%`**。
+  - 实验性 FC2 重叠（`C/E/F/G`）：`AR#2` 末尾暴露等待降 `52.2%–60.5%`（C 对 B，E/F/G 对 D） 且 14/14 音视频解码哈希逐位一致，但同 chunk 墙钟 DiT 变化在 `-0.22%` 至 `+0.82%` 区间内（因此 `TELA_TP_FC2_OVERLAP` 保持默认关闭）。
 
 ### 2. 纯潜空间对齐与连续续接（`RTX 2080 Ti 22 GB`）
 

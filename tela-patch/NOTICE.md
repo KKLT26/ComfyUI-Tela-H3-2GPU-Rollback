@@ -6,7 +6,7 @@
 - **Base Commit**: `3fe81c80b3816c9b7093b0194d58de0f2c18cdc5` (`v0.5.24`)
 - **License**: **Business Source License 1.1 (BUSL-1.1)** — see `LICENSE-BUSL-1.1` in this directory (ScrapeGraphAI Inc., Change Date `2030-12-07` → Apache-2.0).
 
-## Patch Summary (30 Files)
+## Patch Summary (42 Files)
 
 1. **Zero-NCCL 2-GPU Megatron Tensor Parallelism (`--tp-devices 0,1` / `TELA_TP_DEVICES=0,1`)**
    - Native Windows + Linux `PeerChannel` (`native/src/kernels/common/peer_comm.{h,cu}`): auto-selects direct CUDA P2P (NVLink / PCIe P2P) and falls back to Pinned Host Bounce on non-P2P topologies.

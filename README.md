@@ -103,12 +103,12 @@ tela serve --tp-devices 0,1 --preload-codecs off
   - **`host_exchange` AR#2 + MLP Gate Fusion (M2.3-A)**: **Default ON** for `host_exchange` (`TELA_TP_AR_GATE_FUSE=auto|on|off`). See [`docs/V040_M23A_BENCHMARK.md`](./docs/V040_M23A_BENCHMARK.md).
   - **Chunked FC2 Compute-Comm Overlap (M2.3-B)**: **Default OFF (experimental)** — opt-in via `TELA_TP_FC2_OVERLAP=on` (optional `TELA_TP_OVERLAP_ROWS=<n>`). See [`docs/V040_M23B_BENCHMARK.md`](./docs/V040_M23B_BENCHMARK.md).
   - **4-Layer H3 DiT + Spark + Dual-GPU Profiler**: **Default OFF** (`TELA_H3_PROFILE=1`).
-  - **SM80+ (RTX 30 / 40 / 50)**: Upstream kernel paths remain untouched.
+  - **SM80+ (RTX 30 / 40 / 50)**: The SM75 Spark and INT8 GEMM optimizations do not change SM80+ dispatch. The dual-GPU communication changes also apply to newer cards.
 - **Single-GPU RTX 2080 Ti `2×2` Ablation (`1184×672, 129f, 8 steps, --qkv-chunk 4096 --vram-budget 19gb`, Profiler OFF)**:
   - Baseline (`A`): DiT `173.4 s` / Total `203.6 s` → Spark `16k` (`B`): `166.3 s` (`-4.1%`) → GEMM `v2_auto` (`C`): `158.4 s` (`-8.7%`) → **Combined (`D`, default)**: **`156.7 s` (`-9.6%` DiT) / `185.3 s` (`-9.0%` Total)**; decoded video `PSNR = inf dB`, decoded f32 PCM audio (`376,000` samples) `max_abs = 0, bit_exact = True`.
 - **Physical `2× Tesla T4` Evaluation (`bab71d7`, `1184×672, 73f, 8 steps, :branch LoRA, 50/50 resident`)**:
-  - Default `host_exchange` + Gate Fusion (Group B, Profiler OFF): DiT **`173.662 s`** (`CLI 283.7 s`), a descriptive **`-7.34%`** reduction versus the historical `v0.3.0-beta.1` `host_exchange` run (`187.42 s`, separate Kaggle session).
-  - Experimental FC2 overlap (`C/E/F/G`): reduced exposed `AR#2` barrier wait by `58%–60%` with `14/14` identical decoded video & PCM audio digests, but matched-chunk Profiler-OFF DiT stayed within `-0.22%` to `+0.82%` on `2× T4` (`TELA_TP_FC2_OVERLAP` therefore stays `off` by default).
+  - Group B used explicit `--tp-transport host_exchange --tp-chunk-mb 16` with Gate fusion enabled and Profiler off. Automatic transport probes P2P and falls back to `host_bounce`. Group B results: DiT **`173.662 s`** (`CLI 283.7 s`), a descriptive **`-7.34%`** reduction versus the historical `v0.3.0-beta.1` `host_exchange` run (`187.42 s`, separate Kaggle session).
+  - Experimental FC2 overlap (`C/E/F/G`): reduced exposed `AR#2` barrier wait by `52.2%–60.5%` (C vs B and E/F/G vs D) with `14/14` identical decoded video & PCM audio digests, but matched-chunk Profiler-OFF DiT stayed within `-0.22%` to `+0.82%` on `2× T4` (`TELA_TP_FC2_OVERLAP` therefore stays `off` by default).
 
 ### 2. Pure-Latent Parity & Continuation (`RTX 2080 Ti 22 GB`)
 
