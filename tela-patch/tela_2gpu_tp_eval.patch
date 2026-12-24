@@ -11680,18 +11680,21 @@ index 56e6508..8571901 100644
  
  struct Mlp {
 diff --git a/native/src/plan/cache.cu b/native/src/plan/cache.cu
-index a336c25..4583956 100644
+index a336c25..63d4de5 100644
 --- a/native/src/plan/cache.cu
 +++ b/native/src/plan/cache.cu
-@@ -8,6 +8,7 @@
+@@ -8,8 +8,10 @@
  
  #include <algorithm>
  #include <cmath>
 +#include <cstdlib>
  #include <format>
  #include <limits>
++#include <new>
  #include <stdexcept>
-@@ -226,22 +227,62 @@ void ReblockCache::release() noexcept {
+ #include <string>
+ #include <type_traits>
+@@ -226,22 +228,74 @@ void ReblockCache::release() noexcept {
    d2h_pending_ = false;
  }
  
@@ -11742,10 +11745,22 @@ index a336c25..4583956 100644
 +                                       double(cap) / (1024.0 * 1024.0 * 1024.0)));
 +    }
 +    disable("over_host_pin_budget");
-     return;
-   }
-   if (need > 0 && (!pinned_ || pinned_->size() < need))
-     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
++    return;
++  }
++  if (need > 0 && (!pinned_ || pinned_->size() < need)) {
++    try {
++      pinned_ = try_pin(need, os::host_pin_headroom_bytes());
++    } catch (const std::bad_alloc&) {
++      disable("host_alloc_failed");
++      log("reblock_cache", std::format("rank={} disabled reason=host_alloc_failed", rank));
++      return;
++    } catch (const std::runtime_error& e) {
++      // os::alloc_host reports VirtualAlloc/mmap failures through runtime_error.
++      disable("host_alloc_failed");
++      log("reblock_cache", std::format("rank={} disabled reason=host_alloc_failed detail={}", rank, e.what()));
++      return;
++    }
++  }
 +  if (need > 0 && !pinned_) {
 +    if (rank >= 0) {
 +      log("reblock_cache", std::format("rank={} disabled reason=try_pin_failed need_gib={:.2f}",
@@ -11755,12 +11770,14 @@ index a336c25..4583956 100644
 +                                       double(need) / (1024.0 * 1024.0 * 1024.0)));
 +    }
 +    disable("try_pin_failed");
-+    return;
-+  }
+     return;
+   }
+-  if (need > 0 && (!pinned_ || pinned_->size() < need))
+-    pinned_ = try_pin(need, os::host_pin_headroom_bytes());
    if (!use_stage) {
      dev_stage_.release();
    } else if (perm_bytes_ > dev_stage_.capacity()) {
-@@ -271,8 +312,8 @@ void ReblockCache::invalidate(cudaStream_t compute) {
+@@ -271,8 +325,8 @@ void ReblockCache::invalidate(cudaStream_t compute) {
  }
  
  bool ReblockCache::can_reuse(int block, int step, int sparse, int heads) const {
@@ -11771,7 +11788,7 @@ index a336c25..4583956 100644
  }
  
  void ReblockCache::issue_prefetch_unlocked(int block) {
-@@ -282,11 +323,12 @@ void ReblockCache::issue_prefetch_unlocked(int block) {
+@@ -282,11 +336,12 @@ void ReblockCache::issue_prefetch_unlocked(int block) {
  }
  
  void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute) {
@@ -11785,7 +11802,7 @@ index a336c25..4583956 100644
    d2h_done_.record(copy_);
    d2h_pending_ = true;
    if (dev_stage_.capacity() > 0 && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step)
-@@ -294,6 +336,8 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
+@@ -294,6 +349,8 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
  }
  
  void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute) {
@@ -11829,7 +11846,7 @@ index 8a7651c..484a33a 100644
  
  }
 diff --git a/native/src/plan/make.cpp b/native/src/plan/make.cpp
-index dd82f23..da1bead 100644
+index dd82f23..55bdce5 100644
 --- a/native/src/plan/make.cpp
 +++ b/native/src/plan/make.cpp
 @@ -341,7 +341,7 @@ std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout,
@@ -11857,7 +11874,7 @@ index dd82f23..da1bead 100644
  }
  
 +bool coordinate_reblock_caches(const Settings& settings, const plan::Layout& layout, Resources& r0, int dev0,
-+                               Resources& r1, int dev1) noexcept {
++                               Resources& r1, int dev1) {
 +  if (settings.variant != Variant::spark || !spark_eligible(settings, layout)) return false;
 +  if (!settings.reblock_reuse) {
 +    if (r0.reblock_cache) {
@@ -11907,7 +11924,7 @@ index dd82f23..da1bead 100644
                         cudaStream_t stream) {
    const ReusePlan p = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get());
 diff --git a/native/src/plan/plan.h b/native/src/plan/plan.h
-index 35af7a9..b9dd4b4 100644
+index 35af7a9..8ef2336 100644
 --- a/native/src/plan/plan.h
 +++ b/native/src/plan/plan.h
 @@ -122,7 +122,11 @@ std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, co
@@ -11919,7 +11936,7 @@ index 35af7a9..b9dd4b4 100644
 +
 +// Coordinate ReblockCache across 2 ranks (TP2 / SP2): all-or-nothing so one rank never reuses while the peer recomputes.
 +bool coordinate_reblock_caches(const Settings& settings, const plan::Layout& layout, Resources& r0, int dev0,
-+                               Resources& r1, int dev1) noexcept;
++                               Resources& r1, int dev1);
  
  attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,
                         __nv_bfloat16* h, cudaStream_t stream);

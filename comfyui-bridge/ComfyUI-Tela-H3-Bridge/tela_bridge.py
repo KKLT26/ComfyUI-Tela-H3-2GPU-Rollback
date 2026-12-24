@@ -634,14 +634,16 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
 
         tp_world_m = str(resp_meta.get("tp_world", "1"))
         tp_mode_m = str(resp_meta.get("tp_mode", "") or ("single" if tp_world_m == "1" else "tp2"))
+        parallel_m = str(resp_meta.get("parallel_mode") or "").strip().lower()
+        label_m = "SP" if parallel_m == "sp2" else "TP"
         tp_devs_m = str(resp_meta.get("tp_devs", ""))
         res0_m = str(resp_meta.get("resident_blocks", "?"))
         res1_m = str(resp_meta.get("peer_resident_blocks", ""))
         if tp_world_m != "1" and tp_devs_m:
-            tp_tag = f"TP={tp_world_m}({tp_mode_m},{tp_devs_m})"
+            tp_tag = f"{label_m}={tp_world_m}({tp_mode_m},{tp_devs_m})"
             res_tag = f"{res0_m}+{res1_m}" if (res1_m and res1_m != "-1") else res0_m
         else:
-            tp_tag = f"TP={tp_world_m}({tp_mode_m})"
+            tp_tag = f"{label_m}={tp_world_m}({tp_mode_m})"
             res_tag = res0_m
 
         logger.info(
@@ -2017,7 +2019,8 @@ class TelaH3RemoteModelLoader:
             tp_desc = f"{p_tag}={actual_tp_world}({actual_tp_mode},gpu={actual_dev0},{actual_dev1})"
         else:
             dev_tag = f",gpu={actual_dev0}" if actual_dev0 is not None and int(actual_dev0) >= 0 else ""
-            tp_desc = f"TP={actual_tp_world}({actual_tp_mode}{dev_tag})"
+            p_tag = "SP" if actual_parallel_mode == "sp2" else "TP"
+            tp_desc = f"{p_tag}={actual_tp_world}({actual_tp_mode}{dev_tag})"
 
         if actual_res0 is not None:
             has_peer_res = (
