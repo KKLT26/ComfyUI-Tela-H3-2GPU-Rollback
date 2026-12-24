@@ -22,10 +22,10 @@ index 07b0ca3..cf3a02d 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..68042d0
+index 0000000..803cd26
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
-@@ -0,0 +1,1709 @@
+@@ -0,0 +1,1724 @@
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
 +#include "kernels/common/launch.cuh"
@@ -1338,12 +1338,13 @@ index 0000000..68042d0
 +  return all_ok;
 +}
 +
-+bool run_sp2_comm_test(int dev0, int dev1, std::size_t bench_rows, int cols, int iters, std::size_t chunk_bytes) {
++bool run_sp2_comm_test(int dev0, int dev1, std::size_t bench_rows, int cols, int iters, std::size_t chunk_bytes,
++                       const std::string& transport) {
 +  bool all_ok = true;
 +  const int half_inner = 3584;  // 28 heads * 128 dim
 +
 +  auto verify_mode = [&](const char* label, tela::PeerTransport tr, int rows, int n0, int c_cols, int h_in,
-+                         std::size_t cbytes, int rounds) -> bool {
++                         std::size_t cbytes, int rounds, bool burst = false) -> bool {
 +    const int n1 = rows - n0;
 +    const std::size_t h_elems = std::size_t(rows) * c_cols;
 +    const std::size_t a_in_elems = std::size_t(rows) * h_in;
@@ -1380,14 +1381,21 @@ index 0000000..68042d0
 +
 +    std::size_t ag_err = 0, a2a_err = 0, g10_err = 0;
 +    for (int r = 0; r < rounds; ++r) {
-+      const bool check_this = (r == 0 || r == rounds - 1 || (r % 97 == 0));
++      // Preserve the original asynchronous burst test as well as a fully checked sweep.
++      const bool check_this = !burst || r == 0 || r == rounds - 1 || r % 97 == 0;
 +      if (check_this) {
-+        const std::uint16_t salt = static_cast<std::uint16_t>((r + 1) * 131);
-+        for (std::size_t i = 0; i < h_elems; ++i)
-+          h_exp[i] = static_cast<std::uint16_t>(0x3C00u | ((i * 17u + salt) & 0x03FFu));
++        // Mix the entire flat index so a 2- or 4-row displacement is visible.
++        const auto pattern = [r](std::size_t i, unsigned tag) {
++          auto v = static_cast<std::uint32_t>(i) * 0x9e3779b1u;
++          v ^= v >> 16;
++          v *= 0x85ebca6bu;
++          v ^= v >> 16;
++          return static_cast<std::uint16_t>(tag | ((v + 131u * (r + 1)) & 0x1fffu));
++        };
++        for (std::size_t i = 0; i < h_elems; ++i) h_exp[i] = pattern(i, 0x2000u);
 +        for (std::size_t i = 0; i < a_in_elems; ++i) {
-+          a0_src[i] = static_cast<std::uint16_t>(0x3C00u | ((i * 29u + salt) & 0x03FFu));
-+          a1_src[i] = static_cast<std::uint16_t>(0x4000u | ((i * 31u + salt) & 0x03FFu));
++          a0_src[i] = pattern(i, 0x4000u);
++          a1_src[i] = pattern(i, 0xa000u);
 +        }
 +        {
 +          tela::gpu::DeviceGuard dg(dev0);
@@ -1466,7 +1474,11 @@ index 0000000..68042d0
 +
 +  // 1. Correctness + timer rollover across transports (including odd rows & odd half_inner scalar fallback)
 +  all_ok &= verify_mode("host_exchange_odd_400", tela::PeerTransport::host_exchange, 1001, 501, cols, half_inner,
++                        std::size_t(1) << 20, 400, true);
++  all_ok &= verify_mode("host_exchange_checked_400", tela::PeerTransport::host_exchange, 1001, 500, cols, half_inner,
 +                        std::size_t(1) << 20, 400);
++  all_ok &= verify_mode("host_pipeline_odd", tela::PeerTransport::host_pipeline, 1001, 500, cols, half_inner,
++                        std::size_t(1) << 20, 8);
 +  all_ok &= verify_mode("host_exchange_scalar_odd_cols", tela::PeerTransport::host_exchange, 333, 200, 127, 13,
 +                        std::size_t(1) << 20, 4);
 +  all_ok &= verify_mode("host_bounce_odd", tela::PeerTransport::host_bounce, 1001, 501, cols, half_inner,
@@ -1494,7 +1506,10 @@ index 0000000..68042d0
 +    const std::size_t a_out0_elems = std::size_t(n0) * (2 * half_inner);
 +    const std::size_t a_out1_elems = std::size_t(n1) * (2 * half_inner);
 +
-+    const tela::PeerTransport tr = (dev0 != dev1) ? tela::PeerTransport::auto_ : tela::PeerTransport::host_exchange;
++    // Preserve the historical default benchmark. An explicit transport applies to the timing section only.
++    const auto tr = transport == "all"
++                        ? ((dev0 != dev1) ? tela::PeerTransport::auto_ : tela::PeerTransport::host_exchange)
++                        : parse_transport(transport);
 +    tela::PeerChannel comm(dev0, dev1, 0, tr, chunk_bytes, true);
 +    tela::gpu::Stream s0, s1;
 +    { tela::gpu::DeviceGuard dg(dev0); s0 = tela::gpu::Stream::create(true); }
@@ -1510,8 +1525,8 @@ index 0000000..68042d0
 +      CUDA_CHECK(cudaMalloc(&d_ain0, a_in_elems * 2));
 +      CUDA_CHECK(cudaMalloc(&d_aout0, a_out0_elems * 2));
 +      CUDA_CHECK(cudaMalloc(&d_tmp0, std::size_t(n0) * half_inner * 2));
-+      CUDA_CHECK(cudaMemset(d_h0, 0, h_elems * 2));
-+      CUDA_CHECK(cudaMemset(d_ain0, 0, a_in_elems * 2));
++      CUDA_CHECK(cudaMemsetAsync(d_h0, 0, h_elems * 2, s0.get()));
++      CUDA_CHECK(cudaMemsetAsync(d_ain0, 0, a_in_elems * 2, s0.get()));
 +    }
 +    {
 +      tela::gpu::DeviceGuard dg(dev1);
@@ -1519,8 +1534,8 @@ index 0000000..68042d0
 +      CUDA_CHECK(cudaMalloc(&d_ain1, a_in_elems * 2));
 +      CUDA_CHECK(cudaMalloc(&d_aout1, a_out1_elems * 2));
 +      CUDA_CHECK(cudaMalloc(&d_tmp1, std::size_t(n1) * half_inner * 2));
-+      CUDA_CHECK(cudaMemset(d_h1, 0, h_elems * 2));
-+      CUDA_CHECK(cudaMemset(d_ain1, 0, a_in_elems * 2));
++      CUDA_CHECK(cudaMemsetAsync(d_h1, 0, h_elems * 2, s1.get()));
++      CUDA_CHECK(cudaMemsetAsync(d_ain1, 0, a_in_elems * 2, s1.get()));
 +    }
 +
 +    const int warmup = 3;
@@ -1706,7 +1721,7 @@ index 0000000..68042d0
 +  }
 +  if (test_sp2_comm) {
 +    const int d1 = (force_emulate || count < 2) ? dev0 : dev1;
-+    return run_sp2_comm_test(dev0, d1, rows, cols, iters, chunk_bytes) ? 0 : 2;
++    return run_sp2_comm_test(dev0, d1, rows, cols, iters, chunk_bytes, transport_str) ? 0 : 2;
 +  }
 +  bool all_ok = true;
 +  if (force_emulate || count < 2) {
@@ -1777,20 +1792,21 @@ index db47265..0359330 100644
    HttpServer server(std::move(backend), cfg.host, cfg.port);
    server.start();
 diff --git a/native/apps/tela/serve/routes.cpp b/native/apps/tela/serve/routes.cpp
-index bde1fd7..599752e 100644
+index bde1fd7..029cd0d 100644
 --- a/native/apps/tela/serve/routes.cpp
 +++ b/native/apps/tela/serve/routes.cpp
-@@ -460,6 +460,9 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
+@@ -460,6 +460,10 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
              {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
               {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
               {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
 +             {"tp_world", rs.tp_world}, {"tp_mode", rs.tp_mode ? rs.tp_mode : "single"},
++             {"parallel_mode", rs.parallel_mode ? rs.parallel_mode : "single"},
 +             {"tp_dev0", rs.tp_dev0}, {"tp_dev1", rs.tp_dev1},
 +             {"resident_blocks", rs.resident_blocks}, {"peer_resident_blocks", rs.peer_resident_blocks},
               {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
               {"jobs_queued", queued}, {"jobs_in_progress", running},
               {"residency",
-@@ -1073,8 +1076,9 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
+@@ -1073,8 +1077,9 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
        single_segment_between(p, "/v1/videos/", "/content") ||
        single_segment_between(p, "/v1/videos/", "/events"))
      return "GET";
@@ -1802,7 +1818,7 @@ index bde1fd7..599752e 100644
      return "POST";
    if (p == "/v1/videos") return "GET, POST";
    if (single_segment_suffix(p, "/v1/videos/")) return "GET, DELETE";
-@@ -1181,6 +1185,26 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
+@@ -1181,6 +1186,26 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
      send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
      return;
    }
@@ -2743,10 +2759,10 @@ index 1b69337..0ad3bbf 100644
  std::string resolved_preset_label(const tela_engine* engine);
  enum class RefModKind : std::uint8_t { image, video, audio };
 diff --git a/native/src/engine/pipeline.h b/native/src/engine/pipeline.h
-index e2a06b3..2215681 100644
+index e2a06b3..c141a36 100644
 --- a/native/src/engine/pipeline.h
 +++ b/native/src/engine/pipeline.h
-@@ -52,6 +52,12 @@ struct ResidencyStatus {
+@@ -52,6 +52,13 @@ struct ResidencyStatus {
    std::uint64_t aux_evictions = 0;
    std::uint64_t heap_parks = 0;
    const char* degraded_reason = "";
@@ -2754,12 +2770,13 @@ index e2a06b3..2215681 100644
 +  int tp_dev0 = -1;
 +  int tp_dev1 = -1;
 +  const char* tp_mode = "single";
++  const char* parallel_mode = "single";
 +  int resident_blocks = 0;
 +  int peer_resident_blocks = -1;
  };
  static_assert(std::is_trivially_copyable_v<ResidencyStatus>);
  
-@@ -132,6 +138,12 @@ struct Pipeline {
+@@ -132,6 +139,12 @@ struct Pipeline {
    virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
    virtual ResidencyStatus residency_status() const noexcept { return {}; }
    virtual PreviewFramesView preview_frames() const noexcept { return {}; }
@@ -2772,8 +2789,34 @@ index e2a06b3..2215681 100644
  };
  
  struct Family {
+diff --git a/native/src/kernels/attn/attn.cu b/native/src/kernels/attn/attn.cu
+index d736dfc..bd1ed0f 100644
+--- a/native/src/kernels/attn/attn.cu
++++ b/native/src/kernels/attn/attn.cu
+@@ -29,7 +29,8 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
+   if (overlaps(args.out, out_bytes, args.qkv, qkv_bytes) || overlaps(args.out, out_bytes, args.workspace, need))
+     throw std::runtime_error("attend: routed out overlaps qkv or workspace");
+   const SparkArgs spark{.rows = args.rows, .heads = args.heads, .video_tokens = plan.sparse_rows, .topk = plan.topk,
+-                        .query_permutation = plan.query_permutation, .key_permutation = plan.key_permutation};
++                        .query_permutation = plan.query_permutation, .key_permutation = plan.key_permutation,
++                        .split_heads = args.split_heads};
+   spark::run_spark_ordered(src, spark, plan.order, args.workspace, args.out, args.path, stream);
+ }
+ 
+diff --git a/native/src/kernels/attn/attn.h b/native/src/kernels/attn/attn.h
+index db150f7..cf9a6c4 100644
+--- a/native/src/kernels/attn/attn.h
++++ b/native/src/kernels/attn/attn.h
+@@ -77,6 +77,7 @@ struct Args {
+   const __nv_bfloat16* v = nullptr;
+   long long q_row_stride = 0, kv_row_stride = 0;
+   int kv_rows = 0;
++  int split_heads = 0;
+ };
+ 
+ std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0);
 diff --git a/native/src/kernels/attn/chunked.cu b/native/src/kernels/attn/chunked.cu
-index 06d9e71..659a451 100644
+index 06d9e71..92c2cc1 100644
 --- a/native/src/kernels/attn/chunked.cu
 +++ b/native/src/kernels/attn/chunked.cu
 @@ -7,6 +7,7 @@
@@ -2784,8 +2827,13 @@ index 06d9e71..659a451 100644
  #include "core/math.h"
  
  #include <cuda_fp16.h>
-@@ -1164,47 +1165,50 @@ void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream) {
- void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
+@@ -1161,52 +1162,57 @@ void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream) {
+   reblock_chunked(ctx.q_samples_bf16, ctx.k_eng, ctx.k_scale_eng, domain, ctx.workspace, ctx.key_perm, stream);
+ }
+ 
+-void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
++void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
++                          int split_heads) {
    const int eff_out_heads = out_heads > 0 ? out_heads : ctx.total_heads;
    const dim3 tile_grid(ctx.dims.tiles, ctx.dims.heads);
 -  if (ctx.mode == SparkMode::odd_direct) {
@@ -2869,10 +2917,53 @@ index 06d9e71..659a451 100644
 -  CUDA_CHECK(cudaGetLastError());
 -
    spark::route(ctx.dims, ctx.b, stream);
-   spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads);
+-  spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads);
++  spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads,
++                   split_heads);
  }
+ 
+ }
+diff --git a/native/src/kernels/attn/chunked.h b/native/src/kernels/attn/chunked.h
+index 63cb570..c22e155 100644
+--- a/native/src/kernels/attn/chunked.h
++++ b/native/src/kernels/attn/chunked.h
+@@ -125,6 +125,7 @@ void spark_consume_reuse_tail(const SparkCtx& ctx, const __nv_bfloat16* reuse_kv
+ 
+ void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream);
+ 
+-void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0);
++void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0,
++                          int split_heads = 0);
+ 
+ }
+diff --git a/native/src/kernels/attn/phases.h b/native/src/kernels/attn/phases.h
+index d027299..137f32c 100644
+--- a/native/src/kernels/attn/phases.h
++++ b/native/src/kernels/attn/phases.h
+@@ -92,6 +92,7 @@ struct SparkArgs {
+   float topk = 0;
+   const std::int32_t* query_permutation = nullptr;
+   const std::int32_t* key_permutation = nullptr;
++  int split_heads = 0;
+ };
+ 
+ std::size_t spark_bytes(int rows, int heads);
+diff --git a/native/src/kernels/attn/spark/buffers.h b/native/src/kernels/attn/spark/buffers.h
+index 606ef7d..902cd4d 100644
+--- a/native/src/kernels/attn/spark/buffers.h
++++ b/native/src/kernels/attn/spark/buffers.h
+@@ -60,7 +60,8 @@ void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::i
+                                bool is_fp8_v = false, bool fuse_pool = false);
+ void route(const Dims& dims, const Buffers& buffers, cudaStream_t stream);
+ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& buffers,
+-               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8 = false, int out_heads = 0);
++               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8 = false, int out_heads = 0,
++               int split_heads = 0);
+ 
+ void run_spark_fp4_120a(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
+                         const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& buffers,
 diff --git a/native/src/kernels/attn/spark/exact.cu b/native/src/kernels/attn/spark/exact.cu
-index d5da08d..0f76902 100644
+index d5da08d..666ce76 100644
 --- a/native/src/kernels/attn/spark/exact.cu
 +++ b/native/src/kernels/attn/spark/exact.cu
 @@ -5,11 +5,14 @@
@@ -2890,7 +2981,7 @@ index d5da08d..0f76902 100644
  
  namespace tela::attn::spark {
  namespace {
-@@ -934,6 +937,223 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
+@@ -934,8 +937,239 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
    store_epilogue<false>(pm, h, q_row0, lane, l_r, o_acc);
  }
  
@@ -3111,10 +3202,27 @@ index d5da08d..0f76902 100644
 +  return mode;
 +}
 +
++int spark_dense_split_override() {
++  static const int val = []() {
++    const char* v = std::getenv("TELA_SPARK_DENSE_SPLIT");
++    if (!v || !*v || std::strcmp(v, "auto") == 0) return -1;
++    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0 || std::strcmp(v, "1") == 0 ||
++        std::strcmp(v, "none") == 0)
++      return 1;
++    const int n = std::atoi(v);
++    return (n >= 1 && n <= 4) ? n : -1;
++  }();
++  return val;
++}
++
  template <bool use_fp8>
- void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
+-void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
++void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, int split_heads,
++              cudaStream_t stream) {
    if constexpr (use_fp8) {
-@@ -954,6 +1174,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
+     if (!v_already_fp8) {
+       const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
+@@ -954,6 +1188,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
    }
    const int dense_rows = dims.rows - dims.sink_first * tile;
    if (dense_rows > 0) {
@@ -3122,7 +3230,54 @@ index d5da08d..0f76902 100644
      const int sms = ptx::device_sm_count();
      const std::size_t per_split_o = std::size_t(dims.heads) * dense_rows * head_dim * sizeof(__half);
      const std::size_t per_split_ml = std::size_t(dims.heads) * dense_rows * sizeof(float2);
-@@ -1018,9 +1239,28 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
+@@ -972,17 +1207,22 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
+         dpm.split_ml = reinterpret_cast<float2*>(b.split_scratch + o_bytes);
+       }
+     };
++    const int wave_heads = (split_heads > 0) ? split_heads : dims.heads;
++    const int split_override = spark_dense_split_override();
+     if constexpr (use_fp8) {
+       constexpr int smem8 = 2 * (2 * tile_bytes + tile * 8);
+       constexpr int smem4 = 3 * tile_bytes;
+-      const int ctas8 = div_up(dense_rows, 128) * dims.heads;
+-      const int ctas4 = div_up(dense_rows, 64) * dims.heads;
+-      const int sp8 = ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
++      const int ctas8 = div_up(dense_rows, 128) * wave_heads;
++      const int ctas4 = div_up(dense_rows, 64) * wave_heads;
++      const int sp8 = (split_override > 0)
++                          ? std::min(split_override, max_splits)
++                          : ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
+       auto wave_eff = [&](int ctas, int mb) {
+         const int cap = sms * mb;
+         return float(ctas) / float(div_up(ctas, cap) * cap);
+       };
+-      if (sp8 > 1 && wave_eff(ctas8, 1) < 0.85f) {
++      const bool use_split = (split_override > 0) ? (sp8 > 1) : (sp8 > 1 && wave_eff(ctas8, 1) < 0.85f);
++      if (use_split) {
+         bind_split(sp8);
+         exact_dense_fp8_kernel<8, 1, true>
+             <<<dim3(div_up(dense_rows, 128), dims.heads, sp8), 256, smem8, stream>>>(dpm);
+@@ -1000,12 +1240,15 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
+       }
+     } else {
+       constexpr int smem_i8 = 2 * (2 * tile_bytes + tile * 8);
+-      const int ctas12 = div_up(dense_rows, 192) * dims.heads;
+-      const int ctas8 = div_up(dense_rows, 128) * dims.heads;
+-      const int sp8 = ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
++      const int ctas12 = div_up(dense_rows, 192) * wave_heads;
++      const int ctas8 = div_up(dense_rows, 128) * wave_heads;
++      const int sp8 = (split_override > 0)
++                          ? std::min(split_override, max_splits)
++                          : ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
+       const int cap12 = sms;
+       const float eff12 = float(ctas12) / float(div_up(ctas12, cap12) * cap12);
+-      if (sp8 > 1 && eff12 < 0.85f) {
++      const bool use_split = (split_override > 0) ? (sp8 > 1) : (sp8 > 1 && eff12 < 0.85f);
++      if (use_split) {
+         bind_split(sp8);
+         exact_dense_int8_kernel<8, true>
+             <<<dim3(div_up(dense_rows, 128), dims.heads, sp8), 256, smem_i8, stream>>>(dpm);
+@@ -1018,9 +1261,28 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
      CUDA_CHECK(cudaGetLastError());
    }
    if (dims.sink_first > 0) {
@@ -3151,6 +3306,27 @@ index d5da08d..0f76902 100644
        exact_sparse_int8_kernel<<<dim3(dims.sink_first, dims.heads), threads, 0, stream>>>(pm);
      }
      CUDA_CHECK(cudaGetLastError());
+@@ -1041,7 +1303,8 @@ void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::i
+ #endif
+ 
+ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
+-               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads) {
++               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads,
++               int split_heads) {
+   const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
+   if (path == Path::mma_fp4) {
+     run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8,
+@@ -1053,8 +1316,8 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
+                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
+                        out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, eff_out_heads,
+                        dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
+-  if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);
+-  else dispatch<false>(dims, b, pm, false, stream);
++  if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, split_heads, stream);
++  else dispatch<false>(dims, b, pm, false, split_heads, stream);
+ }
+ 
+ }
 diff --git a/native/src/kernels/attn/spark/route.cu b/native/src/kernels/attn/spark/route.cu
 index 8f7b9f4..382c7dc 100644
 --- a/native/src/kernels/attn/spark/route.cu
@@ -3189,7 +3365,7 @@ index 8f7b9f4..382c7dc 100644
  
  }
 diff --git a/native/src/kernels/attn/spark/spark.cu b/native/src/kernels/attn/spark/spark.cu
-index 135e3f1..812be0d 100644
+index 135e3f1..e68aa75 100644
 --- a/native/src/kernels/attn/spark/spark.cu
 +++ b/native/src/kernels/attn/spark/spark.cu
 @@ -1,4 +1,5 @@
@@ -3198,7 +3374,7 @@ index 135e3f1..812be0d 100644
  #include "core/math.h"
  #include "kernels/attn/common/ptx.cuh"
  #include "kernels/attn/phases.h"
-@@ -108,11 +109,23 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
+@@ -108,14 +109,26 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
    const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
    if (src.input == Input::qkv) {
      CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
@@ -3225,13 +3401,17 @@ index 135e3f1..812be0d 100644
 +    }
    }
    route(dims, b, stream);
-   run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
+-  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
++  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v, 0, a.split_heads);
+ }
+ 
+ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
 diff --git a/native/src/kernels/common/peer_comm.cu b/native/src/kernels/common/peer_comm.cu
 new file mode 100644
-index 0000000..d8a0298
+index 0000000..0945dde
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.cu
-@@ -0,0 +1,1765 @@
+@@ -0,0 +1,1768 @@
 +#include "kernels/common/peer_comm.h"
 +
 +#include "core/check.h"
@@ -4951,6 +5131,7 @@ index 0000000..d8a0298
 +  const std::size_t b1 = static_cast<std::size_t>(n1) * row_bytes;
 +  stats_.allgather_count += 1;
 +  stats_.allgather_bytes += (b0 + b1);
++  stats_.sp_per_gpu_bytes += std::max(b0, b1);
 +  reserve_timer_slots(3, s0);
 +  const int tslot = begin_timer(s0, TimerKind::allgather);
 +  exchange_bytes_impl(h0, h0 + static_cast<std::size_t>(n0) * cols, b0,
@@ -4970,6 +5151,7 @@ index 0000000..d8a0298
 +  const std::size_t b1_to_0 = static_cast<std::size_t>(n0) * row_bytes;
 +  stats_.alltoall_count += 1;
 +  stats_.alltoall_bytes += (b0_to_1 + b1_to_0);
++  stats_.sp_per_gpu_bytes += std::max(b0_to_1, b1_to_0);
 +  reserve_timer_slots(3, s0);
 +  const int tslot = begin_timer(s0, TimerKind::alltoall);
 +  exchange_bytes_impl(attn_in0 + static_cast<std::size_t>(n0) * half_inner, peer_tmp0, b0_to_1,
@@ -4990,6 +5172,7 @@ index 0000000..d8a0298
 +  if (bytes == 0) return;
 +  stats_.allgather_count += 1;
 +  stats_.allgather_bytes += bytes;
++  stats_.sp_per_gpu_bytes += bytes;
 +  reserve_timer_slots(3, s0);
 +  const int tslot = begin_timer(s0, TimerKind::allgather);
 +  exchange_bytes_impl(nullptr, dst0, 0, src1, nullptr, bytes, s0, s1);
@@ -4999,10 +5182,10 @@ index 0000000..d8a0298
 +}
 diff --git a/native/src/kernels/common/peer_comm.h b/native/src/kernels/common/peer_comm.h
 new file mode 100644
-index 0000000..c508b83
+index 0000000..231518c
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.h
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,235 @@
 +#pragma once
 +
 +#include "core/cuda_raii.h"
@@ -5031,9 +5214,10 @@ index 0000000..c508b83
 +  std::uint64_t allreduce_bytes = 0;
 +  std::uint64_t overlapped_ar_count = 0;
 +  std::uint64_t allgather_count = 0;
-+  std::uint64_t allgather_bytes = 0;  // Bidirectional payload: (n0 + n1) * cols * sizeof(bf16)
++  std::uint64_t allgather_bytes = 0;   // Bidirectional payload: (n0 + n1) * cols * sizeof(bf16), plus final 1->0 gather
 +  std::uint64_t alltoall_count = 0;
-+  std::uint64_t alltoall_bytes = 0;   // Bidirectional payload: (n0 + n1) * half_inner * sizeof(bf16)
++  std::uint64_t alltoall_bytes = 0;    // Bidirectional payload: (n0 + n1) * half_inner * sizeof(bf16)
++  std::uint64_t sp_per_gpu_bytes = 0;  // Per-GPU send payload across SP collectives (max(b0,b1) per collective + final gather)
 +  std::uint64_t broadcast_count = 0;
 +  std::uint64_t broadcast_bytes = 0;
 +  double comm_ms = 0.0;        // Total comm (allreduce + allgather + alltoall + bcast)
@@ -6850,7 +7034,7 @@ index 4af131d..006a3e7 100644
                               " (must be a power of 4 >= 4 dividing cols)");
    return static_cast<int>(gs_u64);
 diff --git a/native/src/models/h3/dit.cpp b/native/src/models/h3/dit.cpp
-index 40c573f..dd40f7e 100644
+index 40c573f..b3cc68f 100644
 --- a/native/src/models/h3/dit.cpp
 +++ b/native/src/models/h3/dit.cpp
 @@ -1,5 +1,6 @@
@@ -7020,7 +7204,7 @@ index 40c573f..dd40f7e 100644
      } else {
        std::int32_t* g_key_perm = key_perm + std::size_t(h0) * st.sparse_rows;
        std::int32_t* g_query_perm =
-@@ -342,29 +376,40 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
+@@ -342,29 +376,41 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
            precision.sparse, total_rows, n, g_heads, st.sparse_rows, attention.topk, want_reuse, has_lagged,
            attn_ws.data, b.attn, st.order + std::size_t(h0) * total_rows, st.q_samples, st.sample_slot,
            st.sample_count, g_query_perm, g_key_perm, block.q_norm, block.k_norm, b.rope, eps, g_k_mean, g_v_peak,
@@ -7053,7 +7237,8 @@ index 40c573f..dd40f7e 100644
 +        }
        }
 -      attn::chunked::spark_finish_and_run(sctx, g_out, stream, heads);
-+      attn::chunked::spark_finish_and_run(sctx, g_out, stream, l_heads);
++      const int split_heads = model.is_multi_gpu() ? heads : 0;
++      attn::chunked::spark_finish_and_run(sctx, g_out, stream, l_heads, split_heads);
      }
    }
  
@@ -7068,7 +7253,7 @@ index 40c573f..dd40f7e 100644
    b.qkv_stats_valid[stat_slot] = true;
  }
  
-@@ -374,24 +419,33 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
+@@ -374,24 +420,34 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
    const gpu::Precision& precision = model.profile.precision;
    const Buffers& b = model.buffers;
    const cudaStream_t stream = ac.stream;
@@ -7091,8 +7276,10 @@ index 40c573f..dd40f7e 100644
    auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
    attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
 -                  .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
+-                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
 +                  .rows = at.layout->rows, .heads = l_heads, .device = gpu::device(model.profile.facts),
-                   .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
++                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn,
++                  .split_heads = model.is_multi_gpu() ? heads : 0};
    perf::Range nvtx_attn("attention");
    const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
 -  if (plan.keys != attn::Keys::all) args.path = precision.sparse;
@@ -7107,7 +7294,7 @@ index 40c573f..dd40f7e 100644
    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
  }
  
-@@ -445,9 +499,969 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -445,9 +501,969 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                      const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
                      LiteCaPass* liteca = nullptr);
  
@@ -8077,7 +8264,7 @@ index 40c573f..dd40f7e 100644
    const Weights& w = model.weights;
    const Buffers& b = model.buffers;
    const layout::Layout& layout = *view.layout;
-@@ -468,6 +1482,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -468,6 +1484,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
      ring->prefetch();
    }
    gpu::PaceWindow pace_window;
@@ -8089,7 +8276,7 @@ index 40c573f..dd40f7e 100644
    for (int block = 0; block < block_count; ++block) {
      const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
      const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-@@ -486,7 +1505,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -486,7 +1507,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        const int p_base = (block - model.resident_blocks) * 4;
        run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
      } else {
@@ -8101,7 +8288,7 @@ index 40c573f..dd40f7e 100644
        Block local =
            rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
        if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
-@@ -505,6 +1527,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -505,6 +1529,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
      }
    }
@@ -8145,7 +8332,7 @@ index 40c573f..dd40f7e 100644
  }
  
  void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
-@@ -613,18 +1672,24 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -613,18 +1674,24 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const linear::Format format = precision.weights;
    const linear::Path lin_path = precision.linear;
    const bool fused_quant = linear::is_quantized(format);
@@ -8174,7 +8361,7 @@ index 40c573f..dd40f7e 100644
    const bool unaliased = out.head_groups > 1;
    if (out.qkv_chunk > 0) {
      out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
-@@ -632,9 +1697,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -632,9 +1699,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
        out.attn_ws =
            std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, g_heads, unaliased));
    } else {
@@ -8186,7 +8373,7 @@ index 40c573f..dd40f7e 100644
    }
    out.attn_ws = round_up(out.attn_ws, std::size_t(256));
  
-@@ -648,14 +1713,15 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -648,14 +1715,15 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const nn::AdaNorm ada{.weight = &k_dummy_bf16, .eps = eps, .shift = &k_dummy_f32, .scale = &k_dummy_f32,
                          .stride = 6 * hidden, .ranges = &k_dummy_range, .count = 1};
    const nn::Tensor<__nv_bfloat16> h_text{nullptr, text, hidden}, attn_text{nullptr, text, k_inner};
@@ -8205,7 +8392,7 @@ index 40c573f..dd40f7e 100644
      const std::size_t ref_attn_ws = round_up(attn::workspace_bytes(precision.dense, text, heads), std::size_t(256));
      scoped(ref_ac, [&] {
        make_linear(sized_weight(w.condition, hidden, text_dim), linear::Format::bf16, lin_path, w.condition_branch)
-@@ -694,34 +1760,34 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -694,34 +1762,34 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
      const linear::Path blk_path = path_for(blk_fmt, lin_path);
      scoped(ac, [&] {
        const nn::Linear qkv_lin =
@@ -8248,7 +8435,7 @@ index 40c573f..dd40f7e 100644
        });
      };
      measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2});
-@@ -978,11 +2044,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -978,11 +2046,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    Buffers& b = model.buffers;
    const Weights& w = model.weights;
    const gpu::Precision& precision = model.profile.precision;
@@ -8262,7 +8449,7 @@ index 40c573f..dd40f7e 100644
    const int ref_end = h3_layout ? std::min(h3_layout->ref_video_end, n) : 0;
    const bool ref_active = model.ref_lora != nullptr && ref_end > ref_begin && model.ref_lora->has_block(at.block);
    const RefBlock ref_blk =
-@@ -1020,7 +2088,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1020,7 +2090,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    }
  
    constexpr int stride = 6 * hidden;
@@ -8274,7 +8461,7 @@ index 40c573f..dd40f7e 100644
    const float* table = b.adaln;
    const linear::Format blk_fmt = block.format;
    const linear::Path blk_path = path_for(blk_fmt, precision.linear);
-@@ -1076,7 +2147,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1076,7 +2149,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
      nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
      out_lin.chunk_rows = b.qkv_chunk;
      const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
@@ -8284,7 +8471,7 @@ index 40c573f..dd40f7e 100644
      perf::Range nvtx_lin("linear");
      nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
-@@ -1106,6 +2178,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1106,6 +2180,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                   .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
      perf::Range nvtx_lin("linear");
@@ -8292,7 +8479,7 @@ index 40c573f..dd40f7e 100644
      nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) {
        mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
-@@ -1114,6 +2187,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1114,6 +2189,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
        if (liteca != nullptr && liteca->cache->is_module_active(2 * at.block + 1)) {
          liteca_gate_add_accum(*liteca, 2 * at.block + 1, mlp_gate, b.y, stream);
        } else {
@@ -8300,7 +8487,7 @@ index 40c573f..dd40f7e 100644
          nn::add_gated(mc, mlp_gate, y_t);
        }
      }
-@@ -1282,4 +2356,396 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
+@@ -1282,4 +2358,397 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
    capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);
  }
  
@@ -8680,6 +8867,7 @@ index 40c573f..dd40f7e 100644
 +
 +  out.eval_ms = elapsed(t_eval);
 +  out.tp_world = model.tp_world;
++  out.parallel_mode = model.is_sp() ? "sp2" : (model.is_tp() ? "tp2" : "single");
 +  out.resident_blocks = model.resident_blocks;
 +  if (model.tp_rt && model.tp_rt->comm && model.tp_rt->peer) {
 +    out.tp_mode = peer_mode_name(model.tp_rt->comm->mode());
@@ -8698,7 +8886,7 @@ index 40c573f..dd40f7e 100644
 +
  }
 diff --git a/native/src/models/h3/dit.h b/native/src/models/h3/dit.h
-index b6a3b06..7a43d63 100644
+index b6a3b06..b0eab7a 100644
 --- a/native/src/models/h3/dit.h
 +++ b/native/src/models/h3/dit.h
 @@ -49,6 +49,8 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
@@ -8757,7 +8945,7 @@ index b6a3b06..7a43d63 100644
  };
  
  std::uint64_t parse_keep_int8_blocks(std::string_view value, int max_blocks = block_count);
-@@ -430,4 +458,73 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
+@@ -430,4 +458,74 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
  
  Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
  
@@ -8796,6 +8984,7 @@ index b6a3b06..7a43d63 100644
 +  double eval_ms = 0.0;
 +  int tp_world = 1;
 +  const char* tp_mode = "single";
++  const char* parallel_mode = "single";
 +  int tp_dev0 = -1;
 +  int tp_dev1 = -1;
 +  int resident_blocks = 0;
@@ -9206,7 +9395,7 @@ index 0957107..8aebdc0 100644
    if (skip_block_mask != 0) return {false, k_off_slg};
    if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
 diff --git a/native/src/models/h3/dit_sampler.cpp b/native/src/models/h3/dit_sampler.cpp
-index 6ee6e33..fa2716f 100644
+index 6ee6e33..8b3dfb2 100644
 --- a/native/src/models/h3/dit_sampler.cpp
 +++ b/native/src/models/h3/dit_sampler.cpp
 @@ -15,6 +15,7 @@
@@ -9373,7 +9562,7 @@ index 6ee6e33..fa2716f 100644
    if (has_cfg) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
  
    const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
-@@ -1538,6 +1583,71 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
+@@ -1538,6 +1583,77 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
    DwdCapture dwd_capture{};
    run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
                     stream);
@@ -9387,29 +9576,34 @@ index 6ee6e33..fa2716f 100644
 +    double dit_ms = 0.0;
 +    for (double s : result.step_ms) dit_ms += s;
 +    const PeerStats& st = rt.comm->stats();
-+    const double rank0_mib = double(model.heap.mapped() + model.arena.capacity()) / 1048576.0;
-+    const double rank1_mib = double(rt.peer->heap.mapped() + rt.peer->arena.capacity()) / 1048576.0;
++    const double br0_mib = double(model.branch_heap.mapped()) / 1048576.0;
++    const double br1_mib = double(rt.peer->branch_heap.mapped()) / 1048576.0;
++    const double rank0_mib = double(model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity()) / 1048576.0;
++    const double rank1_mib = double(rt.peer->heap.mapped() + rt.peer->branch_heap.mapped() + rt.peer->arena.capacity()) / 1048576.0;
 +    if (model.is_sp()) {
 +      if (rt.comm->timing_enabled()) {
 +        const double compute_ms = std::max(0.0, dit_ms - st.comm_ms);
 +        const double comm_pct = dit_ms > 0.0 ? (100.0 * st.comm_ms / dit_ms) : 0.0;
-+        const double sp_bytes = double(st.allgather_bytes + st.alltoall_bytes + st.broadcast_bytes);
-+        const double eff_gbps = st.comm_ms > 0.0 ? (sp_bytes / 1e9) / (st.comm_ms / 1e3) : 0.0;
++        const double bidir_bytes = double(st.allgather_bytes + st.alltoall_bytes + st.broadcast_bytes);
++        const double per_gpu_bytes = double(st.sp_per_gpu_bytes + st.broadcast_bytes);
++        const double bidir_gbps = st.comm_ms > 0.0 ? (bidir_bytes / 1e9) / (st.comm_ms / 1e3) : 0.0;
++        const double per_gpu_gbps = st.comm_ms > 0.0 ? (per_gpu_bytes / 1e9) / (st.comm_ms / 1e3) : 0.0;
 +        log("[tela:sp]",
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
 +                        "({:.1f}%) ag_ms={:.1f} a2a_ms={:.1f} bcast_ms={:.1f} allgathers={} alltoalls={} bcasts={} "
-+                        "eff_bw={:.2f}GB/s rank0_mib={:.1f} rank1_mib={:.1f}",
++                        "bidir_bw={:.2f}GB/s per_gpu_bw={:.2f}GB/s rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allgather_ms,
 +                        st.alltoall_ms, st.bcast_ms, st.allgather_count, st.alltoall_count, st.broadcast_count,
-+                        eff_gbps, rank0_mib, rank1_mib));
++                        bidir_gbps, per_gpu_gbps, rank0_mib, br0_mib, rank1_mib, br1_mib));
 +      } else {
 +        log("[tela:sp]",
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms=N/A comm_ms=N/A "
-+                        "(timing=off) allgathers={} alltoalls={} bcasts={} eff_bw=N/A rank0_mib={:.1f} rank1_mib={:.1f}",
++                        "(timing=off) allgathers={} alltoalls={} bcasts={} bidir_bw=N/A per_gpu_bw=N/A "
++                        "rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, st.allgather_count, st.alltoall_count, st.broadcast_count,
-+                        rank0_mib, rank1_mib));
++                        rank0_mib, br0_mib, rank1_mib, br1_mib));
 +      }
 +    } else if (rt.comm->timing_enabled()) {
 +      const double compute_ms = std::max(0.0, dit_ms - st.comm_ms);
@@ -9421,25 +9615,26 @@ index 6ee6e33..fa2716f 100644
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} "
 +                        "exposed_comm_ms={:.1f} ({:.1f}%) dma_span_g0=(d2h={:.1f}ms,h2d={:.1f}ms) "
 +                        "allreduces={} overlapped_ar={} bcasts={} eff_exposed_bw={:.2f}GB/s "
-+                        "rank0_mib={:.1f} rank1_mib={:.1f}",
++                        "rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.d2h_ms, st.h2d_ms,
 +                        st.allreduce_count, st.overlapped_ar_count, st.broadcast_count, eff_uni_gbps, rank0_mib,
-+                        rank1_mib));
++                        br0_mib, rank1_mib, br1_mib));
 +      } else {
 +        log("[tela:tp]",
 +            std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms={:.1f} comm_ms={:.1f} "
-+                        "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rank0_mib={:.1f} rank1_mib={:.1f}",
++                        "({:.1f}%) allreduces={} bcasts={} eff_bw={:.2f}GB/s rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                        peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
 +                        result.step_ms.size(), dit_ms, compute_ms, st.comm_ms, comm_pct, st.allreduce_count,
-+                        st.broadcast_count, eff_uni_gbps, rank0_mib, rank1_mib));
++                        st.broadcast_count, eff_uni_gbps, rank0_mib, br0_mib, rank1_mib, br1_mib));
 +      }
 +    } else {
 +      log("[tela:tp]",
 +          std::format("world=2 mode={} devs={},{} p2p={} steps={} dit_ms={:.1f} compute_ms=N/A comm_ms=N/A "
-+                      "(timing=off) allreduces={} bcasts={} eff_bw=N/A rank0_mib={:.1f} rank1_mib={:.1f}",
++                      "(timing=off) allreduces={} bcasts={} eff_bw=N/A rank0_mib={:.1f}(br={:.1f}) rank1_mib={:.1f}(br={:.1f})",
 +                      peer_mode_name(rt.comm->mode()), rt.dev0, rt.dev1, rt.comm->can_access_peer() ? "yes" : "no",
-+                      result.step_ms.size(), dit_ms, st.allreduce_count, st.broadcast_count, rank0_mib, rank1_mib));
++                      result.step_ms.size(), dit_ms, st.allreduce_count, st.broadcast_count, rank0_mib, br0_mib,
++                      rank1_mib, br1_mib));
 +    }
 +  }
  
@@ -9576,7 +9771,7 @@ index 0000000..537ba8b
 +
 +}
 diff --git a/native/src/models/h3/dit_weights.cpp b/native/src/models/h3/dit_weights.cpp
-index 2bcf66f..212d9be 100644
+index 2bcf66f..e97540c 100644
 --- a/native/src/models/h3/dit_weights.cpp
 +++ b/native/src/models/h3/dit_weights.cpp
 @@ -1,4 +1,5 @@
@@ -9915,7 +10110,7 @@ index 2bcf66f..212d9be 100644
    }
  
    if (scratch.used() > 0) {
-@@ -1016,6 +1184,55 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -1016,6 +1184,60 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    }
    uploader.drain();
    gpu::sync_setup(stream);
@@ -9958,13 +10153,18 @@ index 2bcf66f..212d9be 100644
 +            : (w4a4.tp_host_bounce ? PeerTransport::host_bounce : PeerTransport::auto_);
 +    rt->comm = std::make_unique<PeerChannel>(dev0, dev1, 0, tp_tr, w4a4.tp_chunk_bytes, w4a4.tp_timing);
 +    if (!rt->emulate) rt->worker = std::make_unique<PeerWorker>(dev1);
++    const double r0_br_mib = double(model.branch_heap.mapped()) / 1048576.0;
++    const double r1_br_mib = double(rt->peer->branch_heap.mapped()) / 1048576.0;
++    const double r0_tot_mib = double(model.heap.mapped() + model.branch_heap.mapped()) / 1048576.0;
++    const double r1_tot_mib = double(rt->peer->heap.mapped() + rt->peer->branch_heap.mapped()) / 1048576.0;
 +    log(model.is_sp() ? "[tela:sp]" : "[tela:tp]",
-+        std::format("loaded parallel={} world=2 mode={} chunk_mb={} devs={},{} p2p={} timing={} rank0_mib={:.1f}({}/{}) rank1_mib={:.1f}({}/{})",
++        std::format("loaded parallel={} world=2 mode={} chunk_mb={} devs={},{} p2p={} timing={} "
++                    "rank0_mib={:.1f}(br={:.1f},{}/{}) rank1_mib={:.1f}(br={:.1f},{}/{})",
 +                    model.is_sp() ? "sp2" : "tp2", peer_mode_name(rt->comm->mode()), rt->comm->chunk_bytes() >> 20,
 +                    dev0, dev1, rt->comm->can_access_peer() ? "yes" : "no",
 +                    rt->comm->timing_enabled() ? "on" : "off",
-+                    double(model.heap.mapped()) / 1048576.0, model.resident_blocks, block_count,
-+                    double(rt->peer->heap.mapped()) / 1048576.0, rt->peer->resident_blocks, block_count));
++                    r0_tot_mib, r0_br_mib, model.resident_blocks, block_count,
++                    r1_tot_mib, r1_br_mib, rt->peer->resident_blocks, block_count));
 +    model.tp_rt = std::move(rt);
 +  }
 +
@@ -10040,7 +10240,7 @@ index 3a2d6d5..02c5082 100644
                          int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
                          cudaStream_t stream);
 diff --git a/native/src/models/h3/options.cpp b/native/src/models/h3/options.cpp
-index 0f1f6cd..f4eebd4 100644
+index 0f1f6cd..70a730c 100644
 --- a/native/src/models/h3/options.cpp
 +++ b/native/src/models/h3/options.cpp
 @@ -42,6 +42,12 @@ struct ParseState {
@@ -10178,7 +10378,7 @@ index 0f1f6cd..f4eebd4 100644
        {"spark", K::flag, H::allow},
        {"spark-warmup", K::number, H::allow},
        {"spark-min-rows", K::integer, H::allow},
-@@ -1007,6 +1121,48 @@ void check_spectral(const Options& options) {
+@@ -1007,6 +1121,70 @@ void check_spectral(const Options& options) {
          "sampler");
  }
  
@@ -10188,7 +10388,29 @@ index 0f1f6cd..f4eebd4 100644
 +    const std::string sp_emu = os::env_var("TELA_SP_EMULATE");
 +    const std::string tp_devs = os::env_var("TELA_TP_DEVICES");
 +    const std::string tp_emu = os::env_var("TELA_TP_EMULATE");
-+    if (!trim(sp_devs).empty()) {
++    auto is_active_dev = [](const std::string& raw) {
++      const std::string low = ascii_lower(trim(raw));
++      return !low.empty() && low != "off" && low != "none";
++    };
++    auto is_active_emu = [](const std::string& raw) {
++      const std::string low = ascii_lower(trim(raw));
++      return !low.empty() && low != "1" && low != "off" && low != "none";
++    };
++    const bool sp_active = is_active_dev(sp_devs) || is_active_emu(sp_emu);
++    const bool tp_active = is_active_dev(tp_devs) || is_active_emu(tp_emu);
++    if (sp_active && tp_active) {
++      throw engine::ValidationError(
++          "conflicting environment variables: both SP (TELA_SP_DEVICES/TELA_SP_EMULATE) and TP "
++          "(TELA_TP_DEVICES/TELA_TP_EMULATE) are active; unset one or pass an explicit --sp-* / --tp-* flag",
++          "sp-devices");
++    }
++    if (sp_active) {
++      if (is_active_dev(sp_devs)) apply_h3_only_option(opts, "sp-devices", sp_devs, state);
++      else apply_h3_only_option(opts, "sp-emulate", sp_emu, state);
++    } else if (tp_active) {
++      if (is_active_dev(tp_devs)) apply_h3_only_option(opts, "tp-devices", tp_devs, state);
++      else apply_h3_only_option(opts, "tp-emulate", tp_emu, state);
++    } else if (!trim(sp_devs).empty()) {
 +      apply_h3_only_option(opts, "sp-devices", sp_devs, state);
 +    } else if (!trim(sp_emu).empty()) {
 +      apply_h3_only_option(opts, "sp-emulate", sp_emu, state);
@@ -10227,7 +10449,7 @@ index 0f1f6cd..f4eebd4 100644
  Options parse(const engine::Options& common, bool dedupe_loras) {
    Options opts;
    ParseState state;
-@@ -1046,6 +1202,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1046,6 +1224,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
    if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
    if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
    opts.is_oneshot = common.is_oneshot;
@@ -10235,7 +10457,7 @@ index 0f1f6cd..f4eebd4 100644
    check_spectral(opts);
    return opts;
  }
-@@ -1053,6 +1210,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1053,6 +1232,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
  Options parse(std::span<const std::string_view> pairs, Options options) {
    ParseState state;
    for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
@@ -10264,7 +10486,7 @@ index 0331c3e..b2bc40b 100644
    engine::PackSettings pack;
    engine::CodecOpsdSettings codec_opsd;
 diff --git a/native/src/models/h3/pipeline.cpp b/native/src/models/h3/pipeline.cpp
-index 342b096..ff54d77 100644
+index 342b096..f008c30 100644
 --- a/native/src/models/h3/pipeline.cpp
 +++ b/native/src/models/h3/pipeline.cpp
 @@ -1,4 +1,5 @@
@@ -10389,7 +10611,7 @@ index 342b096..ff54d77 100644
      model_.graph_cache.reset();
      park_heaps(model_, stream);
      codecs_.reset();
-@@ -793,6 +834,217 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -793,6 +834,218 @@ class H3Pipeline final : public engine::Pipeline {
      if (stream) gpu::sync_setup(stream);
    }
  
@@ -10578,6 +10800,7 @@ index 342b096..ff54d77 100644
 +        {"eval_ms", std::format("{:.2f}", res.eval_ms)},
 +        {"tp_world", std::to_string(res.tp_world)},
 +        {"tp_mode", res.tp_mode ? res.tp_mode : "single"},
++        {"parallel_mode", res.parallel_mode ? res.parallel_mode : "single"},
 +        {"tp_devs", tp_devs_str},
 +        {"resident_blocks", std::to_string(res.resident_blocks)},
 +        {"peer_resident_blocks", std::to_string(res.peer_resident_blocks)},
@@ -10607,11 +10830,16 @@ index 342b096..ff54d77 100644
    engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
  
    void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
-@@ -818,6 +1070,28 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -818,6 +1071,33 @@ class H3Pipeline final : public engine::Pipeline {
      st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
                        (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
      st.heap_parks = model_.heap_parks.load(std::memory_order_relaxed);
 +    st.tp_world = model_.tp_world > 0 ? model_.tp_world : options_.tp_world;
++    const model::ParallelMode pm =
++        (model_.tp_world > 1) ? model_.parallel_mode
++                              : (options_.tp_world > 1 ? options_.parallel_mode : model::ParallelMode::none);
++    st.parallel_mode =
++        (pm == model::ParallelMode::sp) ? "sp2" : (pm == model::ParallelMode::tp ? "tp2" : "single");
 +    st.resident_blocks = model_.resident_blocks;
 +    if (model_.tp_rt && model_.tp_rt->comm && model_.tp_rt->peer) {
 +      st.tp_dev0 = model_.tp_rt->dev0;
@@ -10636,7 +10864,7 @@ index 342b096..ff54d77 100644
      return st;
    }
  
-@@ -842,6 +1116,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -842,6 +1122,7 @@ class H3Pipeline final : public engine::Pipeline {
      preview_tae_view_ = {};
      preview_tae_.reset();
      preview_tae_failed_ = false;
@@ -10644,7 +10872,7 @@ index 342b096..ff54d77 100644
      clear_model_state(model_, true);
      dit_load_pending_ = false;
      banner_pending_ = false;
-@@ -1196,11 +1471,23 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1196,11 +1477,23 @@ class H3Pipeline final : public engine::Pipeline {
                                            s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
              : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
      if (options_.is_oneshot) model_.liteca_cache.reset();
@@ -10670,7 +10898,7 @@ index 342b096..ff54d77 100644
          model_.graph_cache.reset();
          plan::release_caches(model_.plan);
          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-@@ -1311,6 +1598,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1311,6 +1604,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    model::Options options_;
    model::Model model_;
@@ -10678,7 +10906,7 @@ index 342b096..ff54d77 100644
    std::unique_ptr<engine::Codecs> codecs_;
    std::unique_ptr<tae::Decoder> preview_tae_;
    engine::PreviewFramesView preview_tae_view_{};
-@@ -1416,8 +1704,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
+@@ -1416,8 +1710,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
  
  void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                   std::size_t need_bytes, std::size_t headroom_bytes, const char* reason) {
@@ -10693,7 +10921,7 @@ index 342b096..ff54d77 100644
    if (mapped + need_bytes + headroom_bytes <= budget) {
      if (model.arena.capacity() > need_bytes) model.arena.release();
      if (model.liteca_cache &&
-@@ -1429,7 +1722,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
+@@ -1429,7 +1728,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
    model.arena.release();
    const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
    bool evicted = false;
@@ -10708,7 +10936,7 @@ index 342b096..ff54d77 100644
      model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
    const std::size_t branch_mapped = model.branch_heap.mapped();
    const std::size_t heap_budget_bytes = keep_budget_bytes > branch_mapped ? keep_budget_bytes - branch_mapped : 0;
-@@ -1536,6 +1835,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
+@@ -1536,6 +1841,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
           next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
           next.av_lambda != cur.av_lambda || next.keep_int8_blocks_mask != cur.keep_int8_blocks_mask ||
           next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||
