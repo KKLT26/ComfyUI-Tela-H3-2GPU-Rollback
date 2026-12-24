@@ -22,13 +22,15 @@ index 07b0ca3..cf3a02d 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..bb3509c
+index 0000000..359b956
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
-@@ -0,0 +1,1263 @@
+@@ -0,0 +1,1474 @@
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
++#include "kernels/common/launch.cuh"
 +#include "kernels/common/peer_comm.h"
++#include "kernels/linear/linear.h"
 +
 +#include <cuda_bf16.h>
 +#include <cuda_runtime.h>
@@ -1133,6 +1135,209 @@ index 0000000..bb3509c
 +  return ok;
 +}
 +
++__global__ void int8_swiglu_branch_ref_kernel(int m, int h, int k, const std::int8_t* x, const float* xs,
++                                              const std::int8_t* w, const float* ws, const __nv_bfloat16* bias,
++                                              const __nv_bfloat16* mid0, const __nv_bfloat16* up0, int r0,
++                                              const __nv_bfloat16* mid1, const __nv_bfloat16* up1, int r1,
++                                              const __nv_bfloat16* mid2, const __nv_bfloat16* up2, int r2,
++                                              const __nv_bfloat16* mid3, const __nv_bfloat16* up3, int r3,
++                                              int n_br, __nv_bfloat16* out) {
++  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++  const std::size_t total = std::size_t(m) * h;
++  if (idx >= total) return;
++  const int row = int(idx / h);
++  const int col = int(idx % h);
++  const std::int8_t* xr = x + std::size_t(row) * k;
++  const std::int8_t* wg = w + std::size_t(col) * k;
++  const std::int8_t* wu = w + std::size_t(h + col) * k;
++  std::int32_t acc_g = 0, acc_u = 0;
++  for (int i = 0; i < k; ++i) {
++    const std::int32_t xv = xr[i];
++    acc_g += xv * wg[i];
++    acc_u += xv * wu[i];
++  }
++  const float xsc = xs[row];
++  float g = float(acc_g) * xsc * ws[col] + (bias ? __bfloat162float(bias[col]) : 0.f);
++  float u = float(acc_u) * xsc * ws[h + col] + (bias ? __bfloat162float(bias[h + col]) : 0.f);
++  const __nv_bfloat16* mids[4] = {mid0, mid1, mid2, mid3};
++  const __nv_bfloat16* ups[4] = {up0, up1, up2, up3};
++  const int rs[4] = {r0, r1, r2, r3};
++  for (int b = 0; b < n_br; ++b) {
++    const int R = rs[b];
++    const __nv_bfloat16* mr = mids[b] + std::size_t(row) * R;
++    const __nv_bfloat16* ug = ups[b] + std::size_t(col) * R;
++    const __nv_bfloat16* uu = ups[b] + std::size_t(h + col) * R;
++    for (int j = 0; j < R; ++j) {
++      const float mv = __bfloat162float(mr[j]);
++      g = fmaf(mv, __bfloat162float(ug[j]), g);
++      u = fmaf(mv, __bfloat162float(uu[j]), u);
++    }
++  }
++  const float sg = g / (1.f + __expf(-g)) * u;
++  out[idx] = __float2bfloat16_rn(sg);
++}
++
++bool run_int8_swiglu_branch_test(int dev) {
++  tela::gpu::DeviceGuard dg(dev);
++  const int cc = tela::kernels::device_cc(dev);
++  if (cc >= 80) {
++    std::printf("[int8_swiglu_branch] SKIP (sm_%d >= 80; SM75-only kernel)\n", cc);
++    return true;
++  }
++  tela::gpu::Stream st = tela::gpu::Stream::create(true);
++  struct Case {
++    const char* name;
++    int m, h, k, n_br;
++    int ranks[4];
++    bool with_bias;
++  };
++  const Case cases[] = {
++      {"m1001_h512_r8_b1_nobias", 1001, 512, 256, 1, {8, 0, 0, 0}, false},
++      {"m1001_h512_r16_b1_bias", 1001, 512, 256, 1, {16, 0, 0, 0}, true},
++      {"m1001_h512_r24_b1_nobias", 1001, 512, 256, 1, {24, 0, 0, 0}, false},
++      {"m1001_h512_r32_b1_bias", 1001, 512, 256, 1, {32, 0, 0, 0}, true},
++      {"m1001_h512_r48_b2_bias", 1001, 512, 256, 2, {48, 16, 0, 0}, true},
++      {"m1001_h512_r64_b1_bias", 1001, 512, 320, 1, {64, 0, 0, 0}, true},
++      {"m300_h512_r128_b4_bias", 300, 512, 256, 4, {16, 24, 32, 128}, true},
++  };
++
++  bool all_ok = true;
++  for (const Case& tc : cases) {
++    const int n_full = 2 * tc.h;
++    std::vector<std::int8_t> h_x(std::size_t(tc.m) * tc.k);
++    std::vector<std::int8_t> h_w(std::size_t(n_full) * tc.k);
++    std::vector<float> h_xs(tc.m), h_ws(n_full);
++    std::vector<__nv_bfloat16> h_bias(n_full);
++    for (std::size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::int8_t(((i * 37 + 13) % 121) - 60);
++    for (std::size_t i = 0; i < h_w.size(); ++i) h_w[i] = std::int8_t(((i * 53 + 7) % 121) - 60);
++    for (int i = 0; i < tc.m; ++i) h_xs[i] = 0.0025f * (1.f + 0.1f * float(i % 7));
++    for (int i = 0; i < n_full; ++i) {
++      h_ws[i] = 0.0020f * (1.f + 0.1f * float(i % 5));
++      h_bias[i] = __float2bfloat16_rn(0.05f * float((i % 11) - 5));
++    }
++
++    std::int8_t *d_x = nullptr, *d_w = nullptr;
++    float *d_xs = nullptr, *d_ws = nullptr;
++    __nv_bfloat16 *d_bias = nullptr, *d_out = nullptr, *d_ref = nullptr;
++    CUDA_CHECK(cudaMalloc(&d_x, h_x.size()));
++    CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
++    CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_ws, h_ws.size() * sizeof(float)));
++    if (tc.with_bias) CUDA_CHECK(cudaMalloc(&d_bias, h_bias.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_out, std::size_t(tc.m) * tc.h * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_ref, std::size_t(tc.m) * tc.h * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size(), cudaMemcpyHostToDevice));
++    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
++    CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
++    CUDA_CHECK(cudaMemcpy(d_ws, h_ws.data(), h_ws.size() * sizeof(float), cudaMemcpyHostToDevice));
++    if (tc.with_bias) CUDA_CHECK(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
++
++    __nv_bfloat16* d_mid[4] = {};
++    __nv_bfloat16* d_up[4] = {};
++    tela::linear::SwiGLUBranch br[4]{};
++    for (int b = 0; b < tc.n_br; ++b) {
++      const int R = tc.ranks[b];
++      std::vector<__nv_bfloat16> h_mid(std::size_t(tc.m) * R);
++      std::vector<__nv_bfloat16> h_up(std::size_t(n_full) * R);
++      for (std::size_t i = 0; i < h_mid.size(); ++i)
++        h_mid[i] = __float2bfloat16_rn(0.08f * float(int((i * 19 + b * 7) % 23) - 11) / 11.f);
++      for (std::size_t i = 0; i < h_up.size(); ++i)
++        h_up[i] = __float2bfloat16_rn(0.08f * float(int((i * 29 + b * 11) % 29) - 14) / 14.f);
++      CUDA_CHECK(cudaMalloc(&d_mid[b], h_mid.size() * sizeof(__nv_bfloat16)));
++      CUDA_CHECK(cudaMalloc(&d_up[b], h_up.size() * sizeof(__nv_bfloat16)));
++      CUDA_CHECK(cudaMemcpy(d_mid[b], h_mid.data(), h_mid.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
++      CUDA_CHECK(cudaMemcpy(d_up[b], h_up.data(), h_up.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
++      br[b] = {.mid = d_mid[b], .up = d_up[b], .rank = R};
++    }
++
++    tela::linear::Coded cx{.codes = d_x, .scale = d_xs, .rows = tc.m, .cols = tc.k};
++    tela::linear::Weight cw{.codes = d_w, .scale = d_ws, .bias = d_bias, .rows = n_full, .cols = tc.k};
++    tela::linear::int8::multiply_swiglu(cx, cw, d_out, st.get(), br, tc.n_br);
++    const std::size_t total = std::size_t(tc.m) * tc.h;
++    int8_swiglu_branch_ref_kernel<<<unsigned((total + 255) / 256), 256, 0, st.get()>>>(
++        tc.m, tc.h, tc.k, d_x, d_xs, d_w, d_ws, d_bias, d_mid[0], d_up[0], tc.ranks[0], d_mid[1], d_up[1],
++        tc.ranks[1], d_mid[2], d_up[2], tc.ranks[2], d_mid[3], d_up[3], tc.ranks[3], tc.n_br, d_ref);
++    CUDA_CHECK(cudaStreamSynchronize(st.get()));
++
++    std::vector<__nv_bfloat16> got(total), ref(total);
++    CUDA_CHECK(cudaMemcpy(got.data(), d_out, total * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
++    CUDA_CHECK(cudaMemcpy(ref.data(), d_ref, total * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
++    float max_abs = 0.f, max_rel = 0.f;
++    double sq_err = 0.0, sq_ref = 0.0;
++    int nan_cnt = 0;
++    for (std::size_t i = 0; i < total; ++i) {
++      const float gv = __bfloat162float(got[i]);
++      const float rv = __bfloat162float(ref[i]);
++      if (!std::isfinite(gv)) { ++nan_cnt; continue; }
++      const float ae = std::fabs(gv - rv);
++      max_abs = std::max(max_abs, ae);
++      if (std::fabs(rv) > 1e-2f) max_rel = std::max(max_rel, ae / std::fabs(rv));
++      sq_err += double(ae) * double(ae);
++      sq_ref += double(rv) * double(rv);
++    }
++    const double rmse = std::sqrt(sq_err / double(total));
++    const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
++    const bool ok = (nan_cnt == 0 && rel_l2 < 5e-3 && max_abs < 0.05f);
++    all_ok &= ok;
++    std::printf("[int8_swiglu_branch:%s] %s | max_abs=%.6g max_rel=%.6g rel_l2=%.6g rmse=%.6g nan=%d\n",
++                tc.name, ok ? "PASS" : "FAIL", max_abs, max_rel, rel_l2, rmse, nan_cnt);
++
++    for (int b = 0; b < tc.n_br; ++b) { cudaFree(d_mid[b]); cudaFree(d_up[b]); }
++    if (d_bias) cudaFree(d_bias);
++    cudaFree(d_x); cudaFree(d_w); cudaFree(d_xs); cudaFree(d_ws); cudaFree(d_out); cudaFree(d_ref);
++  }
++
++  // Production-shape microbenchmark (M=4096, H=14336, K=5376, R=64): fused vs unfused multiply
++  {
++    const int m = 4096, h = 14336, k = 5376, n_full = 2 * h, R = 64;
++    std::int8_t *d_x = nullptr, *d_w = nullptr;
++    float *d_xs = nullptr, *d_ws = nullptr;
++    __nv_bfloat16 *d_mid = nullptr, *d_up = nullptr, *d_act = nullptr, *d_full = nullptr;
++    CUDA_CHECK(cudaMalloc(&d_x, std::size_t(m) * k));
++    CUDA_CHECK(cudaMalloc(&d_w, std::size_t(n_full) * k));
++    CUDA_CHECK(cudaMalloc(&d_xs, std::size_t(m) * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_ws, std::size_t(n_full) * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_mid, std::size_t(m) * R * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_up, std::size_t(n_full) * R * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_act, std::size_t(m) * h * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_full, std::size_t(m) * n_full * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMemsetAsync(d_x, 1, std::size_t(m) * k, st.get()));
++    CUDA_CHECK(cudaMemsetAsync(d_w, 1, std::size_t(n_full) * k, st.get()));
++    CUDA_CHECK(cudaMemsetAsync(d_xs, 0, std::size_t(m) * sizeof(float), st.get()));
++    CUDA_CHECK(cudaMemsetAsync(d_ws, 0, std::size_t(n_full) * sizeof(float), st.get()));
++    CUDA_CHECK(cudaMemsetAsync(d_mid, 0, std::size_t(m) * R * sizeof(__nv_bfloat16), st.get()));
++    CUDA_CHECK(cudaMemsetAsync(d_up, 0, std::size_t(n_full) * R * sizeof(__nv_bfloat16), st.get()));
++    tela::linear::Coded cx{.codes = d_x, .scale = d_xs, .rows = m, .cols = k};
++    tela::linear::Weight cw{.codes = d_w, .scale = d_ws, .bias = nullptr, .rows = n_full, .cols = k};
++    tela::linear::SwiGLUBranch br{.mid = d_mid, .up = d_up, .rank = R};
++
++    auto bench_ms = [&](auto&& fn) -> float {
++      for (int i = 0; i < 3; ++i) fn();
++      cudaEvent_t e0 = nullptr, e1 = nullptr;
++      CUDA_CHECK(cudaEventCreate(&e0));
++      CUDA_CHECK(cudaEventCreate(&e1));
++      CUDA_CHECK(cudaEventRecord(e0, st.get()));
++      for (int i = 0; i < 10; ++i) fn();
++      CUDA_CHECK(cudaEventRecord(e1, st.get()));
++      CUDA_CHECK(cudaEventSynchronize(e1));
++      float ms = 0.f;
++      CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
++      cudaEventDestroy(e0);
++      cudaEventDestroy(e1);
++      return ms / 10.f;
++    };
++    const float ms_plain = bench_ms([&]() { tela::linear::int8::multiply(cx, cw, d_full, st.get()); });
++    const float ms_dual0 = bench_ms([&]() { tela::linear::int8::multiply_swiglu(cx, cw, d_act, st.get()); });
++    const float ms_dual1 = bench_ms([&]() { tela::linear::int8::multiply_swiglu(cx, cw, d_act, st.get(), &br, 1); });
++    std::printf("[int8_swiglu_branch:bench 4096x28672x5376 R=64] plain=%.3f ms | dual_swiglu(0br)=%.3f ms | "
++                "dual_swiglu(1br)=%.3f ms (overhead=%.3f ms)\n",
++                ms_plain, ms_dual0, ms_dual1, ms_dual1 - ms_dual0);
++    cudaFree(d_x); cudaFree(d_w); cudaFree(d_xs); cudaFree(d_ws);
++    cudaFree(d_mid); cudaFree(d_up); cudaFree(d_act); cudaFree(d_full);
++  }
++  return all_ok;
++}
++
 +}  // namespace
 +
 +int main(int argc, char** argv) {
@@ -1146,6 +1351,7 @@ index 0000000..bb3509c
 +  bool emit_markdown = false;
 +  bool test_gate_fuse = false;
 +  bool test_fc2_overlap = false;
++  bool test_int8_swiglu_branch = false;
 +  int overlap_rows = 0;
 +  std::string transport_str = "all";
 +
@@ -1157,6 +1363,8 @@ index 0000000..bb3509c
 +      test_gate_fuse = true;
 +    } else if (arg == "--test-fc2-overlap") {
 +      test_fc2_overlap = true;
++    } else if (arg == "--test-int8-swiglu-branch") {
++      test_int8_swiglu_branch = true;
 +    } else if (arg == "--overlap-rows") {
 +      if (i + 1 >= argc || !parse_strict_int(argv[++i], overlap_rows) || overlap_rows <= 0) {
 +        std::fprintf(stderr, "Invalid or missing positive integer value for --overlap-rows.\n");
@@ -1261,6 +1469,9 @@ index 0000000..bb3509c
 +  if (test_fc2_overlap) {
 +    const int d1 = (force_emulate || count < 2) ? dev0 : dev1;
 +    return run_fc2_overlap_test(dev0, d1, rows, cols, iters, chunk_bytes, overlap_rows) ? 0 : 2;
++  }
++  if (test_int8_swiglu_branch) {
++    return run_int8_swiglu_branch_test(dev0) ? 0 : 2;
 +  }
 +  bool all_ok = true;
 +  if (force_emulate || count < 2) {
@@ -1568,10 +1779,10 @@ index ada20a7..9ebbbb2 100644
  inline void sync_download(const Event& ev) { ev.sync(); }
 diff --git a/native/src/core/h3_profiler.cpp b/native/src/core/h3_profiler.cpp
 new file mode 100644
-index 0000000..4918786
+index 0000000..b277dd2
 --- /dev/null
 +++ b/native/src/core/h3_profiler.cpp
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,530 @@
 +#include "core/h3_profiler.h"
 +
 +#include "core/check.h"
@@ -1590,7 +1801,7 @@ index 0000000..4918786
 +namespace {
 +
 +constexpr std::size_t k_op_count = static_cast<std::size_t>(Op::k_count);
-+constexpr std::size_t k_max_events_per_rank = 16384;
++constexpr std::size_t k_max_events_per_rank = 32768;
 +
 +thread_local int t_thread_rank = -1;
 +
@@ -1598,6 +1809,7 @@ index 0000000..4918786
 +  switch (op) {
 +    case Op::adaln: return "AdaLN / Mod";
 +    case Op::qkv_gemm: return "QKV GEMM";
++    case Op::qkv_lora: return "QKV LoRA Branch";
 +    case Op::spark_reblock: return "Spark Reblock";
 +    case Op::spark_reblock_cache: return "Spark Reblock Cache";
 +    case Op::spark_quant_qkv: return "Spark Quant QKV";
@@ -1608,6 +1820,7 @@ index 0000000..4918786
 +    case Op::spark_exact_dense: return "Spark Exact Dense Tail";
 +    case Op::dense_attn: return "Dense Attention";
 +    case Op::out_proj: return "Out Projection";
++    case Op::out_proj_lora: return "OutProj LoRA Branch";
 +    case Op::mlp_norm2_quant: return "MLP Norm2 + Quant";
 +    case Op::mlp_fc1_swiglu: return "MLP FC1 (+SwiGLU)";
 +    case Op::mlp_fc1_lora: return "MLP FC1 LoRA Branch";
@@ -1991,14 +2204,19 @@ index 0000000..4918786
 +           m[std::size_t(Op::mlp_act_quant)] + m[std::size_t(Op::mlp_fc2_gate)] +
 +           m[std::size_t(Op::mlp_fc2_lora)] + m[std::size_t(Op::mlp)];
 +  };
++  auto sum_lora = [](const std::array<double, k_op_count>& m) {
++    return m[std::size_t(Op::qkv_lora)] + m[std::size_t(Op::out_proj_lora)] +
++           m[std::size_t(Op::mlp_fc1_lora)] + m[std::size_t(Op::mlp_fc2_lora)];
++  };
 +  auto sum_compute = [&](const std::array<double, k_op_count>& m) {
-+    return m[std::size_t(Op::adaln)] + m[std::size_t(Op::qkv_gemm)] + sum_spark(m) +
-+           m[std::size_t(Op::dense_attn)] + m[std::size_t(Op::out_proj)] + sum_mlp(m) +
-+           m[std::size_t(Op::residual_gate)];
++    return m[std::size_t(Op::adaln)] + m[std::size_t(Op::qkv_gemm)] + m[std::size_t(Op::qkv_lora)] +
++           sum_spark(m) + m[std::size_t(Op::dense_attn)] + m[std::size_t(Op::out_proj)] +
++           m[std::size_t(Op::out_proj_lora)] + sum_mlp(m) + m[std::size_t(Op::residual_gate)];
 +  };
 +
 +  const double spark_sub_ms = sum_spark(ms0);
 +  const double mlp_sub_ms = sum_mlp(ms0);
++  const double lora_sub_ms = sum_lora(ms0);
 +  const double comm_exposed_ms = ms0[std::size_t(Op::allreduce_1)] + ms0[std::size_t(Op::allreduce_2)];
 +  const double stream_ms = ms0[std::size_t(Op::weight_stream)];
 +  const double compute_ms = sum_compute(ms0);
@@ -2047,6 +2265,10 @@ index 0000000..4918786
 +    std::fprintf(stderr, "    %-28s %10.2f %7.1f%%\n", ">> Total MLP (sum)", mlp_sub_ms,
 +                 100.0 * mlp_sub_ms / total_ref_ms);
 +  }
++  if (lora_sub_ms > 0.0) {
++    std::fprintf(stderr, "    %-28s %10.2f %7.1f%%\n", ">> Total LoRA (sum)", lora_sub_ms,
++                 100.0 * lora_sub_ms / total_ref_ms);
++  }
 +
 +  std::fprintf(stderr, "----------------------------------------------------------------------\n");
 +  std::fprintf(stderr, "  [Layer 3: Runtime Fusion & Kernel State]\n");
@@ -2093,10 +2315,10 @@ index 0000000..4918786
 +}  // namespace tela::prof
 diff --git a/native/src/core/h3_profiler.h b/native/src/core/h3_profiler.h
 new file mode 100644
-index 0000000..fbe2121
+index 0000000..b702662
 --- /dev/null
 +++ b/native/src/core/h3_profiler.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,133 @@
 +#pragma once
 +
 +#include <cuda_runtime.h>
@@ -2109,6 +2331,7 @@ index 0000000..fbe2121
 +enum class Op : std::uint8_t {
 +  adaln = 0,
 +  qkv_gemm,
++  qkv_lora,
 +  spark_reblock,
 +  spark_reblock_cache,
 +  spark_quant_qkv,
@@ -2119,6 +2342,7 @@ index 0000000..fbe2121
 +  spark_exact_dense,
 +  dense_attn,
 +  out_proj,
++  out_proj_lora,
 +  mlp_norm2_quant,
 +  mlp_fc1_swiglu,
 +  mlp_fc1_lora,
@@ -4422,8 +4646,64 @@ index 0000000..406ddfa
 +};
 +
 +}
+diff --git a/native/src/kernels/linear/int8.cu b/native/src/kernels/linear/int8.cu
+index 179415b..1fe0128 100644
+--- a/native/src/kernels/linear/int8.cu
++++ b/native/src/kernels/linear/int8.cu
+@@ -18,6 +18,8 @@
+ #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -1830,16 +1832,40 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
+   launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
+ }
+ 
+-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
++bool swiglu_branch_supported() noexcept {
++  if (kernels::device_cc() >= 80) return false;
++  static const bool enabled = []() {
++    const char* v = std::getenv("TELA_INT8_BRANCH_SWIGLU_FUSE");
++    if (!v || !*v) return false;
++    return std::strcmp(v, "fc1") == 0 || std::strcmp(v, "fc1_swiglu") == 0;
++  }();
++  return enabled;
++}
++
++void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
++                     const SwiGLUBranch* branches, int branch_count) {
+   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+   if (w.rows % 256 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight rows must be a multiple of 256");
+   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
+   if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
++  if (branch_count < 0 || branch_count > 4) throw std::invalid_argument("int8 multiply_swiglu: branch_count out of range");
++  if (branch_count > 0) {
++    if (!branches) throw std::invalid_argument("int8 multiply_swiglu: null branches pointer");
++    for (int i = 0; i < branch_count; ++i) {
++      if (branches[i].rank <= 0 || (branches[i].rank % 8) != 0)
++        throw std::invalid_argument("int8 multiply_swiglu: branch rank must be positive multiple of 8");
++      if (!branches[i].mid || !branches[i].up || !kernels::is_aligned16(branches[i].mid) ||
++          !kernels::is_aligned16(branches[i].up))
++        throw std::invalid_argument("int8 multiply_swiglu: branch mid/up must be non-null and 16-byte aligned");
++    }
++  }
+   if (x.rows == 0) return;
+   if (kernels::device_cc() < 80) {
+-    int8_sm75::multiply_swiglu(x, w, y, stream);
++    int8_sm75::multiply_swiglu(x, w, y, stream, branches, branch_count);
+     return;
+   }
++  if (branch_count > 0)
++    throw std::invalid_argument("int8 multiply_swiglu: fused SwiGLUBranch is currently SM75-only");
+   const int m = x.rows, h = w.rows / 2, k = w.cols;
+   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
+   kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
 diff --git a/native/src/kernels/linear/int8_sm75.cu b/native/src/kernels/linear/int8_sm75.cu
-index 4553f54..20b2944 100644
+index 4553f54..db4f6ca 100644
 --- a/native/src/kernels/linear/int8_sm75.cu
 +++ b/native/src/kernels/linear/int8_sm75.cu
 @@ -1,6 +1,7 @@
@@ -4434,7 +4714,7 @@ index 4553f54..20b2944 100644
  #include "core/math.h"
  #include "kernels/common/launch.cuh"
  #include "kernels/common/mma.cuh"
-@@ -11,6 +12,8 @@
+@@ -11,15 +12,41 @@
  #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
  
  #include <cstdint>
@@ -4443,7 +4723,56 @@ index 4553f54..20b2944 100644
  
  namespace tela::linear::int8_sm75 {
  namespace {
-@@ -279,8 +282,320 @@ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swig
+ 
+ enum class Sm75Int8Mode : std::uint8_t { plain, gate, dual_swiglu };
+ 
++constexpr int k_max_sm75_branches = 4;
++
++struct Sm75SwiGLUBranches {
++  SwiGLUBranch br[k_max_sm75_branches]{};
++  int count = 0;
++};
++
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
++// Saturating BF16->FP16 staging matching branch.cu / int4_common.cuh on Turing (< sm_80).
++__device__ __forceinline__ uint4 bf16x8_to_f16x8_clamped(uint4 raw) {
++  const auto* src = reinterpret_cast<const __nv_bfloat162*>(&raw);
++  uint4 out;
++  auto* dst = reinterpret_cast<__half2*>(&out);
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    const float2 f = __bfloat1622float2(src[i]);
++    dst[i] = __floats2half2_rn(fminf(fmaxf(f.x, -65504.f), 65504.f), fminf(fmaxf(f.y, -65504.f), 65504.f));
++  }
++  return out;
++}
++#endif
++
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+ __device__ __forceinline__ int swz_s8_64(int r, int c16) {
+   return (r << 6) | ((c16 ^ ((r >> 1) & 3)) << 4);
+ }
++#endif
+ 
+ union Sm75Int8Smem {
+   struct {
+@@ -30,6 +57,7 @@ union Sm75Int8Smem {
+ };
+ static_assert(sizeof(Sm75Int8Smem) == 32768);
+ 
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+ __device__ __forceinline__ uint4 load_s8x16_safe(const std::int8_t* ptr, int gk, int k, bool aligned16) {
+   if (aligned16 && gk + 16 <= k) return *reinterpret_cast<const uint4*>(ptr);
+   const int rem = k - gk;
+@@ -43,6 +71,7 @@ __device__ __forceinline__ uint4 load_s8x16_safe(const std::int8_t* ptr, int gk,
+   };
+   return make_uint4(load_u32(0), load_u32(4), load_u32(8), load_u32(12));
+ }
++#endif
+ 
+ template <Sm75Int8Mode Mode, bool FastK>
+ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swiglu) ? 2 : 1)
+@@ -279,8 +308,473 @@ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swig
  #endif
  }
  
@@ -4456,12 +4785,12 @@ index 4553f54..20b2944 100644
 +  alignas(128) __nv_bfloat16 epi[HasEpi ? (64 * 136) : 1];
 +};
 +
-+template <Sm75Int8Mode Mode, bool FastK, int SwizzleN, bool SingleBuf, int DualMinBlks>
++template <Sm75Int8Mode Mode, bool FastK, int SwizzleN, bool SingleBuf, int DualMinBlks, bool HasBranches = false>
 +__global__ void __launch_bounds__(256, FastK ? ((Mode == Sm75Int8Mode::dual_swiglu) ? DualMinBlks : 2) : 1)
 +    sm75_int8_gemm_opt_kernel(int m, int n, int k, const std::int8_t* __restrict__ a, const float* __restrict__ x_scale,
 +                              const std::int8_t* __restrict__ w, const float* __restrict__ w_scale,
 +                              const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y, Gate gate,
-+                              int swizzle_log_tile) {
++                              int swizzle_log_tile, Sm75SwiGLUBranches branches) {
 +#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 +  __shared__ Sm75Int8SmemOpt<SingleBuf, Mode == Sm75Int8Mode::gate> sm;
 +  cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<SwizzleN> swizzle;
@@ -4598,29 +4927,179 @@ index 4553f54..20b2944 100644
 +  }
 +
 +  if constexpr (Mode == Sm75Int8Mode::dual_swiglu) {
++    if constexpr (HasBranches) {
++      // 1. Dequantize INT8 accumulators + bias in-place into acc's 64 registers via zero-cost bit-casts
++      //    (keeping acc a pure int32_t array prevents union-aliasing spills in the INT8 mainloop!).
 +#pragma unroll
-+    for (int mi = 0; mi < 2; ++mi) {
-+#pragma unroll
-+      for (int rr = 0; rr < 2; ++rr) {
-+        const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
-+        if (gr >= m) continue;
-+        const float xs = __ldg(x_scale + gr);
++      for (int mi = 0; mi < 2; ++mi) {
++        const int gr0 = bm + wm * 32 + mi * 16 + gid;
++        const int gr1 = gr0 + 8;
++        const float xs0 = (gr0 < m) ? __ldg(x_scale + gr0) : 0.f;
++        const float xs1 = (gr1 < m) ? __ldg(x_scale + gr1) : 0.f;
 +#pragma unroll
 +        for (int ni = 0; ni < 4; ++ni) {
 +          const int gc = bn + wn * 32 + ni * 8 + 2 * t4;
-+          if (gc >= h) continue;
-+          const float2 wsg = __ldg(reinterpret_cast<const float2*>(w_scale + gc));
-+          const float2 wsu = __ldg(reinterpret_cast<const float2*>(w_scale + h + gc));
-+          const float2 bg = bias ? __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + gc)))
-+                                 : make_float2(0.f, 0.f);
-+          const float2 bu = bias ? __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + h + gc)))
-+                                 : make_float2(0.f, 0.f);
-+          const float g0 = float(acc[mi][ni][2 * rr]) * xs * wsg.x + bg.x;
-+          const float g1 = float(acc[mi][ni][2 * rr + 1]) * xs * wsg.y + bg.y;
-+          const float u0 = float(acc[mi][ni + 4][2 * rr]) * xs * wsu.x + bu.x;
-+          const float u1 = float(acc[mi][ni + 4][2 * rr + 1]) * xs * wsu.y + bu.y;
-+          *reinterpret_cast<__nv_bfloat162*>(y + std::size_t(gr) * h + gc) =
-+              __floats2bfloat162_rn(swiglu(g0, u0), swiglu(g1, u1));
++          if (gc < h) {
++            const float2 wsg = __ldg(reinterpret_cast<const float2*>(w_scale + gc));
++            const float2 wsu = __ldg(reinterpret_cast<const float2*>(w_scale + h + gc));
++            const float2 bg = bias ? __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + gc)))
++                                   : make_float2(0.f, 0.f);
++            const float2 bu = bias ? __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + h + gc)))
++                                   : make_float2(0.f, 0.f);
++            acc[mi][ni][0] = __float_as_int(float(acc[mi][ni][0]) * xs0 * wsg.x + bg.x);
++            acc[mi][ni][1] = __float_as_int(float(acc[mi][ni][1]) * xs0 * wsg.y + bg.y);
++            acc[mi][ni][2] = __float_as_int(float(acc[mi][ni][2]) * xs1 * wsg.x + bg.x);
++            acc[mi][ni][3] = __float_as_int(float(acc[mi][ni][3]) * xs1 * wsg.y + bg.y);
++            acc[mi][ni + 4][0] = __float_as_int(float(acc[mi][ni + 4][0]) * xs0 * wsu.x + bu.x);
++            acc[mi][ni + 4][1] = __float_as_int(float(acc[mi][ni + 4][1]) * xs0 * wsu.y + bu.y);
++            acc[mi][ni + 4][2] = __float_as_int(float(acc[mi][ni + 4][2]) * xs1 * wsu.x + bu.x);
++            acc[mi][ni + 4][3] = __float_as_int(float(acc[mi][ni + 4][3]) * xs1 * wsu.y + bu.y);
++          } else {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++              acc[mi][ni][j] = 0;
++              acc[mi][ni + 4][j] = 0;
++            }
++          }
++        }
++      }
++
++      // 2. Reuse freed sm.main[0] (16 KiB: sM[128x32] + sU[128x32] FP16) for LoRA Up MMA.
++      // Recompute tile loader indices here so they are NOT live across the INT8 mainloop, and write
++      // directly to SMEM without holding 16 prefetch regs live across MMA (keeps <=128 regs / 2 blk/SM).
++      __syncthreads();
++      {
++        const int br_r0 = tid >> 2;
++        const int br_c16 = tid & 3;
++        const int br_woff = swz_s8_64(br_r0, br_c16);
++        const bool va0 = (bm + br_r0) < m;
++        const bool va1 = (bm + br_r0 + 64) < m;
++        const bool vb = (bn + br_r0) < h;
++        const int bgn0 = bn + br_r0;
++        const int bgn1 = h + bn + br_r0;
++        const int br_a_off = swz_s8_64(wm * 32 + (lane & 15), lane >> 4);
++        const int br_b_off = swz_s8_64(wn * 32 + (lane & 7) + ((lane & 16) >> 1), (lane >> 3) & 1);
++        std::int8_t* sM = sm.main.a[0];
++        std::int8_t* sU = sm.main.b[0];
++
++#pragma unroll 1
++        for (int bi = 0; bi < branches.count; ++bi) {
++          const __nv_bfloat16* mid = (bi == 0) ? branches.br[0].mid
++                                   : (bi == 1) ? branches.br[1].mid
++                                   : (bi == 2) ? branches.br[2].mid
++                                               : branches.br[3].mid;
++          const __nv_bfloat16* up = (bi == 0) ? branches.br[0].up
++                                  : (bi == 1) ? branches.br[1].up
++                                  : (bi == 2) ? branches.br[2].up
++                                              : branches.br[3].up;
++          const int R = (bi == 0) ? branches.br[0].rank
++                      : (bi == 1) ? branches.br[1].rank
++                      : (bi == 2) ? branches.br[2].rank
++                                  : branches.br[3].rank;
++#pragma unroll 1
++          for (int rk = 0; rk < R; rk += 32) {
++            const int col = rk + br_c16 * 8;
++            const bool col_ok = col < R;
++            *reinterpret_cast<uint4*>(&sM[br_woff]) =
++                (va0 && col_ok)
++                    ? bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(mid + std::size_t(bm + br_r0) * R + col)))
++                    : make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(&sM[br_woff + 4096]) =
++                (va1 && col_ok)
++                    ? bf16x8_to_f16x8_clamped(
++                          __ldg(reinterpret_cast<const uint4*>(mid + std::size_t(bm + br_r0 + 64) * R + col)))
++                    : make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(&sU[br_woff]) =
++                (vb && col_ok)
++                    ? bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(up + std::size_t(bgn0) * R + col)))
++                    : make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(&sU[br_woff + 4096]) =
++                (vb && col_ok)
++                    ? bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(up + std::size_t(bgn1) * R + col)))
++                    : make_uint4(0u, 0u, 0u, 0u);
++            __syncthreads();
++
++            const bool need_k2 = (rk + 16) < R;
++#pragma unroll 1
++            for (int ks = 0; ks < 2; ++ks) {
++              if (ks == 1 && !need_k2) break;
++              const int k_xor = ks << 5;
++#pragma unroll
++              for (int mi = 0; mi < 2; ++mi) {
++                std::uint32_t ma[4];
++                kernels::ldmatrix_x4(ma, &sM[(br_a_off + mi * 1024) ^ k_xor]);
++#pragma unroll
++                for (int ni2 = 0; ni2 < 4; ++ni2) {
++                  const int b_step = (ni2 < 2) ? (ni2 * 1024) : (4096 + (ni2 - 2) * 1024);
++                  std::uint32_t mb[4];
++                  kernels::ldmatrix_x4(mb, &sU[(br_b_off + b_step) ^ k_xor]);
++                  float d0[4] = {__int_as_float(acc[mi][2 * ni2][0]), __int_as_float(acc[mi][2 * ni2][1]),
++                                 __int_as_float(acc[mi][2 * ni2][2]), __int_as_float(acc[mi][2 * ni2][3])};
++                  kernels::mma_m16n8k16_f16(d0, ma, mb[0], mb[1]);
++                  acc[mi][2 * ni2][0] = __float_as_int(d0[0]);
++                  acc[mi][2 * ni2][1] = __float_as_int(d0[1]);
++                  acc[mi][2 * ni2][2] = __float_as_int(d0[2]);
++                  acc[mi][2 * ni2][3] = __float_as_int(d0[3]);
++                  float d1[4] = {__int_as_float(acc[mi][2 * ni2 + 1][0]), __int_as_float(acc[mi][2 * ni2 + 1][1]),
++                                 __int_as_float(acc[mi][2 * ni2 + 1][2]), __int_as_float(acc[mi][2 * ni2 + 1][3])};
++                  kernels::mma_m16n8k16_f16(d1, ma, mb[2], mb[3]);
++                  acc[mi][2 * ni2 + 1][0] = __float_as_int(d1[0]);
++                  acc[mi][2 * ni2 + 1][1] = __float_as_int(d1[1]);
++                  acc[mi][2 * ni2 + 1][2] = __float_as_int(d1[2]);
++                  acc[mi][2 * ni2 + 1][3] = __float_as_int(d1[3]);
++                }
++              }
++            }
++            __syncthreads();
++          }
++        }
++      }
++
++      // 3. Apply fused SwiGLU once in registers and write compact [m, h] BF16 act_buf.
++#pragma unroll
++      for (int mi = 0; mi < 2; ++mi) {
++#pragma unroll
++        for (int rr = 0; rr < 2; ++rr) {
++          const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
++          if (gr >= m) continue;
++#pragma unroll
++          for (int ni = 0; ni < 4; ++ni) {
++            const int gc = bn + wn * 32 + ni * 8 + 2 * t4;
++            if (gc >= h) continue;
++            const float g0 = __int_as_float(acc[mi][ni][2 * rr]);
++            const float g1 = __int_as_float(acc[mi][ni][2 * rr + 1]);
++            const float u0 = __int_as_float(acc[mi][ni + 4][2 * rr]);
++            const float u1 = __int_as_float(acc[mi][ni + 4][2 * rr + 1]);
++            *reinterpret_cast<__nv_bfloat162*>(y + std::size_t(gr) * h + gc) =
++                __floats2bfloat162_rn(swiglu(g0, u0), swiglu(g1, u1));
++          }
++        }
++      }
++    } else {
++#pragma unroll
++      for (int mi = 0; mi < 2; ++mi) {
++#pragma unroll
++        for (int rr = 0; rr < 2; ++rr) {
++          const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
++          if (gr >= m) continue;
++          const float xs = __ldg(x_scale + gr);
++#pragma unroll
++          for (int ni = 0; ni < 4; ++ni) {
++            const int gc = bn + wn * 32 + ni * 8 + 2 * t4;
++            if (gc >= h) continue;
++            const float2 wsg = __ldg(reinterpret_cast<const float2*>(w_scale + gc));
++            const float2 wsu = __ldg(reinterpret_cast<const float2*>(w_scale + h + gc));
++            const float2 bg = bias ? __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + gc)))
++                                   : make_float2(0.f, 0.f);
++            const float2 bu = bias ? __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + h + gc)))
++                                   : make_float2(0.f, 0.f);
++            const float g0 = float(acc[mi][ni][2 * rr]) * xs * wsg.x + bg.x;
++            const float g1 = float(acc[mi][ni][2 * rr + 1]) * xs * wsg.y + bg.y;
++            const float u0 = float(acc[mi][ni + 4][2 * rr]) * xs * wsu.x + bu.x;
++            const float u1 = float(acc[mi][ni + 4][2 * rr + 1]) * xs * wsu.y + bu.y;
++            *reinterpret_cast<__nv_bfloat162*>(y + std::size_t(gr) * h + gc) =
++                __floats2bfloat162_rn(swiglu(g0, u0), swiglu(g1, u1));
++          }
 +        }
 +      }
 +    }
@@ -4724,8 +5203,9 @@ index 4553f54..20b2944 100644
 +  return mode;
 +}
 +
-+template <Sm75Int8Mode Mode, int SwizzleN, bool SingleBuf, int DualMinBlks>
-+void launch_opt(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, cudaStream_t stream) {
++template <Sm75Int8Mode Mode, int SwizzleN, bool SingleBuf, int DualMinBlks, bool HasBranches = false>
++void launch_opt(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, cudaStream_t stream,
++                const Sm75SwiGLUBranches& branches = {}) {
 +  constexpr int k_bn = (Mode == Sm75Int8Mode::dual_swiglu) ? 64 : 128;
 +  const int n_eff = (Mode == Sm75Int8Mode::dual_swiglu) ? (w.rows / 2) : w.rows;
 +  cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<SwizzleN> swizzle;
@@ -4734,10 +5214,12 @@ index 4553f54..20b2944 100644
 +  const int log_tile = swizzle.get_log_tile(grid_shape);
 +  const bool fast_k = (w.cols & 63) == 0 && kernels::is_aligned16(x.codes) && kernels::is_aligned16(w.codes);
 +  kernels::dispatch_bool(fast_k, [&](auto tag) {
-+    constexpr auto fn = sm75_int8_gemm_opt_kernel<Mode, decltype(tag)::value, SwizzleN, SingleBuf, DualMinBlks>;
++    constexpr auto fn =
++        sm75_int8_gemm_opt_kernel<Mode, decltype(tag)::value, SwizzleN, SingleBuf, DualMinBlks, HasBranches>;
 +    if constexpr (!SingleBuf || Mode == Sm75Int8Mode::gate) kernels::configure_smem<fn, true>(0);
 +    fn<<<grid, 256, 0, stream>>>(x.rows, w.rows, w.cols, static_cast<const std::int8_t*>(x.codes), x.scale,
-+                                 static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, gate, log_tile);
++                                 static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, gate, log_tile,
++                                 branches);
 +  });
 +  CUDA_CHECK(cudaGetLastError());
 +}
@@ -4764,6 +5246,923 @@ index 4553f54..20b2944 100644
    constexpr int k_bn = (Mode == Sm75Int8Mode::dual_swiglu) ? 64 : 128;
    const int n_eff = (Mode == Sm75Int8Mode::dual_swiglu) ? (w.rows / 2) : w.rows;
    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4> swizzle;
+@@ -307,7 +801,16 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
+   launch_sm75_int8_gemm<Sm75Int8Mode::gate>(x, w, nullptr, gate, stream);
+ }
+ 
+-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
++void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
++                     const SwiGLUBranch* branches, int branch_count) {
++  if (branch_count > 0 && branches != nullptr) {
++    Sm75SwiGLUBranches pack{};
++    pack.count = branch_count;
++    for (int i = 0; i < branch_count && i < k_max_sm75_branches; ++i) pack.br[i] = branches[i];
++    tela::prof::set_active_sm75_gemm_kernel_name("v2_auto(sw4/sw8)+br_swiglu");
++    launch_opt<Sm75Int8Mode::dual_swiglu, 8, false, 1, true>(x, w, y, Gate{}, stream, pack);
++    return;
++  }
+   launch_sm75_int8_gemm<Sm75Int8Mode::dual_swiglu>(x, w, y, Gate{}, stream);
+ }
+ 
+diff --git a/native/src/kernels/linear/int8_sm75.h b/native/src/kernels/linear/int8_sm75.h
+index b2a4e93..7ac677f 100644
+--- a/native/src/kernels/linear/int8_sm75.h
++++ b/native/src/kernels/linear/int8_sm75.h
+@@ -10,6 +10,7 @@ namespace tela::linear::int8_sm75 {
+ // Turing (< sm_80) INT8 GEMM backend: fp16/int8 mma.sync emulation, 32 KiB SMEM, no cp.async.
+ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
+-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
++void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
++                     const SwiGLUBranch* branches = nullptr, int branch_count = 0);
+ 
+ }  // namespace tela::linear::int8_sm75
+diff --git a/native/src/kernels/linear/linear.h b/native/src/kernels/linear/linear.h
+index 23a5936..07a65b5 100644
+--- a/native/src/kernels/linear/linear.h
++++ b/native/src/kernels/linear/linear.h
+@@ -150,7 +150,9 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
+ void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
+                                 cudaStream_t stream);
+ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
+-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
++bool swiglu_branch_supported() noexcept;
++void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
++                     const SwiGLUBranch* branches = nullptr, int branch_count = 0);
+ std::size_t swiglu_quant_scratch_bytes(int rows, int h);
+ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
+                                cudaStream_t stream, __nv_bfloat16* act_out = nullptr);
+diff --git a/native/src/lora/branch.cu b/native/src/lora/branch.cu
+index 95192b8..e4da9a5 100644
+--- a/native/src/lora/branch.cu
++++ b/native/src/lora/branch.cu
+@@ -14,11 +14,14 @@
+ #include "kernels/norm/norm.h"
+ 
+ #include <cuda_bf16.h>
++#include <cuda_fp16.h>
+ 
+ #include <algorithm>
+ #include <climits>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -32,6 +35,18 @@ constexpr int k_max_batched_factors = 4;
+ constexpr std::size_t k_max_fast_mid_bytes = std::size_t(32) << 20;
+ using linear::int4::detail::device_supports_pdl;
+ 
++bool sm75_lora_opt_enabled() noexcept {
++  if (kernels::device_cc() >= 80) return false;
++  static const bool enabled = []() {
++    const char* v = std::getenv("TELA_SM75_LORA_OPT");
++    if (!v || !*v || std::strcmp(v, "auto") == 0 || std::strcmp(v, "1") == 0 ||
++        std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0)
++      return true;
++    return false;
++  }();
++  return enabled;
++}
++
+ __device__ __forceinline__ uint4 pack8_bf16(const float (&v)[8]) {
+   uint4 raw;
+   auto* pairs = reinterpret_cast<__nv_bfloat162*>(&raw);
+@@ -82,8 +97,8 @@ struct DownArgs {
+   bool packed_mid;
+ };
+ 
+-template <linear::Input In, int MaxN>
+-__global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
++template <linear::Input In, int MaxN, bool OutputF16 = false, bool Sm75Opt = true>
++__global__ void __launch_bounds__(256, (Sm75Opt && MaxN <= 64) ? 3 : 2)
+ lora_down_multi_kernel(DownArgs args) {
+   using namespace linear::int4::detail;
+   constexpr int kBM = 64, kBK = 64, kNPerWarp = MaxN / 2, kN8 = kNPerWarp / 8;
+@@ -97,12 +112,72 @@ lora_down_multi_kernel(DownArgs args) {
+   const int gid = lane >> 2, t4 = lane & 3;
+   const int num_k = (args.K + kBK - 1) / kBK;
+ 
+-  __shared__ alignas(128) std::uint8_t sX[2][kBM * kBK * 2];
+-  __shared__ alignas(128) std::uint8_t sA[2][MaxN * kBK * 2];
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
++  constexpr int kStages = Sm75Opt ? 1 : 2;
++#else
++  constexpr int kStages = 2;
++#endif
++  __shared__ alignas(128) std::uint8_t sX[kStages][kBM * kBK * 2];
++  __shared__ alignas(128) std::uint8_t sA[kStages][MaxN * kBK * 2];
+ 
+   const std::uint64_t pf = l2::policy<l2::Evict::first>();
+   const std::uint64_t pl = l2::policy<l2::Evict::last>();
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
++  auto load_x_reg = [&](int kt, int it) -> uint4 {
++    const int k0 = kt * kBK;
++    const int idx = tid + it * 256, r = idx >> 3, c = idx & 7;
++    const int gr = bm + r, gc = k0 + c * 8;
++    if constexpr (In == linear::Input::plain) {
++      if (gr < args.M && gc < args.K)
++        return bf16x8_to_f16x8_raw(__ldg(reinterpret_cast<const uint4*>(args.x + std::size_t(gr) * args.K + gc)));
++      return make_uint4(0u, 0u, 0u, 0u);
++    } else if constexpr (In == linear::Input::swiglu) {
++      if (gr < args.M && gc < args.K) {
++        const std::size_t base = std::size_t(gr) * (std::size_t(args.K) * 2) + gc;
++        float gv[8], uv[8];
++        linear::unpack_bf16(__ldg(reinterpret_cast<const uint4*>(args.x + base)), gv);
++        linear::unpack_bf16(__ldg(reinterpret_cast<const uint4*>(args.x + base + args.K)), uv);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) gv[j] = __fdividef(gv[j], 1.f + __expf(-gv[j])) * uv[j];
++        return bf16x8_to_f16x8_raw(pack8_bf16(gv));
++      }
++      return make_uint4(0u, 0u, 0u, 0u);
++    } else {
++      if (gr < args.M && gc < args.K) {
++        const std::size_t base = std::size_t(gr) * args.K + gc;
++        float gv[8];
++        linear::unpack_bf16(__ldg(reinterpret_cast<const uint4*>(args.x + base)), gv);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) gv[j] = linear::gelu_tanh_f32(gv[j]);
++        return bf16x8_to_f16x8_raw(pack8_bf16(gv));
++      }
++      return make_uint4(0u, 0u, 0u, 0u);
++    }
++  };
++  auto load_a_reg = [&](int kt, int it) -> uint4 {
++    const int k0 = kt * kBK;
++    const int idx = tid + it * 256, r_loc = idx >> 3, c = idx & 7;
++    const int r = bn + r_loc, gc = k0 + c * 8;
++    const __nv_bfloat16* ap = nullptr;
++    int lr = 0;
++    if (r < args.R_tot && gc < args.K) {
++      if (args.count <= 1 || r < args.r_off[1]) {
++        ap = args.a[0]; lr = r;
++      } else if (args.count <= 2 || r < args.r_off[2]) {
++        ap = args.a[1]; lr = r - args.r_off[1];
++      } else if (args.count <= 3 || r < args.r_off[3]) {
++        ap = args.a[2]; lr = r - args.r_off[2];
++      } else {
++        ap = args.a[3]; lr = r - args.r_off[3];
++      }
++    }
++    if (ap)
++      return bf16x8_to_f16x8_raw(__ldg(reinterpret_cast<const uint4*>(ap + std::size_t(lr) * args.K + gc)));
++    return make_uint4(0u, 0u, 0u, 0u);
++  };
++#endif
++
+   auto load_x_stage = [&](int kt, int st) {
+     const int k0 = kt * kBK;
+     if constexpr (In == linear::Input::plain) {
+@@ -186,38 +261,100 @@ lora_down_multi_kernel(DownArgs args) {
+ #pragma unroll
+   for (int ni = 0; ni < kN8; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.f;
+ 
+-  if (num_k > 0) load_a_stage(0, 0);
+-  kernels::pdl_wait();
+-  if (num_k > 0) {
+-    load_x_stage(0, 0);
+-    cp_async_commit();
+-    cp_async_wait<0>();
+-    __syncthreads();
+-  }
+-
+-  for (int kt = 0; kt < num_k; ++kt) {
+-    const int st = kt & 1;
+-    if (kt + 1 < num_k) {
+-      load_x_stage(kt + 1, st ^ 1);
+-      load_a_stage(kt + 1, st ^ 1);
++  if constexpr (kStages == 1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
++    kernels::pdl_wait();
++    constexpr int kAIters = (MaxN * 8) / 256;
++    if (num_k > 0) {
++      uint4 px[2], pa[kAIters];
++#pragma unroll
++      for (int it = 0; it < 2; ++it) px[it] = load_x_reg(0, it);
++#pragma unroll
++      for (int it = 0; it < kAIters; ++it) pa[it] = load_a_reg(0, it);
++#pragma unroll
++      for (int it = 0; it < 2; ++it) {
++        const int idx = tid + it * 256;
++        *reinterpret_cast<uint4*>(sX[0] + swizzle128_offset(idx >> 3, idx & 7)) = px[it];
++      }
++#pragma unroll
++      for (int it = 0; it < kAIters; ++it) {
++        const int idx = tid + it * 256;
++        *reinterpret_cast<uint4*>(sA[0] + swizzle128_offset(idx >> 3, idx & 7)) = pa[it];
++      }
++      __syncthreads();
++      for (int kt = 0; kt < num_k; ++kt) {
++        const bool has_next = (kt + 1) < num_k;
++#pragma unroll
++        for (int ks = 0; ks < 4; ++ks) {
++          if (ks == 0 && has_next) px[0] = load_x_reg(kt + 1, 0);
++          if (ks == 1 && has_next) px[1] = load_x_reg(kt + 1, 1);
++          if (ks == 2 && has_next) {
++#pragma unroll
++            for (int it = 0; it < kAIters; ++it) pa[it] = load_a_reg(kt + 1, it);
++          }
++          std::uint32_t a0, a1, a2, a3;
++          ldmatrix_x4(a0, a1, a2, a3, sX[0] + swizzle128_offset(wm * 16 + (lane & 15), ks * 2 + (lane >> 4)));
++#pragma unroll
++          for (int ni2 = 0; ni2 < kN8 / 2; ++ni2) {
++            const int br = wn * kNPerWarp + ni2 * 16 + (lane & 7) + ((lane & 16) >> 1);
++            std::uint32_t b00, b10, b01, b11;
++            ldmatrix_x4(b00, b10, b01, b11, sA[0] + swizzle128_offset(br, ks * 2 + ((lane >> 3) & 1)));
++            const int n0 = ni2 * 2, n1 = n0 + 1;
++            mma_bf16_staged_m16n8k16(acc[n0][0], acc[n0][1], acc[n0][2], acc[n0][3], a0, a1, a2, a3, b00, b10);
++            mma_bf16_staged_m16n8k16(acc[n1][0], acc[n1][1], acc[n1][2], acc[n1][3], a0, a1, a2, a3, b01, b11);
++          }
++        }
++        if (has_next) {
++          __syncthreads();
++#pragma unroll
++          for (int it = 0; it < 2; ++it) {
++            const int idx = tid + it * 256;
++            *reinterpret_cast<uint4*>(sX[0] + swizzle128_offset(idx >> 3, idx & 7)) = px[it];
++          }
++#pragma unroll
++          for (int it = 0; it < kAIters; ++it) {
++            const int idx = tid + it * 256;
++            *reinterpret_cast<uint4*>(sA[0] + swizzle128_offset(idx >> 3, idx & 7)) = pa[it];
++          }
++          __syncthreads();
++        }
++      }
++    }
++#endif
++  } else {
++    if (num_k > 0) load_a_stage(0, 0);
++    kernels::pdl_wait();
++    if (num_k > 0) {
++      load_x_stage(0, 0);
+       cp_async_commit();
++      cp_async_wait<0>();
++      __syncthreads();
+     }
++
++    for (int kt = 0; kt < num_k; ++kt) {
++      const int st = kt & 1;
++      if (kt + 1 < num_k) {
++        load_x_stage(kt + 1, st ^ 1);
++        load_a_stage(kt + 1, st ^ 1);
++        cp_async_commit();
++      }
+ #pragma unroll
+-    for (int ks = 0; ks < 4; ++ks) {
+-      std::uint32_t a0, a1, a2, a3;
+-      ldmatrix_x4(a0, a1, a2, a3, sX[st] + swizzle128_offset(wm * 16 + (lane & 15), ks * 2 + (lane >> 4)));
++      for (int ks = 0; ks < 4; ++ks) {
++        std::uint32_t a0, a1, a2, a3;
++        ldmatrix_x4(a0, a1, a2, a3, sX[st] + swizzle128_offset(wm * 16 + (lane & 15), ks * 2 + (lane >> 4)));
+ #pragma unroll
+-      for (int ni2 = 0; ni2 < kN8 / 2; ++ni2) {
+-        const int br = wn * kNPerWarp + ni2 * 16 + (lane & 7) + ((lane & 16) >> 1);
+-        std::uint32_t b00, b10, b01, b11;
+-        ldmatrix_x4(b00, b10, b01, b11, sA[st] + swizzle128_offset(br, ks * 2 + ((lane >> 3) & 1)));
+-        const int n0 = ni2 * 2, n1 = n0 + 1;
+-        mma_bf16_staged_m16n8k16(acc[n0][0], acc[n0][1], acc[n0][2], acc[n0][3], a0, a1, a2, a3, b00, b10);
+-        mma_bf16_staged_m16n8k16(acc[n1][0], acc[n1][1], acc[n1][2], acc[n1][3], a0, a1, a2, a3, b01, b11);
++        for (int ni2 = 0; ni2 < kN8 / 2; ++ni2) {
++          const int br = wn * kNPerWarp + ni2 * 16 + (lane & 7) + ((lane & 16) >> 1);
++          std::uint32_t b00, b10, b01, b11;
++          ldmatrix_x4(b00, b10, b01, b11, sA[st] + swizzle128_offset(br, ks * 2 + ((lane >> 3) & 1)));
++          const int n0 = ni2 * 2, n1 = n0 + 1;
++          mma_bf16_staged_m16n8k16(acc[n0][0], acc[n0][1], acc[n0][2], acc[n0][3], a0, a1, a2, a3, b00, b10);
++          mma_bf16_staged_m16n8k16(acc[n1][0], acc[n1][1], acc[n1][2], acc[n1][3], a0, a1, a2, a3, b01, b11);
++        }
+       }
++      if (kt + 1 < num_k) cp_async_wait<0>();
++      __syncthreads();
+     }
+-    if (kt + 1 < num_k) cp_async_wait<0>();
+-    __syncthreads();
+   }
+ 
+   kernels::pdl_launch_dependents();
+@@ -243,32 +380,55 @@ lora_down_multi_kernel(DownArgs args) {
+         if (!args.packed_mid) { dst = args.dst[3]; ld = args.rank[3]; dc = c - args.r_off[3]; }
+       }
+     }
+-    if (r0 < args.M)
+-      *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r0) * ld + dc) =
+-          __floats2bfloat162_rn(acc[ni][0] * sc, acc[ni][1] * sc);
+-    if (r1 < args.M)
+-      *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r1) * ld + dc) =
+-          __floats2bfloat162_rn(acc[ni][2] * sc, acc[ni][3] * sc);
++    if constexpr (OutputF16) {
++      // Round through BF16 before clamping to FP16 so mid matches upstream bf16x8_to_f16x8_raw bit-for-bit!
++      auto to_bf16_f16 = [](float v) -> float {
++        const float bv = __bfloat162float(__float2bfloat16_rn(v));
++        return fminf(fmaxf(bv, -65504.f), 65504.f);
++      };
++      if (r0 < args.M)
++        *reinterpret_cast<__half2*>(dst + std::size_t(r0) * ld + dc) =
++            __floats2half2_rn(to_bf16_f16(acc[ni][0] * sc), to_bf16_f16(acc[ni][1] * sc));
++      if (r1 < args.M)
++        *reinterpret_cast<__half2*>(dst + std::size_t(r1) * ld + dc) =
++            __floats2half2_rn(to_bf16_f16(acc[ni][2] * sc), to_bf16_f16(acc[ni][3] * sc));
++    } else {
++      if (r0 < args.M)
++        *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r0) * ld + dc) =
++            __floats2bfloat162_rn(acc[ni][0] * sc, acc[ni][1] * sc);
++      if (r1 < args.M)
++        *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r1) * ld + dc) =
++            __floats2bfloat162_rn(acc[ni][2] * sc, acc[ni][3] * sc);
++    }
+   }
+ }
+ 
+-void launch_down_tc(const DownArgs& dargs, linear::Input input, cudaStream_t stream) {
++void launch_down_tc(const DownArgs& dargs, linear::Input input, cudaStream_t stream, bool output_f16 = false) {
+   const bool pdl_on = device_supports_pdl();
+   const dim3 dblk(256, 1, 1);
+-  auto go = [&]<linear::Input In, int MaxN>() {
++  auto go = [&]<linear::Input In, int MaxN, bool OutF16, bool Sm75Opt>() {
++    constexpr auto fn = lora_down_multi_kernel<In, MaxN, OutF16, Sm75Opt>;
++    if constexpr (Sm75Opt) kernels::configure_smem<fn, true>(0);
+     const dim3 dgrid(div_up(dargs.M, 64), div_up(dargs.R_tot, MaxN), 1);
+-    CUDA_CHECK(kernels::pdl_launch(lora_down_multi_kernel<In, MaxN>, dgrid, dblk, 0, stream, pdl_on, dargs));
++    CUDA_CHECK(kernels::pdl_launch(fn, dgrid, dblk, 0, stream, pdl_on, dargs));
+   };
+-  auto dispatch = [&]<int MaxN>() {
++  auto dispatch = [&]<int MaxN, bool OutF16, bool Sm75Opt>() {
+     switch (input) {
+-      case linear::Input::plain: go.template operator()<linear::Input::plain, MaxN>(); return;
+-      case linear::Input::swiglu: go.template operator()<linear::Input::swiglu, MaxN>(); return;
+-      case linear::Input::gelu_tanh: go.template operator()<linear::Input::gelu_tanh, MaxN>(); return;
++      case linear::Input::plain: go.template operator()<linear::Input::plain, MaxN, OutF16, Sm75Opt>(); return;
++      case linear::Input::swiglu: go.template operator()<linear::Input::swiglu, MaxN, OutF16, Sm75Opt>(); return;
++      case linear::Input::gelu_tanh: go.template operator()<linear::Input::gelu_tanh, MaxN, OutF16, Sm75Opt>(); return;
+     }
+     throw std::invalid_argument("lora branch: unsupported input activation");
+   };
+-  if (dargs.R_tot <= 64) dispatch.template operator()<64>();
+-  else dispatch.template operator()<128>();
++  const bool sm75_opt = sm75_lora_opt_enabled();
++  if (sm75_opt) {
++    // SM75: always use MaxN=64 (16 KiB single-buf SMEM + register prefetch -> 3 blk/SM & 2x CTAs for R=128/384).
++    if (output_f16) dispatch.template operator()<64, true, true>();
++    else dispatch.template operator()<64, false, true>();
++    return;
++  }
++  if (dargs.R_tot <= 64) dispatch.template operator()<64, false, false>();
++  else dispatch.template operator()<128, false, false>();
+ }
+ 
+ struct UpArgs {
+@@ -282,18 +442,34 @@ struct UpArgs {
+   int R_tot;
+   int row_offset;
+   int ldy;
++  int swizzle_log_tile;
+   float scale;
+   __nv_bfloat16* y;
++  __nv_bfloat16* swiglu_out;
+   linear::Gate gate;
+ };
+ 
+-template <bool Gated>
++template <bool Gated, bool MidIsF16 = false, int SwizzleN = 0, bool Sm75Pipe = false>
+ __global__ void __launch_bounds__(256, 2)
+ lora_up_epilogue_kernel(UpArgs args) {
+   using namespace linear::int4::detail;
+   constexpr int kBM = 128, kBN = 128, kBK = 32, kOutLD = 136;
+-  const int bm = int(blockIdx.y) * kBM;
+-  const int bn = int(blockIdx.x) * kBN;
++  int bm = 0, bn = 0;
++  if constexpr (SwizzleN > 0) {
++    const int m_tiles = (args.M + kBM - 1) / kBM;
++    const int n_tiles = (args.N + kBN - 1) / kBN;
++    const int cta_id = int(blockIdx.x);
++    const int group_ctas = SwizzleN * n_tiles;
++    const int group_id = cta_id / group_ctas;
++    const int first_m = group_id * SwizzleN;
++    const int gm = min(SwizzleN, m_tiles - first_m);
++    const int in_group = cta_id - group_id * group_ctas;
++    bm = (first_m + (in_group % gm)) * kBM;
++    bn = (in_group / gm) * kBN;
++  } else {
++    bm = int(blockIdx.y) * kBM;
++    bn = int(blockIdx.x) * kBN;
++  }
+   if (bm >= args.M || bn >= args.N) return;
+ 
+   const int tid = int(threadIdx.x);
+@@ -327,17 +503,91 @@ lora_up_epilogue_kernel(UpArgs args) {
+     const int f_off = (fi == 0) ? args.r_off[0] : (fi == 1) ? args.r_off[1] : (fi == 2) ? args.r_off[2] : args.r_off[3];
+     const int num_rk = (f_rank + kBK - 1) / kBK;
+ 
++    if constexpr (Sm75Pipe) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
++    auto load_rk_half = [&](int kt, int it, uint4& pm_out, uint4& pu_out) {
++      const int rk = kt * kBK;
++      const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
++      const int gc = rk + c * 8;
++      const int gr_m = bm + r;
++      if (gr_m < args.M && gc < f_rank) {
++        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(args.mid + std::size_t(gr_m) * args.R_tot + f_off + gc));
++        pm_out = MidIsF16 ? raw : bf16x8_to_f16x8_raw(raw);
++      } else {
++        pm_out = make_uint4(0u, 0u, 0u, 0u);
++      }
++      const int gr_n = bn + r;
++      if (gr_n < args.N && gc < f_rank) {
++        pu_out = bf16x8_to_f16x8_raw(__ldg(reinterpret_cast<const uint4*>(b_ptr + std::size_t(gr_n) * f_rank + gc)));
++      } else {
++        pu_out = make_uint4(0u, 0u, 0u, 0u);
++      }
++    };
++    const int w_off0 = swizzle64_offset(tid >> 2, tid & 3);
++    const int w_off1 = swizzle64_offset((tid >> 2) + 64, tid & 3);
++    if (num_rk > 0) {
++      uint4 pm[2], pu[2];
++      load_rk_half(0, 0, pm[0], pu[0]);
++      load_rk_half(0, 1, pm[1], pu[1]);
++      *reinterpret_cast<uint4*>(smem.main.mid[0] + w_off0) = pm[0];
++      *reinterpret_cast<uint4*>(smem.main.mid[0] + w_off1) = pm[1];
++      *reinterpret_cast<uint4*>(smem.main.up[0] + w_off0) = pu[0];
++      *reinterpret_cast<uint4*>(smem.main.up[0] + w_off1) = pu[1];
++      __syncthreads();
++#pragma unroll 1
++      for (int kt = 0; kt < num_rk; ++kt) {
++        const int st = kt & 1;
++        const bool has_next = (kt + 1) < num_rk;
++#pragma unroll
++        for (int ks = 0; ks < 2; ++ks) {
++          if (ks == 0 && has_next) load_rk_half(kt + 1, 0, pm[0], pu[0]);
++          if (ks == 1 && has_next) load_rk_half(kt + 1, 1, pm[1], pu[1]);
++          std::uint32_t a0[2], a1[2], a2[2], a3[2];
++#pragma unroll
++          for (int mi = 0; mi < 2; ++mi)
++            ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi],
++                        smem.main.mid[st] + swizzle64_offset(wm * 32 + mi * 16 + (lane & 15), ks * 2 + (lane >> 4)));
++#pragma unroll
++          for (int ni2 = 0; ni2 < 4; ++ni2) {
++            const int br = wn * 64 + ni2 * 16 + (lane & 7) + ((lane & 16) >> 1);
++            std::uint32_t b00, b10, b01, b11;
++            ldmatrix_x4(b00, b10, b01, b11,
++                        smem.main.up[st] + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
++            const int n0 = ni2 * 2, n1 = n0 + 1;
++#pragma unroll
++            for (int mi = 0; mi < 2; ++mi) {
++              mma_bf16_staged_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
++                                       a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
++              mma_bf16_staged_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
++                                       a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
++            }
++          }
++        }
++        if (has_next) {
++          const int nxt = st ^ 1;
++          *reinterpret_cast<uint4*>(smem.main.mid[nxt] + w_off0) = pm[0];
++          *reinterpret_cast<uint4*>(smem.main.mid[nxt] + w_off1) = pm[1];
++          *reinterpret_cast<uint4*>(smem.main.up[nxt] + w_off0) = pu[0];
++          *reinterpret_cast<uint4*>(smem.main.up[nxt] + w_off1) = pu[1];
++          __syncthreads();
++        }
++      }
++      __syncthreads();
++    }
++#endif
++    } else {
+     auto issue_rk = [&](int kt, int st) {
+       const int rk = kt * kBK;
+ #pragma unroll
+       for (int it = 0; it < 2; ++it) {
+         const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
+         const int gr = bm + r, gc = rk + c * 8;
+-        if (gr < args.M && gc < f_rank)
++        if (gr < args.M && gc < f_rank) {
+           stage_bf16_for_mma<l2::Evict::first>(smem.main.mid[st] + swizzle64_offset(r, c),
+                                                args.mid + std::size_t(gr) * args.R_tot + f_off + gc, pf);
+-        else
++        } else {
+           cp_async_cg_16(smem.main.mid[st] + swizzle64_offset(r, c), args.mid, false);
++        }
+       }
+ #pragma unroll
+       for (int it = 0; it < 2; ++it) {
+@@ -388,6 +638,7 @@ lora_up_epilogue_kernel(UpArgs args) {
+       if (kt + 1 < num_rk) cp_async_wait<0>();
+       __syncthreads();
+     }
++    }
+   }
+ 
+   const bool vec_aligned = (((args.row_offset | args.ldy) & 7) == 0);
+@@ -469,6 +720,247 @@ lora_up_epilogue_kernel(UpArgs args) {
+   }
+ }
+ 
++template <bool MidIsF16, int SwizzleN>
++__global__ void __launch_bounds__(256, 2)
++lora_up_swiglu_kernel(UpArgs args) {
++  using namespace linear::int4::detail;
++  constexpr int kBM = 128, kBNHalf = 64, kBK = 32, kOutLD = 136;
++  const int H = args.N >> 1;
++  int bm = 0, bn = 0;
++  if constexpr (SwizzleN > 0) {
++    const int m_tiles = (args.M + kBM - 1) / kBM;
++    const int n_tiles = (H + kBNHalf - 1) / kBNHalf;
++    const int cta_id = int(blockIdx.x);
++    const int group_ctas = SwizzleN * n_tiles;
++    const int group_id = cta_id / group_ctas;
++    const int first_m = group_id * SwizzleN;
++    const int gm = min(SwizzleN, m_tiles - first_m);
++    const int in_group = cta_id - group_id * group_ctas;
++    bm = (first_m + (in_group % gm)) * kBM;
++    bn = (in_group / gm) * kBNHalf;
++  } else {
++    bm = int(blockIdx.y) * kBM;
++    bn = int(blockIdx.x) * kBNHalf;
++  }
++  if (bm >= args.M || bn >= H) return;
++
++  const int tid = int(threadIdx.x);
++  const int warp = tid >> 5, lane = tid & 31;
++  const int wm = warp >> 1, wn = warp & 1;
++  const int gid = lane >> 2, t4 = lane & 3;
++
++  __shared__ union {
++    struct {
++      alignas(128) std::uint8_t mid[2][kBM * kBK * 2];
++      alignas(128) std::uint8_t up[2][2 * kBNHalf * kBK * 2];
++    } main;
++    alignas(128) __nv_bfloat16 out[64 * kOutLD];
++  } smem;
++
++  float acc[2][8][4];
++#pragma unroll
++  for (int mi = 0; mi < 2; ++mi)
++#pragma unroll
++    for (int ni = 0; ni < 8; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
++
++  kernels::pdl_wait();
++
++  const std::uint64_t pf = l2::policy<l2::Evict::first>();
++  const std::uint64_t pl = l2::policy<l2::Evict::last>();
++
++#pragma unroll 1
++  for (int fi = 0; fi < args.count; ++fi) {
++    const __nv_bfloat16* b_ptr = (fi == 0) ? args.b[0] : (fi == 1) ? args.b[1] : (fi == 2) ? args.b[2] : args.b[3];
++    const int f_rank = (fi == 0) ? args.rank[0] : (fi == 1) ? args.rank[1] : (fi == 2) ? args.rank[2] : args.rank[3];
++    const int f_off = (fi == 0) ? args.r_off[0] : (fi == 1) ? args.r_off[1] : (fi == 2) ? args.r_off[2] : args.r_off[3];
++    const int num_rk = (f_rank + kBK - 1) / kBK;
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
++    auto load_rk_half = [&](int kt, int it, uint4& pm_out, uint4& pu_out) {
++      const int rk = kt * kBK;
++      const int r_loc = tid >> 2;
++      const int c = tid & 3;
++      const int gc = rk + c * 8;
++      const int gr_m = bm + r_loc + it * 64;
++      if (gr_m < args.M && gc < f_rank) {
++        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(args.mid + std::size_t(gr_m) * args.R_tot + f_off + gc));
++        pm_out = MidIsF16 ? raw : bf16x8_to_f16x8_raw(raw);
++      } else {
++        pm_out = make_uint4(0u, 0u, 0u, 0u);
++      }
++      const int g_col_n = bn + r_loc;
++      if (g_col_n < H && gc < f_rank) {
++        const int gr_n = (it == 0 ? 0 : H) + g_col_n;
++        pu_out = bf16x8_to_f16x8_raw(__ldg(reinterpret_cast<const uint4*>(b_ptr + std::size_t(gr_n) * f_rank + gc)));
++      } else {
++        pu_out = make_uint4(0u, 0u, 0u, 0u);
++      }
++    };
++    const int w_off0 = swizzle64_offset(tid >> 2, tid & 3);
++    const int w_off1 = swizzle64_offset((tid >> 2) + 64, tid & 3);
++    if (num_rk > 0) {
++      uint4 pm[2], pu[2];
++      load_rk_half(0, 0, pm[0], pu[0]);
++      load_rk_half(0, 1, pm[1], pu[1]);
++      *reinterpret_cast<uint4*>(smem.main.mid[0] + w_off0) = pm[0];
++      *reinterpret_cast<uint4*>(smem.main.mid[0] + w_off1) = pm[1];
++      *reinterpret_cast<uint4*>(smem.main.up[0] + w_off0) = pu[0];
++      *reinterpret_cast<uint4*>(smem.main.up[0] + w_off1) = pu[1];
++      __syncthreads();
++#pragma unroll 1
++      for (int kt = 0; kt < num_rk; ++kt) {
++        const int st = kt & 1;
++        const bool has_next = (kt + 1) < num_rk;
++#pragma unroll
++        for (int ks = 0; ks < 2; ++ks) {
++          if (ks == 0 && has_next) load_rk_half(kt + 1, 0, pm[0], pu[0]);
++          if (ks == 1 && has_next) load_rk_half(kt + 1, 1, pm[1], pu[1]);
++          std::uint32_t a0[2], a1[2], a2[2], a3[2];
++#pragma unroll
++          for (int mi = 0; mi < 2; ++mi)
++            ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi],
++                        smem.main.mid[st] + swizzle64_offset(wm * 32 + mi * 16 + (lane & 15), ks * 2 + (lane >> 4)));
++#pragma unroll
++          for (int ni2 = 0; ni2 < 4; ++ni2) {
++            const int br = (ni2 < 2 ? 0 : 64) + wn * 32 + (ni2 & 1) * 16 + (lane & 7) + ((lane & 16) >> 1);
++            std::uint32_t b00, b10, b01, b11;
++            ldmatrix_x4(b00, b10, b01, b11,
++                        smem.main.up[st] + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
++            const int n0 = ni2 * 2, n1 = n0 + 1;
++#pragma unroll
++            for (int mi = 0; mi < 2; ++mi) {
++              mma_bf16_staged_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
++                                       a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
++              mma_bf16_staged_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
++                                       a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
++            }
++          }
++        }
++        if (has_next) {
++          const int nxt = st ^ 1;
++          *reinterpret_cast<uint4*>(smem.main.mid[nxt] + w_off0) = pm[0];
++          *reinterpret_cast<uint4*>(smem.main.mid[nxt] + w_off1) = pm[1];
++          *reinterpret_cast<uint4*>(smem.main.up[nxt] + w_off0) = pu[0];
++          *reinterpret_cast<uint4*>(smem.main.up[nxt] + w_off1) = pu[1];
++          __syncthreads();
++        }
++      }
++      __syncthreads();
++    }
++#else
++    auto issue_rk = [&](int kt, int st) {
++      const int rk = kt * kBK;
++      const int r_loc = tid >> 2, c = tid & 3;
++      const int gc = rk + c * 8;
++#pragma unroll
++      for (int it = 0; it < 2; ++it) {
++        const int r_full = r_loc + it * 64;
++        const int gr_m = bm + r_full;
++        if (gr_m < args.M && gc < f_rank)
++          stage_bf16_for_mma<l2::Evict::first>(smem.main.mid[st] + swizzle64_offset(r_full, c),
++                                               args.mid + std::size_t(gr_m) * args.R_tot + f_off + gc, pf);
++        else
++          cp_async_cg_16(smem.main.mid[st] + swizzle64_offset(r_full, c), args.mid, false);
++        const int g_col_n = bn + r_loc;
++        if (g_col_n < H && gc < f_rank)
++          stage_bf16_for_mma<l2::Evict::last>(smem.main.up[st] + swizzle64_offset(r_full, c),
++                                              b_ptr + std::size_t((it == 0 ? 0 : H) + g_col_n) * f_rank + gc, pl);
++        else
++          cp_async_cg_16(smem.main.up[st] + swizzle64_offset(r_full, c), b_ptr, false);
++      }
++      cp_async_commit();
++    };
++    if (num_rk > 0) {
++      issue_rk(0, 0);
++      cp_async_wait<0>();
++      __syncthreads();
++    }
++#pragma unroll 1
++    for (int kt = 0; kt < num_rk; ++kt) {
++      const int st = kt & 1;
++      if (kt + 1 < num_rk) issue_rk(kt + 1, st ^ 1);
++#pragma unroll
++      for (int ks = 0; ks < 2; ++ks) {
++        std::uint32_t a0[2], a1[2], a2[2], a3[2];
++#pragma unroll
++        for (int mi = 0; mi < 2; ++mi)
++          ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi],
++                      smem.main.mid[st] + swizzle64_offset(wm * 32 + mi * 16 + (lane & 15), ks * 2 + (lane >> 4)));
++#pragma unroll
++        for (int ni2 = 0; ni2 < 4; ++ni2) {
++          const int br = (ni2 < 2 ? 0 : 64) + wn * 32 + (ni2 & 1) * 16 + (lane & 7) + ((lane & 16) >> 1);
++          std::uint32_t b00, b10, b01, b11;
++          ldmatrix_x4(b00, b10, b01, b11,
++                      smem.main.up[st] + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
++          const int n0 = ni2 * 2, n1 = n0 + 1;
++#pragma unroll
++          for (int mi = 0; mi < 2; ++mi) {
++            mma_bf16_staged_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
++                                     a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
++            mma_bf16_staged_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
++                                     a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
++          }
++        }
++      }
++      if (kt + 1 < num_rk) cp_async_wait<0>();
++      __syncthreads();
++    }
++#endif
++  }
++
++  // Epilogue: stage delta_gate (cols 0..63) & delta_up (cols 64..127), fuse with fc1_out + SwiGLU -> act_buf [M, H].
++#pragma unroll
++  for (int half_m = 0; half_m < 2; ++half_m) {
++    if ((wm >> 1) == half_m) {
++      const int row_base = (wm & 1) * 32;
++#pragma unroll
++      for (int mi = 0; mi < 2; ++mi) {
++        const int r0 = row_base + mi * 16 + gid, r1 = r0 + 8;
++#pragma unroll
++        for (int ni = 0; ni < 4; ++ni) {
++          const int cg = wn * 32 + ni * 8 + t4 * 2;
++          const int cu = 64 + cg;
++          *reinterpret_cast<__nv_bfloat162*>(smem.out + r0 * kOutLD + cg) =
++              __floats2bfloat162_rn(acc[mi][ni][0] * args.scale, acc[mi][ni][1] * args.scale);
++          *reinterpret_cast<__nv_bfloat162*>(smem.out + r1 * kOutLD + cg) =
++              __floats2bfloat162_rn(acc[mi][ni][2] * args.scale, acc[mi][ni][3] * args.scale);
++          *reinterpret_cast<__nv_bfloat162*>(smem.out + r0 * kOutLD + cu) =
++              __floats2bfloat162_rn(acc[mi][ni + 4][0] * args.scale, acc[mi][ni + 4][1] * args.scale);
++          *reinterpret_cast<__nv_bfloat162*>(smem.out + r1 * kOutLD + cu) =
++              __floats2bfloat162_rn(acc[mi][ni + 4][2] * args.scale, acc[mi][ni + 4][3] * args.scale);
++        }
++      }
++    }
++    __syncthreads();
++
++#pragma unroll
++    for (int it = 0; it < 2; ++it) {
++      const int idx = tid + it * 256;
++      const int r_loc = idx >> 3;
++      const int c_loc = (idx & 7) * 8;
++      const int g_row = bm + half_m * 64 + r_loc;
++      const int g_col = bn + c_loc;
++      if (g_row >= args.M || g_col >= H) continue;
++      const std::size_t fc1_base = std::size_t(g_row) * (std::size_t(H) * 2) + g_col;
++      float fg[8], fu[8], dg[8], du[8];
++      linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(args.y + fc1_base, pf), fg);
++      linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(args.y + fc1_base + H, pf), fu);
++      linear::unpack_bf16(*reinterpret_cast<const uint4*>(smem.out + r_loc * kOutLD + c_loc), dg);
++      linear::unpack_bf16(*reinterpret_cast<const uint4*>(smem.out + r_loc * kOutLD + 64 + c_loc), du);
++#pragma unroll
++      for (int j = 0; j < 8; ++j) {
++        const float g = __bfloat162float(__float2bfloat16_rn(fg[j] + dg[j]));
++        const float u = __bfloat162float(__float2bfloat16_rn(fu[j] + du[j]));
++        fg[j] = linear::swiglu(g, u);
++      }
++      const uint4 out_u = pack8_bf16(fg);
++      __nv_bfloat16* dst = args.swiglu_out + std::size_t(g_row) * H + g_col;
++      l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&out_u));
++    }
++    if (half_m == 0) __syncthreads();
++  }
++}
++
+ template <int K, int Groups>
+ __device__ __forceinline__ void kron_dot8(const __nv_bfloat16* x, const __nv_bfloat16* w, int c1, int stride,
+                                           std::ptrdiff_t w_stride, float (&sum)[Groups][k_vec]) {
+@@ -805,7 +1297,8 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
+         r_off += batch[i]->lora.rank;
+       }
+       for (int i = count; i < k_max_batched_factors; ++i) dargs.r_off[i] = batch_rank;
+-      launch_down_tc(dargs, input, stream);
++      const bool use_sm75_f16_mid = sm75_lora_opt_enabled();
++      launch_down_tc(dargs, input, stream, use_sm75_f16_mid);
+ 
+       linear::Gate step_gate{};
+       if (gate) {
+@@ -823,6 +1316,7 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
+         uargs.R_tot = batch_rank;
+         uargs.row_offset = batch[i]->row_offset;
+         uargs.ldy = l.ldy;
++        uargs.swizzle_log_tile = 0;
+         uargs.scale = (group_size[i] > 1) ? 1.f : batch[i]->scale;
+         uargs.y = y_r;
+         if (gate) uargs.gate = step_gate;
+@@ -836,19 +1330,35 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
+           ++gc;
+         }
+         uargs.count = gc;
+-        const dim3 ugrid(div_up(uargs.N, 128), div_up(m, 128), 1);
+         const dim3 ublk(256, 1, 1);
++        auto launch_up_one = [&](const UpArgs& ua) {
++          if (use_sm75_f16_mid) {
++            const dim3 sgrid(div_up(ua.M, 128) * div_up(ua.N, 128), 1, 1);
++            if (gate) {
++              constexpr auto fn = lora_up_epilogue_kernel<true, true, 8, true>;
++              kernels::configure_smem<fn, true>(0);
++              CUDA_CHECK(kernels::pdl_launch(fn, sgrid, ublk, 0, stream, pdl_on, ua));
++            } else {
++              constexpr auto fn = lora_up_epilogue_kernel<false, true, 8, true>;
++              kernels::configure_smem<fn, true>(0);
++              CUDA_CHECK(kernels::pdl_launch(fn, sgrid, ublk, 0, stream, pdl_on, ua));
++            }
++          } else {
++            const dim3 ugrid(div_up(ua.N, 128), div_up(ua.M, 128), 1);
++            if (gate)
++              CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true, false, 0, false>, ugrid, ublk, 0, stream, pdl_on, ua));
++            else
++              CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false, false, 0, false>, ugrid, ublk, 0, stream, pdl_on, ua));
++          }
++        };
+         if (gate) {
+-          CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true>, ugrid, ublk, 0, stream, pdl_on, uargs));
++          launch_up_one(uargs);
+         } else {
+-          auto launch = [&] {
+-            CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false>, ugrid, ublk, 0, stream, pdl_on, uargs));
+-          };
+-          if (slices.empty()) launch();
++          if (slices.empty()) launch_up_one(uargs);
+           for (const BranchSlice& slice : slices) {
+             uargs.b[0] = batch[0]->lora.b + std::size_t(slice.first) * uargs.rank[0];
+             uargs.y = slice.y + std::size_t(r0) * l.ldy;
+-            launch();
++            launch_up_one(uargs);
+           }
+         }
+       }
+@@ -1048,8 +1558,87 @@ void branch(std::span<const Factors> factors, linear::Input input, const __nv_bf
+   run_branch(factors, input, x, rows, cols, y, nullptr, scratch, stream, out_cols);
+ }
+ 
++bool can_branch_swiglu(std::span<const Factors> factors, int cols, int out_cols) noexcept {
++  if (factors.empty() || cols <= 0 || (cols % 8) != 0 || out_cols <= 0 || (out_cols % 16) != 0) return false;
++  int active = 0;
++  for (const Factors& f : factors) {
++    if (!is_active(f)) continue;
++    if (f.kind != AdapterKind::lora || f.dora_scale != nullptr) return false;
++    if (f.row_offset != 0 || f.out_rows != out_cols) return false;
++    if (f.lora.rank <= 0 || (f.lora.rank % 8) != 0) return false;
++    if (++active > k_max_batched_factors) return false;
++  }
++  return active > 0;
++}
++
+ bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
+                        __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols) {
++  if (rows > 0 && fc1 && out && scratch && kernels::is_aligned16(fc1) && kernels::is_aligned16(out) &&
++      can_branch_swiglu(factors, cols, out_cols)) {
++    const bool pdl_on = device_supports_pdl();
++    const bool use_sm75_f16_mid = sm75_lora_opt_enabled();
++    const Factors* batch[k_max_batched_factors]{};
++    int count = 0, batch_rank = 0;
++    for (const Factors& f : factors) {
++      if (!is_active(f)) continue;
++      if (!f.lora.a || !f.lora.b) throw std::runtime_error("lora try_branch_swiglu: null factor pointer");
++      batch[count++] = &f;
++      batch_rank += f.lora.rank;
++    }
++    auto* mid = static_cast<__nv_bfloat16*>(scratch);
++    const int strip = fast_strip_rows(rows, batch_rank);
++    const int H = out_cols / 2;
++    const dim3 ublk(256, 1, 1);
++    for (int r0 = 0; r0 < rows; r0 += strip) {
++      const int m = std::min(strip, rows - r0);
++      DownArgs dargs{};
++      dargs.x = x + std::size_t(r0) * cols;
++      dargs.count = count;
++      dargs.M = m;
++      dargs.K = cols;
++      dargs.R_tot = batch_rank;
++      dargs.packed_mid = true;
++      int r_off = 0;
++      for (int i = 0; i < count; ++i) {
++        dargs.a[i] = batch[i]->lora.a;
++        dargs.dst[i] = mid;
++        dargs.scale[i] = (count > 1) ? batch[i]->scale : 1.f;
++        dargs.rank[i] = batch[i]->lora.rank;
++        dargs.r_off[i] = r_off;
++        r_off += batch[i]->lora.rank;
++      }
++      for (int i = count; i < k_max_batched_factors; ++i) dargs.r_off[i] = batch_rank;
++      launch_down_tc(dargs, linear::Input::plain, stream, use_sm75_f16_mid);
++
++      UpArgs uargs{};
++      uargs.mid = mid;
++      uargs.M = m;
++      uargs.N = out_cols;
++      uargs.R_tot = batch_rank;
++      uargs.row_offset = 0;
++      uargs.ldy = out_cols;
++      uargs.scale = (count > 1) ? 1.f : batch[0]->scale;
++      uargs.y = fc1 + std::size_t(r0) * out_cols;
++      uargs.swiglu_out = out + std::size_t(r0) * H;
++      uargs.count = count;
++      for (int i = 0; i < count; ++i) {
++        uargs.b[i] = batch[i]->lora.b;
++        uargs.rank[i] = batch[i]->lora.rank;
++        uargs.r_off[i] = dargs.r_off[i];
++      }
++      const dim3 sgrid(div_up(m, 128) * div_up(H, 64), 1, 1);
++      if (use_sm75_f16_mid) {
++        constexpr auto fn = lora_up_swiglu_kernel<true, 8>;
++        kernels::configure_smem<fn, true>(0);
++        CUDA_CHECK(kernels::pdl_launch(fn, sgrid, ublk, 0, stream, pdl_on, uargs));
++      } else {
++        constexpr auto fn = lora_up_swiglu_kernel<false, 8>;
++        kernels::configure_smem<fn, true>(0);
++        CUDA_CHECK(kernels::pdl_launch(fn, sgrid, ublk, 0, stream, pdl_on, uargs));
++      }
++    }
++    return true;
++  }
+   const auto tail = std::find_if(factors.rbegin(), factors.rend(), is_active);
+   if (tail == factors.rend() || tail->kind != AdapterKind::kron || tail->dora_scale != nullptr ||
+       tail->row_offset != 0 || tail->out_rows != out_cols ||
+diff --git a/native/src/lora/lora.h b/native/src/lora/lora.h
+index 1456dd5..0ddb5a7 100644
+--- a/native/src/lora/lora.h
++++ b/native/src/lora/lora.h
+@@ -263,6 +263,7 @@ struct BranchSlice {
+ bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept;
+ void branch_slices(const Factors& factor, const __nv_bfloat16* x, int rows, int cols, int width,
+                    std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream);
++bool can_branch_swiglu(std::span<const Factors> factors, int cols, int out_cols) noexcept;
+ bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
+                        __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols);
+ void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
 diff --git a/native/src/models/common/quantize.cpp b/native/src/models/common/quantize.cpp
 index 4af131d..006a3e7 100644
 --- a/native/src/models/common/quantize.cpp
@@ -4860,7 +6259,7 @@ index 4af131d..006a3e7 100644
                               " (must be a power of 4 >= 4 dividing cols)");
    return static_cast<int>(gs_u64);
 diff --git a/native/src/models/h3/dit.cpp b/native/src/models/h3/dit.cpp
-index 40c573f..95b4f46 100644
+index 40c573f..f2d50c2 100644
 --- a/native/src/models/h3/dit.cpp
 +++ b/native/src/models/h3/dit.cpp
 @@ -1,5 +1,6 @@
@@ -4962,7 +6361,7 @@ index 40c573f..95b4f46 100644
  
    const bool store_reblock = !is_dense && rb_cache && !want_reuse && attention.reblock_reuse &&
                               at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps;
-@@ -306,34 +322,48 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
+@@ -306,34 +322,52 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
          auto cs = g_ac.scope();
          const int len = std::min(b.qkv_chunk, n - r0);
          attn::chunked::QkvChunkView view{};
@@ -4975,14 +6374,18 @@ index 40c573f..95b4f46 100644
 -          const auto parts = qkv_sub.forward(g_ac, xq);
 -          view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
 +        {
-+          tela::prof::Scope _p_qkv(tela::prof::Op::qkv_gemm, stream, model.tp_rank);
 +          if (G == 1) {
 +            auto qkv = g_ac.alloc<__nv_bfloat16>(len, 3 * l_inner);
-+            qkv_lin.forward_slice(g_ac, norm1, h, r0, len, qkv, qkv_hooks);
++            nn::LinearHooks qh = qkv_hooks;
++            qh.prof_kind = nn::LinearProfKind::qkv;
++            qkv_lin.forward_slice(g_ac, norm1, h, r0, len, qkv, qh);
 +            view = attn::chunked::QkvChunkView::interleaved(qkv.data, l_heads);
 +          } else {
-+            const nn::CodedTensor xq = qkv_lin.quantize_norm(g_ac, norm1, h, r0, len, qkv_hooks.tap_slot);
-+            const auto parts = qkv_sub.forward(g_ac, xq);
++            const nn::CodedTensor xq = [&]() {
++              tela::prof::Scope _p_qkv(tela::prof::Op::qkv_gemm, stream, model.tp_rank);
++              return qkv_lin.quantize_norm(g_ac, norm1, h, r0, len, qkv_hooks.tap_slot);
++            }();
++            const auto parts = qkv_sub.forward(g_ac, xq, nn::LinearProfKind::qkv);
 +            view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
 +          }
          }
@@ -5026,7 +6429,7 @@ index 40c573f..95b4f46 100644
      } else {
        std::int32_t* g_key_perm = key_perm + std::size_t(h0) * st.sparse_rows;
        std::int32_t* g_query_perm =
-@@ -342,29 +372,40 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
+@@ -342,29 +376,40 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
            precision.sparse, total_rows, n, g_heads, st.sparse_rows, attention.topk, want_reuse, has_lagged,
            attn_ws.data, b.attn, st.order + std::size_t(h0) * total_rows, st.q_samples, st.sample_slot,
            st.sample_count, g_query_perm, g_key_perm, block.q_norm, block.k_norm, b.rope, eps, g_k_mean, g_v_peak,
@@ -5074,7 +6477,7 @@ index 40c573f..95b4f46 100644
    b.qkv_stats_valid[stat_slot] = true;
  }
  
-@@ -374,24 +415,32 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
+@@ -374,24 +419,33 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
    const gpu::Precision& precision = model.profile.precision;
    const Buffers& b = model.buffers;
    const cudaStream_t stream = ac.stream;
@@ -5089,8 +6492,10 @@ index 40c573f..95b4f46 100644
 +  auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * l_inner);
    {
      perf::Range nvtx_lin("linear");
-+    tela::prof::Scope _p_qkv(tela::prof::Op::qkv_gemm, stream, model.tp_rank);
-     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
+-    qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
++    nn::LinearHooks qh = qkv_hooks;
++    qh.prof_kind = nn::LinearProfKind::qkv;
++    qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qh);
    }
    auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
    attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
@@ -5111,7 +6516,7 @@ index 40c573f..95b4f46 100644
    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
  }
  
-@@ -445,9 +494,525 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -445,9 +499,526 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                      const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
                      LiteCaPass* liteca = nullptr);
  
@@ -5203,9 +6608,10 @@ index 40c573f..95b4f46 100644
 +  nn::Linear out_lin = make_linear(p.block.out, p.blk_fmt, p.blk_path, p.block.branch[1]);
 +  out_lin.chunk_rows = b.qkv_chunk;
 +  {
-+    tela::prof::Scope _p_out(tela::prof::Op::out_proj, stream, model.tp_rank);
++    nn::LinearHooks out_hooks{};
++    out_hooks.prof_kind = nn::LinearProfKind::out_proj;
 +    nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, {}, model.tp_rank == 0);
-+    out_lin.forward(oc, attn_t, y_t, no_hooks);
++    out_lin.forward(oc, attn_t, y_t, out_hooks);
 +  }
 +  g1.release();
 +  return p;
@@ -5637,7 +7043,7 @@ index 40c573f..95b4f46 100644
    const Weights& w = model.weights;
    const Buffers& b = model.buffers;
    const layout::Layout& layout = *view.layout;
-@@ -468,6 +1033,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -468,6 +1039,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
      ring->prefetch();
    }
    gpu::PaceWindow pace_window;
@@ -5649,7 +7055,7 @@ index 40c573f..95b4f46 100644
    for (int block = 0; block < block_count; ++block) {
      const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
      const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-@@ -486,7 +1056,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -486,7 +1062,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        const int p_base = (block - model.resident_blocks) * 4;
        run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
      } else {
@@ -5661,7 +7067,7 @@ index 40c573f..95b4f46 100644
        Block local =
            rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
        if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
-@@ -505,6 +1078,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
+@@ -505,6 +1084,43 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView&
        model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
      }
    }
@@ -5705,7 +7111,7 @@ index 40c573f..95b4f46 100644
  }
  
  void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
-@@ -613,7 +1223,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -613,7 +1229,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const linear::Format format = precision.weights;
    const linear::Path lin_path = precision.linear;
    const bool fused_quant = linear::is_quantized(format);
@@ -5718,7 +7124,7 @@ index 40c573f..95b4f46 100644
  
    DitScratchBytes out;
    out.needs_full_y = !fuse_gate;
-@@ -624,7 +1238,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -624,7 +1244,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
    out.swiglu_quant = attention.swiglu_quant;
  
@@ -5727,7 +7133,7 @@ index 40c573f..95b4f46 100644
    const bool unaliased = out.head_groups > 1;
    if (out.qkv_chunk > 0) {
      out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
-@@ -632,9 +1246,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -632,9 +1252,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
        out.attn_ws =
            std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, g_heads, unaliased));
    } else {
@@ -5739,7 +7145,7 @@ index 40c573f..95b4f46 100644
    }
    out.attn_ws = round_up(out.attn_ws, std::size_t(256));
  
-@@ -648,14 +1262,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -648,14 +1268,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
    const nn::AdaNorm ada{.weight = &k_dummy_bf16, .eps = eps, .shift = &k_dummy_f32, .scale = &k_dummy_f32,
                          .stride = 6 * hidden, .ranges = &k_dummy_range, .count = 1};
    const nn::Tensor<__nv_bfloat16> h_text{nullptr, text, hidden}, attn_text{nullptr, text, k_inner};
@@ -5756,7 +7162,7 @@ index 40c573f..95b4f46 100644
      const std::size_t ref_attn_ws = round_up(attn::workspace_bytes(precision.dense, text, heads), std::size_t(256));
      scoped(ref_ac, [&] {
        make_linear(sized_weight(w.condition, hidden, text_dim), linear::Format::bf16, lin_path, w.condition_branch)
-@@ -694,29 +1308,29 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
+@@ -694,29 +1314,29 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int
      const linear::Path blk_path = path_for(blk_fmt, lin_path);
      scoped(ac, [&] {
        const nn::Linear qkv_lin =
@@ -5791,7 +7197,7 @@ index 40c573f..95b4f46 100644
                                   blk_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
      auto measure_mlp = [&](const nn::MlpHooks& hooks) {
        scoped(mc, [&] {
-@@ -978,6 +1592,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -978,11 +1598,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    Buffers& b = model.buffers;
    const Weights& w = model.weights;
    const gpu::Precision& precision = model.profile.precision;
@@ -5799,7 +7205,13 @@ index 40c573f..95b4f46 100644
    const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
    const int n = rows.active_rows;
    const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
-@@ -1020,7 +1635,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+   const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
+   const int ref_begin = h3_layout ? h3_layout->ref_video_begin : 0;
++  tela::prof::RankGuard _block_rg(0);
+   const int ref_end = h3_layout ? std::min(h3_layout->ref_video_end, n) : 0;
+   const bool ref_active = model.ref_lora != nullptr && ref_end > ref_begin && model.ref_lora->has_block(at.block);
+   const RefBlock ref_blk =
+@@ -1020,7 +1642,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
    }
  
    constexpr int stride = 6 * hidden;
@@ -5811,15 +7223,17 @@ index 40c573f..95b4f46 100644
    const float* table = b.adaln;
    const linear::Format blk_fmt = block.format;
    const linear::Path blk_path = path_for(blk_fmt, precision.linear);
-@@ -1078,6 +1696,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1076,7 +1701,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+     nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
+     out_lin.chunk_rows = b.qkv_chunk;
      const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
-                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
+-                                    .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
++                                    .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
++                                    .prof_kind = nn::LinearProfKind::out_proj};
      perf::Range nvtx_lin("linear");
-+    tela::prof::Scope _p_out(tela::prof::Op::out_proj, stream, 0);
      nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
-     else {
-@@ -1106,6 +1725,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1106,6 +1732,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                   .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
      perf::Range nvtx_lin("linear");
@@ -5827,7 +7241,7 @@ index 40c573f..95b4f46 100644
      nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
      if (fuse_gate) {
        mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
-@@ -1114,6 +1734,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
+@@ -1114,6 +1741,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
        if (liteca != nullptr && liteca->cache->is_module_active(2 * at.block + 1)) {
          liteca_gate_add_accum(*liteca, 2 * at.block + 1, mlp_gate, b.y, stream);
        } else {
@@ -5835,7 +7249,7 @@ index 40c573f..95b4f46 100644
          nn::add_gated(mc, mlp_gate, y_t);
        }
      }
-@@ -1282,4 +1903,396 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
+@@ -1282,4 +1910,396 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
    capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);
  }
  
@@ -8138,6 +9552,47 @@ index 342b096..1023b8e 100644
           !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
  }
  
+diff --git a/native/src/models/h3/qkv.h b/native/src/models/h3/qkv.h
+index f9fb425..3baf92f 100644
+--- a/native/src/models/h3/qkv.h
++++ b/native/src/models/h3/qkv.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "core/h3_profiler.h"
+ #include "nn/linear.h"
+ 
+ #include <array>
+@@ -46,7 +47,8 @@ struct QkvGroup {
+     }
+   }
+ 
+-  std::array<nn::Tensor<__nv_bfloat16>, 3> forward(nn::Ctx& c, const nn::CodedTensor& x) const {
++  std::array<nn::Tensor<__nv_bfloat16>, 3> forward(nn::Ctx& c, const nn::CodedTensor& x,
++                                                   nn::LinearProfKind prof_kind = nn::LinearProfKind::none) const {
+     if (!shared.empty() && x.rows > 0 && (x.plain_kind != linear::Input::plain ||
+         (!c.is_measuring() && !x.plain.has_data()) || x.plain.cols != x.cols || x.plain.rows != x.rows))
+       throw std::invalid_argument("QkvGroup: shared branch requires plain input");
+@@ -54,7 +56,7 @@ struct QkvGroup {
+     std::array<nn::Tensor<__nv_bfloat16>, 3> out;
+     for (int p = 0; p < 3; ++p) {
+       out[p] = c.alloc<__nv_bfloat16>(x.rows, width);
+-      parts[p].forward_coded(c, x, out[p]);
++      parts[p].forward_coded(c, x, out[p], prof_kind);
+     }
+     if (shared.empty() || x.rows == 0) return out;
+ 
+@@ -63,7 +65,10 @@ struct QkvGroup {
+     if (!c.is_measuring()) {
+       std::array<lora::BranchSlice, 3> slices;
+       for (int p = 0; p < 3; ++p) slices[p] = {offsets[p], out[p].data};
++      const bool p_qkv = (prof_kind == nn::LinearProfKind::qkv) && tela::prof::enabled();
++      if (p_qkv) tela::prof::record_begin(tela::prof::Op::qkv_lora, c.stream);
+       lora::branch_slices(shared.front(), x.plain.data, x.rows, x.cols, width, slices, ws.data, c.stream);
++      if (p_qkv) tela::prof::record_end(tela::prof::Op::qkv_lora, c.stream);
+     }
+     return out;
+   }
 diff --git a/native/src/models/qwen3vl/qwen3vl.cpp b/native/src/models/qwen3vl/qwen3vl.cpp
 index 0fc997d..270afe2 100644
 --- a/native/src/models/qwen3vl/qwen3vl.cpp
@@ -8315,7 +9770,7 @@ index c8294fd..9f3f72a 100644
    }
    const ByteSource sl = checkpoint.slice(tv);
 diff --git a/native/src/nn/linear.cpp b/native/src/nn/linear.cpp
-index 54aa5b5..be86e60 100644
+index 54aa5b5..5690bca 100644
 --- a/native/src/nn/linear.cpp
 +++ b/native/src/nn/linear.cpp
 @@ -1,6 +1,7 @@
@@ -8326,92 +9781,284 @@ index 54aa5b5..be86e60 100644
  #include "core/perf.h"
  #include "kernels/linear/nvfp4_format.h"
  #include "kernels/linear/nvfp4_internal.h"
-@@ -170,40 +171,58 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
+@@ -27,6 +28,34 @@ int effective_chunk(int rows, int chunk_rows) noexcept {
+   return (chunk_rows > 0 && chunk_rows < rows) ? chunk_rows : rows;
+ }
+ 
++bool prof_ops_for(LinearProfKind kind, tela::prof::Op& main_op, tela::prof::Op& lora_op) noexcept {
++  switch (kind) {
++    case LinearProfKind::qkv:
++      main_op = tela::prof::Op::qkv_gemm;
++      lora_op = tela::prof::Op::qkv_lora;
++      return true;
++    case LinearProfKind::out_proj:
++      main_op = tela::prof::Op::out_proj;
++      lora_op = tela::prof::Op::out_proj_lora;
++      return true;
++    case LinearProfKind::fc2:
++      main_op = tela::prof::Op::mlp_fc2_gate;
++      lora_op = tela::prof::Op::mlp_fc2_lora;
++      return true;
++    default:
++      return false;
++  }
++}
++
++struct MainSpanGuard {
++  tela::prof::Op op = tela::prof::Op::qkv_gemm;
++  cudaStream_t stream = nullptr;
++  bool open = false;
++  ~MainSpanGuard() noexcept {
++    if (open) tela::prof::record_end(op, stream);
++  }
++};
++
+ void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& hooks) {
+   if (call.total_rows <= 0 || lin.in_features() <= 0) return;
+   const bool fuse_qnorm = call.norm_mode == detail::NormMode::ada && call.ada->can_fuse_quant() &&
+@@ -55,12 +84,22 @@ void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks&
+                                                              fuse_gate, lin.out_features()))
+                      : Workspace{};
+     if (c.is_measuring()) continue;
++    tela::prof::Op main_op = tela::prof::Op::qkv_gemm;
++    tela::prof::Op lora_op = tela::prof::Op::qkv_lora;
++    MainSpanGuard main_guard{};
++    if (tela::prof::enabled() && prof_ops_for(hooks.prof_kind, main_op, lora_op)) {
++      main_guard.op = main_op;
++      main_guard.stream = c.stream;
++      main_guard.open = true;
++      tela::prof::record_begin(main_op, c.stream);
++    }
+     const auto in = detail::prep_linear_in(lin, c, call.norm_mode, nullptr, call.ada, call.x_in,
+                                            call.h_mut, local, global_r0, n, fuse_qnorm, norm_tmp, ws,
+                                            hooks.tap_slot);
+     detail::finish_linear_out(lin, c, call.out_mode, in.coded, in.plain, linear::Input::plain, br_ws,
+                               call.y_out, {}, call.gate_out, y_tmp, fuse_gate, hooks.post,
+-                              hooks.post_ctx, hooks.post_begin, hooks.post_end, local, global_r0, n);
++                              hooks.post_ctx, hooks.post_begin, hooks.post_end, local, global_r0, n,
++                              hooks.prof_kind, main_guard.open ? &main_guard.open : nullptr);
+   }
+ }
+ 
+@@ -170,40 +209,75 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
                         Tensor<__nv_bfloat16> y_out, Tensor<__nv_bfloat16> h_out,
                         const Gate* gate_out, Tensor<__nv_bfloat16> y_tmp, bool fuse_gate,
                         PostChunkFn post, void* post_ctx, int post_begin, int post_end, int local,
 -                       int global_r0, int n) {
-+                       int global_r0, int n, bool split_fc2_profile) {
++                       int global_r0, int n, LinearProfKind prof_kind, bool* main_span_open) {
++  tela::prof::Op main_op = tela::prof::Op::mlp_fc2_gate;
++  tela::prof::Op lora_op = tela::prof::Op::mlp_fc2_lora;
++  const bool p_prof = tela::prof::enabled() && prof_ops_for(prof_kind, main_op, lora_op);
++  auto begin_main = [&]() {
++    if (!p_prof) return;
++    if (main_span_open && *main_span_open) return;
++    tela::prof::record_begin(main_op, c.stream);
++  };
++  auto end_main = [&]() {
++    if (!p_prof) return;
++    tela::prof::record_end(main_op, c.stream);
++    if (main_span_open && *main_span_open) *main_span_open = false;
++  };
    auto run_branch = [&](Tensor<__nv_bfloat16> dst, const Gate* cg) {
      if (!lin.has_branch()) return;
      if (!plain.has_data())
        throw std::invalid_argument("Linear: branch LoRA requires CodedTensor::plain");
-+    const bool p_br = split_fc2_profile && tela::prof::enabled();
-+    if (p_br) tela::prof::record_begin(tela::prof::Op::mlp_fc2_lora, c.stream);
++    if (p_prof) tela::prof::record_begin(lora_op, c.stream);
      if (cg)
        lora::branch_gate(lin.branch, in_kind, plain.data, n, lin.in_features(), cg->raw(), br_ws.data, c.stream,
                          lin.out_features());
      else
        lora::branch(lin.branch, in_kind, plain.data, n, lin.in_features(), dst.data, br_ws.data, c.stream,
                     lin.out_features());
-+    if (p_br) tela::prof::record_end(tela::prof::Op::mlp_fc2_lora, c.stream);
++    if (p_prof) tela::prof::record_end(lora_op, c.stream);
++  };
++  auto run_post = [&](Tensor<__nv_bfloat16> out_chunk, const Gate* cg) {
++    if (!post) return;
++    if (p_prof) tela::prof::record_begin(lora_op, c.stream);
++    emit_post(post, post_ctx, post_begin, post_end, global_r0, n, out_chunk, cg, plain, in_kind, c.stream);
++    if (p_prof) tela::prof::record_end(lora_op, c.stream);
    };
-+  const bool p_fc2 = split_fc2_profile && tela::prof::enabled();
    if (out_mode == OutMode::add_gate) {
      const Gate cg = gate_out->slice(local, n);
      if (fuse_gate) {
-+      if (p_fc2) tela::prof::record_begin(tela::prof::Op::mlp_fc2_gate, c.stream);
++      begin_main();
        linear::multiply_gate(lin.format, lin.path, coded, lin.w, cg.raw(), c.stream);
-+      if (p_fc2) tela::prof::record_end(tela::prof::Op::mlp_fc2_gate, c.stream);
++      end_main();
        run_branch({}, &cg);
      } else {
-+      if (p_fc2) tela::prof::record_begin(tela::prof::Op::mlp_fc2_gate, c.stream);
++      begin_main();
        linear::multiply(lin.format, lin.path, coded, lin.w, y_tmp.data, c.stream);
-+      if (p_fc2) tela::prof::record_end(tela::prof::Op::mlp_fc2_gate, c.stream);
++      end_main();
        run_branch(y_tmp, nullptr);
-+      if (p_fc2) tela::prof::record_begin(tela::prof::Op::mlp_fc2_gate, c.stream);
++      begin_main();
        add_gated(c, cg, y_tmp);
-+      if (p_fc2) tela::prof::record_end(tela::prof::Op::mlp_fc2_gate, c.stream);
++      end_main();
      }
-     emit_post(post, post_ctx, post_begin, post_end, global_r0, n, {}, &cg, plain, in_kind, c.stream);
+-    emit_post(post, post_ctx, post_begin, post_end, global_r0, n, {}, &cg, plain, in_kind, c.stream);
++    run_post({}, &cg);
      return;
    }
    if (out_mode == OutMode::add_h && lin.format == linear::Format::bf16 && !lin.has_branch() && post == nullptr) {
-+    if (p_fc2) tela::prof::record_begin(tela::prof::Op::mlp_fc2_gate, c.stream);
++    begin_main();
      linear::bf16::multiply_add(coded, lin.w, h_out.slice(global_r0, n).data, c.stream);
-+    if (p_fc2) tela::prof::record_end(tela::prof::Op::mlp_fc2_gate, c.stream);
++    end_main();
      return;
    }
    Tensor<__nv_bfloat16> dst = (out_mode == OutMode::write_y) ? y_out.slice(local, n) : y_tmp;
-+  if (p_fc2) tela::prof::record_begin(tela::prof::Op::mlp_fc2_gate, c.stream);
++  begin_main();
    linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream);
-+  if (p_fc2) tela::prof::record_end(tela::prof::Op::mlp_fc2_gate, c.stream);
++  end_main();
    run_branch(dst, nullptr);
-   emit_post(post, post_ctx, post_begin, post_end, global_r0, n, dst, nullptr, plain, in_kind, c.stream);
+-  emit_post(post, post_ctx, post_begin, post_end, global_r0, n, dst, nullptr, plain, in_kind, c.stream);
 -  if (out_mode == OutMode::add_h) add_inplace(c, h_out.slice(global_r0, n), y_tmp);
++  run_post(dst, nullptr);
 +  if (out_mode == OutMode::add_h) {
-+    if (p_fc2) tela::prof::record_begin(tela::prof::Op::mlp_fc2_gate, c.stream);
++    begin_main();
 +    add_inplace(c, h_out.slice(global_r0, n), y_tmp);
-+    if (p_fc2) tela::prof::record_end(tela::prof::Op::mlp_fc2_gate, c.stream);
++    end_main();
 +  }
  }
  
  }
+@@ -376,7 +450,8 @@ CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloa
+   return wrap_coded(*this, in.coded, in.plain, linear::Input::plain);
+ }
+ 
+-void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const {
++void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y,
++                           LinearProfKind prof_kind) const {
+   if (x.rows != y.rows || x.cols != in_features() || y.cols != out_features() ||
+       x.format != format || x.path != path)
+     throw std::invalid_argument("Linear::forward_coded: shape or format mismatch");
+@@ -387,7 +462,7 @@ void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y
+                    : Workspace{};
+   if (c.is_measuring()) return;
+   detail::finish_linear_out(*this, c, detail::OutMode::write_y, x.view(), x.plain, x.plain_kind,
+-                            br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows);
++                            br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows, prof_kind);
+ }
+ 
+ }
 diff --git a/native/src/nn/linear.h b/native/src/nn/linear.h
-index 9302a68..ce7ed37 100644
+index 9302a68..49677ff 100644
 --- a/native/src/nn/linear.h
 +++ b/native/src/nn/linear.h
-@@ -112,7 +112,7 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
+@@ -25,6 +25,8 @@ inline constexpr perf::OffReason k_off_bf16{"bf16", false}, k_off_branch_lora{"b
+ inline constexpr perf::OffReason k_off_norm_unsupported{"norm", true}, k_off_shape_unsupported{"shape", true},
+     k_off_mixed_format{"mixed_format", true};
+ 
++enum class LinearProfKind : std::uint8_t { none = 0, qkv, out_proj, fc2 };
++
+ struct LinearHooks {
+   int tap_slot = 0;
+   PostChunkFn post = nullptr;
+@@ -32,6 +34,7 @@ struct LinearHooks {
+   int post_begin = 0;
+   int post_end = 0;
+   bool post_needs_input = false;
++  LinearProfKind prof_kind = LinearProfKind::none;
+ };
+ 
+ struct Linear {
+@@ -73,7 +76,8 @@ struct Linear {
+                        linear::Input input = linear::Input::plain) const;
+   CodedTensor quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
+                             int tap_slot = 0) const;
+-  void forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const;
++  void forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y,
++                     LinearProfKind prof_kind = LinearProfKind::none) const;
+ };
+ 
+ static_assert(std::is_trivially_copyable_v<Linear>);
+@@ -112,7 +116,8 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
                         Tensor<__nv_bfloat16> y_out, Tensor<__nv_bfloat16> h_out,
                         const Gate* gate_out, Tensor<__nv_bfloat16> y_tmp, bool fuse_gate,
                         PostChunkFn post, void* post_ctx, int post_begin, int post_end, int local,
 -                       int global_r0, int n);
-+                       int global_r0, int n, bool split_fc2_profile = false);
++                       int global_r0, int n, LinearProfKind prof_kind = LinearProfKind::none,
++                       bool* main_span_open = nullptr);
  }
  
  }
 diff --git a/native/src/nn/mlp.cpp b/native/src/nn/mlp.cpp
-index 1f948ad..891b580 100644
+index 1f948ad..5b25a40 100644
 --- a/native/src/nn/mlp.cpp
 +++ b/native/src/nn/mlp.cpp
-@@ -1,5 +1,6 @@
+@@ -1,11 +1,14 @@
  #include "nn/mlp.h"
  
 +#include "core/h3_profiler.h"
  #include "core/perf.h"
  #include "kernels/norm/norm.h"
  #include "lora/lora.h"
-@@ -174,28 +175,37 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ 
+ namespace tela::nn {
+@@ -94,10 +97,23 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
+   const bool sq_fusable = sq_capable && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
+   const bool nvfp4_br_swiglu =
+       swiglu_shape_ok && fc1.format == linear::Format::nvfp4 && branch_fusable(fc1.branch);
++  auto int8_branch_aligned = [&](std::span<const lora::Factors> br) noexcept {
++    for (const lora::Factors& f : br) {
++      if (f.scale == 0.f || f.kind != lora::AdapterKind::lora || f.lora.rank <= 0) continue;
++      if (!f.lora.b || (reinterpret_cast<std::uintptr_t>(f.lora.b) & 15u) != 0u) return false;
++    }
++    return true;
++  };
++  const bool int8_br_swiglu =
++      swiglu_shape_ok && fc1.format == linear::Format::int8 && fc1.has_branch() &&
++      (fc1.in_features() % 16 == 0) && (fc1.out_features() % 256 == 0) &&
++      linear::int8::swiglu_branch_supported() && branch_fusable(fc1.branch) &&
++      (c.is_measuring() || int8_branch_aligned(fc1.branch));
++  const bool br_swiglu = nvfp4_br_swiglu || int8_br_swiglu;
+ 
+   const int base_chunk = (mlp.chunk_rows > 0 && mlp.chunk_rows < total_rows) ? mlp.chunk_rows : total_rows;
+   const int fused_step =
+-      (swiglu_shape_ok && (!fc1.has_branch() || sq_fusable || nvfp4_br_swiglu) && mlp.fused_chunk_rows > 0)
++      (swiglu_shape_ok && (!fc1.has_branch() || sq_fusable || br_swiglu) && mlp.fused_chunk_rows > 0)
+           ? std::min(mlp.fused_chunk_rows, total_rows)
+           : base_chunk;
+   const bool fuse_qnorm = norm_mode == detail::NormMode::ada && ada->can_fuse_quant() &&
+@@ -132,11 +148,22 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
+     const bool use_fused_sq =
+         sq_capable && !chunk_post_fc1 && !chunk_post_fc2 && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
+     const bool use_fused_swiglu =
+-        use_fused_sq || (swiglu_shape_ok && (!fc1.has_branch() || nvfp4_br_swiglu) && !chunk_post_fc1);
++        use_fused_sq || (swiglu_shape_ok && (!fc1.has_branch() || br_swiglu) && !chunk_post_fc1);
+     const bool sq_emit_act = use_fused_sq && fc2.has_branch();
++    // M2.4 opt-in FC1 LoRA-Up + SwiGLU fusion (default OFF to preserve bit-exact PSNR=inf & 0 extra VRAM).
++    static const bool int8_up_swiglu_cfg = []() {
++      const char* v = std::getenv("TELA_INT8_BRANCH_SWIGLU_FUSE");
++      if (!v || !*v) return false;
++      return std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0 ||
++             std::strcmp(v, "up") == 0 || std::strcmp(v, "up_swiglu") == 0;
++    }();
++    const bool int8_up_swiglu =
++        int8_up_swiglu_cfg && mlp.act == Activation::swiglu && !use_fused_swiglu && !chunk_post_fc1 &&
++        fc1.format == linear::Format::int8 && fc1.has_branch() &&
++        lora::can_branch_swiglu(fc1.branch, in_cols, fc1.out_features());
+     const bool need_sw_strip =
+         mlp.act == Activation::swiglu && !use_fused_swiglu &&
+-        (c.tap.active() || fc2.format == linear::Format::int4 ||
++        (c.tap.active() || fc2.format == linear::Format::int4 || int8_up_swiglu ||
+          (fc2.format == linear::Format::nvfp4 && (fc2.has_branch() || chunk_post_fc2)));
+     const bool fuse_gelu_tanh = mlp.act == Activation::gelu_tanh && fc2.format == linear::Format::int8 &&
+                                 !c.tap.active() && !fc2.has_branch() && !chunk_post_fc2;
+@@ -149,7 +176,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
+     auto fc1_ws = c.alloc_ws(detail::coded_bytes_for(fc1.format, fc1.path, linear::Input::plain, n, in_cols, fc1.w));
+     auto fc1_br_ws =
+         fc1.has_branch()
+-            ? c.alloc_ws((use_fused_sq || (use_fused_swiglu && nvfp4_br_swiglu))
++            ? c.alloc_ws((use_fused_sq || (use_fused_swiglu && br_swiglu))
+                              ? lora::down_scratch_bytes(fc1.branch, n)
+                              : lora::branch_scratch_bytes(fc1.branch, n, in_cols, linear::Input::plain, false,
+                                                           fc1.out_features()))
+@@ -174,28 +201,37 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
              : Workspace{};
      if (c.is_measuring()) continue;
  
@@ -8464,15 +10111,18 @@ index 1f948ad..891b580 100644
        }
        if (sq_emit_act) fc2_plain = act_buf;
      } else if (use_fused_swiglu) {
-@@ -209,17 +219,27 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
+@@ -209,17 +245,32 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                                                                   : k_off_group_rank;
          perf::state().record_fusion("swiglu_quant", false, sq_reason);
        }
-+      tela::prof::set_active_mlp_swiglu_name("ON (dual_swiglu)");
-       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
+-      if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
++      if (br_swiglu && fc1.has_branch()) {
++        tela::prof::set_active_mlp_swiglu_name(
++            fc1.format == linear::Format::int8 ? "ON (dual_swiglu+branch)" : "ON (nvfp4_swiglu+branch)");
          linear::SwiGLUBranch br[k_max_fused_branches]{};
 -        const int n_br = lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, br,
 -                                           k_max_fused_branches, c.stream);
+-        linear::nvfp4::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1.path, br, n_br);
 +        int n_br = 0;
 +        {
 +          tela::prof::Scope _p_br1(tela::prof::Op::mlp_fc1_lora, c.stream);
@@ -8480,8 +10130,12 @@ index 1f948ad..891b580 100644
 +                                   k_max_fused_branches, c.stream);
 +        }
 +        tela::prof::Scope _p_fc1(tela::prof::Op::mlp_fc1_swiglu, c.stream);
-         linear::nvfp4::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1.path, br, n_br);
++        if (fc1.format == linear::Format::nvfp4)
++          linear::nvfp4::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1.path, br, n_br);
++        else
++          linear::int8::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, br, n_br);
        } else {
++        tela::prof::set_active_mlp_swiglu_name("ON (dual_swiglu)");
 +        tela::prof::Scope _p_fc1(tela::prof::Op::mlp_fc1_swiglu, c.stream);
          linear::multiply_swiglu(fc1.format, fc1.path, fc1_in.coded, fc1.w, act_buf.data, c.stream);
        }
@@ -8496,7 +10150,7 @@ index 1f948ad..891b580 100644
        fc2_plain = act_buf;
      } else {
        if (mlp.act == Activation::swiglu && c.record_perf) {
-@@ -229,37 +249,57 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
+@@ -229,37 +280,58 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                                                              : k_off_post_input;
          perf::state().record_fusion("swiglu_quant", false, sq_reason);
        }
@@ -8518,6 +10172,7 @@ index 1f948ad..891b580 100644
 +        branch_act = need_sw_strip && !chunk_post_fc1 &&
 +                     lora::try_branch_swiglu(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_out.data,
 +                                             act_buf.data, fc1_br_ws.data, c.stream, fc1.out_features());
++        if (branch_act) tela::prof::set_active_mlp_swiglu_name("ON (lora_up_swiglu)");
 +        if (!branch_act)
 +          lora::branch(fc1.branch, linear::Input::plain, fc1_in.plain.data, n, in_cols, fc1_out.data, fc1_br_ws.data,
 +                       c.stream, fc1.out_features());
@@ -8559,7 +10214,7 @@ index 1f948ad..891b580 100644
                                h_mut, gate_out, fc2_y_tmp, fuse_fc2_gate,
                                chunk_post_fc2 ? hooks.post_fc2 : nullptr, hooks.post_ctx,
 -                              hooks.post_begin, hooks.post_end, local, chunk_r0, n);
-+                              hooks.post_begin, hooks.post_end, local, chunk_r0, n, true);
++                              hooks.post_begin, hooks.post_end, local, chunk_r0, n, LinearProfKind::fc2);
 +    if (hooks.on_fc2_chunk_ready != nullptr) {
 +      hooks.on_fc2_chunk_ready(hooks.on_fc2_chunk_ready_ctx, chunk_r0, n, c.stream);
 +    }
