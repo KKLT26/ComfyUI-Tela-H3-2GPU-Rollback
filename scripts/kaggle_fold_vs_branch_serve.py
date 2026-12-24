@@ -58,6 +58,7 @@ JSON_PATH = WORK / "fold_vs_branch_serve_results.json"
 SUMMARY_MD = WORK / "fold_vs_branch_serve_summary.md"
 
 MODELS_DIR = Path("/tmp/tela_models")
+TE_OFFLOAD_DIR = Path("/kaggle/working/_te_tmp")
 CACHE_DIR = Path("/tmp/tela_cache")
 TELA_DIR = Path("/tmp/tela")
 RELEASE_DIR = Path("/tmp/tela_release")
@@ -524,8 +525,18 @@ def stage1_models():
     ]
     for repo, fn in files:
         t0 = time.time()
-        hf_hub_download(repo_id=repo, filename=fn, local_dir=str(MODELS_DIR))
+        dl = Path(hf_hub_download(repo_id=repo, filename=fn, local_dir=str(MODELS_DIR)))
         print(f"[MODEL] {fn} ready ({time.time() - t0:.1f}s)", flush=True)
+        # Keep ~17 GiB text encoder on the separate 20 GiB /kaggle/working mount so /tmp retains >33 GiB for /free spills.
+        if fn.startswith("text_encoders/") and not dl.is_symlink() and dl.exists():
+            sz = dl.stat().st_size
+            TE_OFFLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            free_b = shutil.disk_usage(TE_OFFLOAD_DIR).free
+            if free_b > sz + (1 << 30):
+                dst = TE_OFFLOAD_DIR / dl.name
+                shutil.move(str(dl), str(dst))
+                os.symlink(dst, dl)
+                print(f"[DISK ] Offloaded {dl.name} ({sz / (1024**3):.2f} GiB) -> {dst} (freed /tmp headroom)", flush=True)
 
     repo_files = sorted(list_repo_files("Comfy-Org/MiniMax-H3"))
     lora_files = [f for f in repo_files if "lora" in f.lower() and f.endswith(".safetensors")]
@@ -991,6 +1002,9 @@ def main():
         )
 
     csv_f.close()
+    if TE_OFFLOAD_DIR.exists():
+        shutil.rmtree(TE_OFFLOAD_DIR, ignore_errors=True)
+        print(f"[DISK ] Cleaned temporary {TE_OFFLOAD_DIR}", flush=True)
     JSON_PATH.write_text(json.dumps(all_res, indent=2, ensure_ascii=False), encoding="utf-8")
 
     lines = [
