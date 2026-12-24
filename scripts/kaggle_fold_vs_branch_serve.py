@@ -266,10 +266,10 @@ def parse_segment_metrics(seg: str):
         ms = re.findall(pat, seg)
         return ms[-1] if ms else default
 
-    m_perf = re.findall(
-        r"\[tela:perf\].*?quant_norm=(\S+).*?swiglu_quant=(\S+).*?streamed_blocks=(\d+/\d+).*?(?:load=([\d.]+)s.*?)?enc=([\d.]+)s.*?dit=([\d.]+)s.*?vae=([\d.]+)s.*?total=([\d.]+)s.*?peak_vram=([\d.]+)GiB",
-        seg,
-    )
+    perf = {}
+    for line in seg.splitlines():
+        if "[tela:perf]" in line and "dit=" in line:
+            perf = dict(re.findall(r"(\w+)=([^\s]+)", line))
     m_load = re.findall(
         r"\[tela:(?:tp|sp)\] loaded .*?rank0_mib=([\d.]+)\(br=([\d.]+),(\d+/\d+)\) rank1_mib=([\d.]+)\(br=([\d.]+),(\d+/\d+)\)",
         seg,
@@ -313,19 +313,14 @@ def parse_segment_metrics(seg: str):
         "load_r1": "",
         "server_ready_s": float(m_ready[-1]) if m_ready else 0.0,
     }
-    if m_perf:
-        p = m_perf[-1]
-        out.update({
-            "quant_norm": p[0],
-            "swiglu_quant": p[1],
-            "streamed_blocks": p[2],
-            "load_s": float(p[3]) if p[3] else 0.0,
-            "enc_s": float(p[4]),
-            "dit_s": float(p[5]),
-            "vae_s": float(p[6]),
-            "total_s": float(p[7]),
-            "peak_vram_gib": float(p[8]),
-        })
+    if perf:
+        for key in ("quant_norm", "swiglu_quant", "streamed_blocks"):
+            out[key] = perf.get(key, "")
+        for key in ("load", "enc", "dit", "vae", "total"):
+            if key in perf:
+                out[key + "_s"] = float(perf[key].removesuffix("s"))
+        if "peak_vram" in perf:
+            out["peak_vram_gib"] = float(perf["peak_vram"].removesuffix("GiB"))
     if m_load:
         ld = m_load[-1]
         out["load_r0"] = f"{ld[0]}(br={ld[1]},{ld[2]})"
@@ -393,6 +388,35 @@ def parse_profiler_steps(raw_log: str):
     return steps
 
 
+def validate_start(health, mode, apply, logs):
+    expected = (True, mode, 2, "host_exchange", 0, 1)
+    actual = tuple(health.get(k) for k in ("ready", "parallel_mode", "tp_world", "tp_mode", "tp_dev0", "tp_dev1"))
+    if actual != expected:
+        raise RuntimeError(f"Wrong topology: {actual}, expected {expected}")
+    counts = [int(x) for line in logs if "h3_int8_fp32=ON" in line
+              for x in re.findall(r"(\d+) INT8 block matrices", line)]
+    if apply == "fold" and counts != [200]:
+        raise RuntimeError(f"Expected 200 candidates on rank 0 for the pinned Turbo file: {logs}")
+    if apply == "branch" and any("h3_int8_fp32=ON" in line for line in logs):
+        raise RuntimeError("Unexpected FP32 Fold in branch group")
+
+
+def validate_render(pm, seg, mode, profile):
+    # cache_hit is the input encoder cache, not proof of DiT execution.
+    if not all(math.isfinite(pm[k]) and pm[k] > 0 for k in ("dit_s","vae_s","total_s","dit_ms","comm_ms")):
+        raise RuntimeError(f"Incomplete timing data for {mode}. See raw server log: {pm}")
+    expected = "[tela:" + mode[:2] + "] world=2 mode=host_exchange devs=0,1 "
+    summaries = [s for s in seg.splitlines() if expected in s]
+    if len(summaries) != 1 or " steps=8 " not in summaries[0] or not pm["rb"].startswith("off"):
+        raise RuntimeError(f"Unexpected render configuration: {summaries}")
+    if profile:
+        reports = parse_profiler_steps(seg)
+        if set(reports) != set(range(1,9)) or not all(r["step_wall_ms"] > 0 for r in reports.values()):
+            raise RuntimeError(f"Missing profiler data: {sorted(reports)}")
+        if re.search(r"(?:record_errors|overflows|dropped)=[1-9]", seg):
+            raise RuntimeError("Profiler event failure")
+
+
 def stage0_build():
     print("================ STAGE 0: GPU TOPOLOGY, SM75 BUILD & CUDA FOLD SELF-TEST ================", flush=True)
     run_sh(["nvidia-smi", "-L"], stream_print=True)
@@ -413,8 +437,8 @@ def stage0_build():
     patch_path = RELEASE_DIR / "tela-patch" / "tela_2gpu_tp_eval.patch"
     patch_sha = hashlib.sha256(patch_path.read_bytes()).hexdigest()
     print(f"[PATCH] ref={RELEASE_REF} head={head_sha[:12]} sha256={patch_sha}", flush=True)
-    if EXPECTED_PATCH_SHA256 != "__PENDING_PATCH_SHA256__":
-        assert patch_sha == EXPECTED_PATCH_SHA256, f"Patch SHA mismatch: {patch_sha} != {EXPECTED_PATCH_SHA256}"
+    if patch_sha != EXPECTED_PATCH_SHA256:
+        raise RuntimeError(f"Unexpected patch: {patch_sha}")
 
     build_id = f"{UPSTREAM_COMMIT}:{patch_sha}"
     stamp_file = BUILD_DIR / ".fold_fp32_patch_stamp"
@@ -650,10 +674,7 @@ def run_serve_group(
         startup_mem = query_gpu_mem_mib()
         startup_m = parse_segment_metrics(logbuf.since(0))
         has_fp32_log = any("h3_int8_fp32=ON" in x for x in startup_m["lora_fold_logs"])
-        if lora_apply == "fold":
-            assert has_fp32_log, f"{tag}: expected lora_fold h3_int8_fp32=ON log, got {startup_m['lora_fold_logs']}"
-        else:
-            assert not has_fp32_log, f"{tag}: unexpected h3_int8_fp32=ON log under :branch"
+        validate_start(health, mode, lora_apply, startup_m["lora_fold_logs"])
 
         res["ready_s"] = round(ready_s, 2)
         res["health_startup"] = health
@@ -689,11 +710,14 @@ def run_serve_group(
             sampler = GpuTelemetrySampler(interval_s=2.0)
             sampler.start()
             out_mp4 = OUT_MP4_DIR / f"{tag}_{ph_name}.mp4"
-            wall_s, job_json = submit_video_and_wait(base_url, out_mp4, seed=seed)
-            gpu_t = sampler.stop_summary()
+            try:
+                wall_s, job_json = submit_video_and_wait(base_url, out_mp4, seed=seed)
+            finally:
+                gpu_t = sampler.stop_summary()
             time.sleep(0.3)
             seg = logbuf.since(cur)
             pm = parse_segment_metrics(seg)
+            validate_render(pm, seg, mode, profile)
             sha = sha256_file(out_mp4)
             tela_meta = job_json.get("tela", {})
 
@@ -785,7 +809,9 @@ def compare_mp4(ref_mp4: Path, cand_mp4: Path, label: str):
         b1, b2 = a1.read_bytes(), a2.read_bytes()
         x1, x2 = array.array("f"), array.array("f")
         x1.frombytes(b1); x2.frombytes(b2)
-        n = min(len(x1), len(x2))
+        if not x1 or len(x1) != len(x2) or not all(math.isfinite(v) for x in (x1,x2) for v in x):
+            raise ValueError(f"Invalid audio sample counts or nonfinite data: {len(x1)}, {len(x2)}")
+        n = len(x1)
         rms1 = math.sqrt(sum(u * u for u in x1) / len(x1)) if x1 else 0.0
         rms2 = math.sqrt(sum(v * v for v in x2) / len(x2)) if x2 else 0.0
         max_abs = max((abs(x1[i] - x2[i]) for i in range(n)), default=0.0)
@@ -797,7 +823,7 @@ def compare_mp4(ref_mp4: Path, cand_mp4: Path, label: str):
             f"max_abs={max_abs:.6g} rmse={rmse:.6g} corr={corr:.4f} bit_exact={b1 == b2}"
         )
     except Exception as e:
-        res = f"{label}: parity check error ({e})"
+        raise RuntimeError(f"{label}: parity check error ({e})") from e
     print(f"[PARITY] {res}", flush=True)
     return res
 
@@ -827,6 +853,29 @@ def export_keyframes_and_grid(mp4_map, tag_suffix: str):
         print(f"[FRAMES] Saved 4x3 comparison grid ({tag_suffix}) -> {grid}", flush=True)
     except Exception as e:
         print(f"[FRAMES] Warning: keyframe grid export ({tag_suffix}) failed ({e})", flush=True)
+
+
+def check_media(path):
+    _, meta = run_sh(["ffprobe", "-v", "error", "-count_frames", "-show_entries",
+                      "stream=codec_type,width,height,nb_read_frames,sample_rate,channels", "-of", "json", str(path)])
+    streams = json.loads(meta)["streams"]
+    video = [x for x in streams if x["codec_type"] == "video"]
+    audio = [x for x in streams if x["codec_type"] == "audio"]
+    if (len(video) != 1 or len(audio) != 1 or int(video[0]["nb_read_frames"]) != 73
+            or (video[0]["width"], video[0]["height"]) != (1184,672)):
+        raise ValueError(f"Unexpected streams in {path}: {streams}")
+    return int(audio[0]["sample_rate"]), int(audio[0]["channels"])
+
+
+def streams_equal(a,b):
+    for stream,fmt in (("0:v:0","rawvideo"), ("0:a:0","pcm_f32le")):
+        def digest(p):
+            _, result = run_sh(["ffmpeg","-nostdin","-v","error","-i",str(p),"-map",stream,
+                                "-c",fmt,"-f","hash","-hash","sha256","-"])
+            return result.strip()
+        if digest(a) != digest(b):
+            return False
+    return True
 
 
 def main():
@@ -876,18 +925,29 @@ def main():
     }
 
     print("\n================ STAGE 3: 4-GROUP PERSISTENT `tela serve` MAIN SUITE (Profiler OFF) ================", flush=True)
+    audio_formats = set()
     for gid, mode, lora_apply in groups:
         all_res["main"][gid] = run_serve_group(
             gid, mode, lora_apply, lora_name, main_phases, patch_sha=patch_sha,
             profile=False, csv_writer=writer, csv_file=csv_f
         )
 
+        JSON_PATH.write_text(json.dumps(all_res, indent=2), encoding="utf-8")
+        phases = all_res["main"][gid]["phases"]
+        audio_formats.update(check_media(row["mp4"]) for row in phases.values())
+        if len(audio_formats) != 1:
+            raise RuntimeError(f"Inconsistent audio formats: {audio_formats}")
+        for name in ("warm1", "after_free"):
+            if phases[name]["sha256"] != phases["first"]["sha256"] and not streams_equal(
+                    phases["first"]["mp4"], phases[name]["mp4"]):
+                raise RuntimeError(f"{gid} seed 42 decoded output changed in {name}")
+
     print("\n================ STAGE 4: MULTI-SEED AUDIO/VIDEO PARITY & KEYFRAMES ================", flush=True)
     parity = []
     for gid, _, _ in groups:
         ph = all_res["main"][gid]["phases"]
         s1, s2, s3 = ph["first"]["sha256"], ph["warm1"]["sha256"], ph["after_free"]["sha256"]
-        msg = f"{gid} determinism (seed=42): first==warm1:{s1==s2} first==after_free:{s1==s3}"
+        msg = f"{gid} seed=42 decoded A/V identical, MP4 SHA first==warm1:{s1==s2} first==after_free:{s1==s3}"
         print(f"[DET   ] {msg}", flush=True)
         parity.append(msg)
 
@@ -895,11 +955,11 @@ def main():
         mp4s = {gid: Path(all_res["main"][gid]["phases"][ph_key]["mp4"]) for gid, _, _ in groups}
         parity.append(compare_mp4(mp4s["A"], mp4s["B"], f"[{seed_label}] A(TP2_branch)_vs_B(TP2_fold_fp32)"))
         parity.append(compare_mp4(mp4s["C"], mp4s["D"], f"[{seed_label}] C(SP2_branch)_vs_D(SP2_fold_fp32)"))
-        if ph_key == "first":
-            parity.append(compare_mp4(mp4s["A"], mp4s["C"], f"[{seed_label}] A(TP2_branch)_vs_C(SP2_branch)"))
-            parity.append(compare_mp4(mp4s["B"], mp4s["D"], f"[{seed_label}] B(TP2_fold_fp32)_vs_D(SP2_fold_fp32)"))
+        parity.append(compare_mp4(mp4s["A"], mp4s["C"], f"[{seed_label}] A(TP2_branch)_vs_C(SP2_branch)"))
+        parity.append(compare_mp4(mp4s["B"], mp4s["D"], f"[{seed_label}] B(TP2_fold_fp32)_vs_D(SP2_fold_fp32)"))
         export_keyframes_and_grid(mp4s, seed_label)
     all_res["parity"] = parity
+    JSON_PATH.write_text(json.dumps(all_res, indent=2), encoding="utf-8")
 
     print("\n================ STAGE 5: PROFILER-ON DIAGNOSTIC PASS (1 run per group) ================", flush=True)
     for gid, mode, lora_apply in groups:
@@ -916,7 +976,7 @@ def main():
         "",
         "## 1. Persistent `tela serve` Lifecycle Summary (Profiler OFF, 1184x672, 73f, 8 steps, ReblockCache=off)",
         "",
-        "| Group | Mode | LoRA | FP32 | Ready (s) | First Wall / DiT (s) | Warm Med Wall / DiT / VAE (s) | Post-`/free` Wall / Load / DiT (s) | Comm Med (s / %) | Residency (R0, R1) | Peak VRAM G0/G1 (MiB) | `qn` / `sq` |",
+        "| Group | Mode | LoRA | FP32 | Ready (s) | First Wall / DiT (s) | Warm Med Wall / DiT / VAE (s) | Post-`/free` Wall / Load / DiT (s) | Comm Med (s / %) | First render residency (R0, R1) | Sampled render peak VRAM G0/G1 (MiB) | `qn` / `sq` |",
         "|---|---|---|---:|---:|---|---|---|---|---|---|---|",
     ]
     warm_med = {}

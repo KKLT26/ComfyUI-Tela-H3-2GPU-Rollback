@@ -13,9 +13,9 @@ In upstream Tela (`native/src/lora/fold.cu`), `apply_delta_kernel` accumulated L
 w[i] = round_bf16(round_bf16(w[i]) + round_bf16(scale * delta[i]));
 ```
 
-For MiniMax-H3 official 8-step Turbo LoRA (`minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`, `rank=128`, `alpha=8.0`, `strength=0.75`):
+For MiniMax-H3 official 8-step Turbo LoRA (`minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`, `QKV: rank=384, alpha=24.0`; `OutProj/FC1/FC2: rank=128, alpha=8.0`; `strength=0.75`):
 
-- Effective scale is `scale = 0.75 * (8.0 / 128) = 0.046875`.
+- All four linear projections share `alpha / rank = 1/16`, giving effective scale `scale = 0.75 * (1 / 16) = 0.046875`.
 - Typical elementwise LoRA update magnitude is `|scale * (B @ A)| ~ 2.6e-5`.
 - Typical INT8-dequantized base weight magnitude is `|W| ~ 7.2e-2`, where one BF16 ULP is `~4.9e-4` (half-ULP `~2.4e-4`).
 - Because `|scale * delta| << 0.5 * ULP_bf16(W)`, **~95%–98.8% of Turbo LoRA updates rounded deterministically to exact `0.0`** before `linear::quantize_weight(Format::int8, ...)` even ran (even though `quantize_weight` already uses deterministic unbiased stochastic rounding for INT8!).
@@ -69,7 +69,9 @@ Fixed settings: unfused INT8 ConvRot base checkpoint + official Turbo 8-step LoR
 
 #### Video (73-frame FFmpeg PSNR) & Audio (PCM f32) Parity Matrix
 
-| Comparison | Video PSNR (avg dB) | Audio RMS (ref, cand) | Audio RMSE | Audio Corr | Audio Bit-Exact |
+> Note: `Audio Cos` below is uncentered waveform cosine similarity (`dot(x, y) / (||x|| * ||y||)`).
+
+| Comparison | Video PSNR (avg dB) | Audio RMS (ref, cand) | Audio RMSE | Audio Cos | Audio Bit-Exact |
 |---|---:|---|---:|---:|---|
 | **`S_fp32` (Single) vs `D_fp32` (SP2)** | **`inf`** | `(0.0135, 0.0135)` | **`0.00000`** | **`1.0000`** | **`True`** |
 | `Branch` vs `S_off` (Legacy Fold) | `14.31` | `(0.0136, 0.0131)` | `0.01610` | `0.2744` | `False` |
@@ -91,8 +93,8 @@ Single-GPU `tela render` (`512×512`, 17f, 1 step, `--audio none`, folds all 200
 | `OFF_2` | `0` | **`21.82`** | `1.03` | `1.52` | `1.24` | `2040 MHz` | `False / False` |
 | `ON_2` | `1` | `120.98`* | `1.21` | `1.54` | `1.27` | `2040 MHz` | `False / False` |
 
-- Under warm OS page cache (`ON_1 = 21.93s` vs `OFF_2 = 21.82s`; `S_fp32 = 17.39s` vs `S_off = 17.67s`), FP32 FMA folding adds **zero measurable compute overhead** compared to legacy triple-`round_bf16`.
-- Occasional large Windows WDDM startup/VAE outliers (`ON_2` `ready in 115.4s`, `B_fp32` warm `vae=21.02s`) occur independently of the accumulation formula and are attributable to Windows standby-cache / pinned-memory management during rapid back-to-back 18 GiB model reloads.
+- In the normal-sample runs (`ON_1 = 21.93s` vs `OFF_2 = 21.82s`; `S_fp32 = 17.39s` vs `S_off = 17.67s`), FP32 FMA folding did not show obvious extra compute overhead over legacy BF16 folding.
+- However, two `ON` / two `OFF` samples are insufficient to claim zero overhead across all conditions, and the `ON_2 = 120.98s` (`ready in 115.4s`) outlier does not yet have a conclusively proven root cause (single-GPU 2-rank emulation also observed `cudaHostRegister_fallback` / `weight_spill` on `D_fp32`). Single-run timing anomalies are preserved here for transparency, and physical 2× T4 8-step multi-seed runs serve as the primary screening pass before any default-policy decision.
 
 ---
 
