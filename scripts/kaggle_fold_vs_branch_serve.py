@@ -72,6 +72,25 @@ PROMPT = (
 )
 
 
+def cleanup_stale_spills():
+    """Remove leftover >100 MiB weight-spill files in CACHE_DIR while preserving small prompt caches."""
+    removed = 0
+    freed_mb = 0.0
+    if CACHE_DIR.exists():
+        for p in CACHE_DIR.rglob("*"):
+            try:
+                if p.is_file():
+                    sz = p.stat().st_size
+                    if sz > 100 * 1024 * 1024:
+                        p.unlink()
+                        removed += 1
+                        freed_mb += sz / (1024 * 1024)
+            except OSError:
+                pass
+    if removed:
+        print(f"[CACHE ] Swept {removed} stale spill file(s) ({freed_mb / 1024:.2f} GiB freed)", flush=True)
+
+
 def ensure_dirs():
     for d in (WORK, LOGS, OUT_MP4_DIR, FRAMES_DIR, CACHE_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -598,6 +617,7 @@ def run_serve_group(
     csv_file=None,
 ):
     tag = f"{group_id}{'_prof' if profile else ''}"
+    cleanup_stale_spills()
     fp32_flag = "1" if lora_apply == "fold" else "0"
     print(f"\n================ {tag}: mode={mode} lora={lora_apply} fp32={fp32_flag} prof={int(profile)} ================", flush=True)
     port = find_free_port()
@@ -693,7 +713,7 @@ def run_serve_group(
         for ph_name, seed in phases:
             if ph_name == "after_free":
                 t_f0 = time.time()
-                code, fb = http_json("POST", f"{base_url}/free", timeout=30.0)
+                code, fb = http_json("POST", f"{base_url}/free", timeout=300.0)
                 if code != 200:
                     raise RuntimeError(f"POST /free failed: HTTP {code} {fb}")
                 free_s = round(time.time() - t_f0, 2)
@@ -796,6 +816,7 @@ def run_serve_group(
                 proc.wait(timeout=5)
         logbuf.join(timeout=5.0)
         shutil.rmtree(work_dir, ignore_errors=True)
+        cleanup_stale_spills()
     return res
 
 
@@ -881,6 +902,7 @@ def streams_equal(a,b):
 def main():
     t_all = time.time()
     ensure_dirs()
+    cleanup_stale_spills()
     head_sha, patch_sha = stage0_build()
     lora_name = stage1_models()
     stage2_warmup(lora_name)
