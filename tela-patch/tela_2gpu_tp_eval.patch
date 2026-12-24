@@ -1,5 +1,5 @@
 diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
-index 07b0ca3..cf3a02d 100644
+index 07b0ca3..67d3351 100644
 --- a/native/CMakeLists.txt
 +++ b/native/CMakeLists.txt
 @@ -187,6 +187,7 @@ add_library(tela_core STATIC
@@ -15,22 +15,23 @@ index 07b0ca3..cf3a02d 100644
  
  add_executable(tela-validate apps/validate/main.cpp)
 +add_executable(p2p-bench apps/bench/p2p_bench.cu)
-+target_link_libraries(p2p-bench PRIVATE tela_kernels)
++target_link_libraries(p2p-bench PRIVATE tela_kernels tela_lora)
 +tela_apply_warnings(p2p-bench)
  set(_tela_apps tela-cli tela-validate)
  
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..803cd26
+index 0000000..604bd8d
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
-@@ -0,0 +1,1724 @@
+@@ -0,0 +1,2008 @@
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
 +#include "kernels/common/launch.cuh"
 +#include "kernels/common/peer_comm.h"
 +#include "kernels/linear/linear.h"
++#include "lora/lora.h"
 +
 +#include <cuda_bf16.h>
 +#include <cuda_runtime.h>
@@ -44,6 +45,7 @@ index 0000000..803cd26
 +#include <cstring>
 +#include <exception>
 +#include <limits>
++#include <random>
 +#include <string>
 +#include <thread>
 +#include <vector>
@@ -1580,6 +1582,282 @@ index 0000000..803cd26
 +  return all_ok;
 +}
 +
++bool run_fold_fp32_test(int dev) {
++  tela::gpu::DeviceGuard dg(dev);
++  auto stream = tela::gpu::Stream::create(true);
++  auto round_bf16_host = [](float x) -> float {
++    return __bfloat162float(__float2bfloat16_rn(x));
++  };
++
++  bool all_ok = true;
++  std::mt19937 rng(20260501u);
++  std::uniform_real_distribution<float> u_neg1_1(-1.0f, 1.0f);
++
++  // 1. Low-alpha Turbo-like LoRA (rank=128, alpha=8, strength=0.75 -> scale=0.046875)
++  //    on dequantized INT8 base weights: pre-quant FP32 accuracy + post-quant stochastic projection gain.
++  {
++    constexpr int rows = 256, cols = 512, R = 128;
++    const float alpha_scale = 8.0f / float(R);
++    const float strength = 0.75f;
++    const float scale = strength * alpha_scale;
++    const std::size_t n = std::size_t(rows) * cols;
++
++    std::vector<float> h_init(n);
++    for (float& v : h_init) {
++      const float r = u_neg1_1(rng);
++      v = (r >= 0.f ? 0.072f : -0.072f) + 0.03f * r;
++    }
++
++    // Quantize & dequantize through real Tela INT8 weight kernels to obtain authentic base W.
++    float *d_w_src = nullptr, *d_w_base = nullptr, *d_w_legacy = nullptr, *d_w_fp32 = nullptr, *d_w_post = nullptr;
++    std::int8_t* d_q_codes = nullptr;
++    float* d_q_scale = nullptr;
++    CUDA_CHECK(cudaMalloc(&d_w_src, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_w_base, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_w_legacy, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_w_fp32, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_w_post, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_q_codes, n * sizeof(std::int8_t)));
++    CUDA_CHECK(cudaMalloc(&d_q_scale, std::size_t(rows) * sizeof(float)));
++    CUDA_CHECK(cudaMemcpyAsync(d_w_src, h_init.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
++
++    tela::linear::Weight qw{};
++    qw.codes = d_q_codes;
++    qw.scale = d_q_scale;
++    qw.rows = rows;
++    qw.cols = cols;
++    tela::linear::quantize_weight(tela::linear::Format::int8, d_w_src, std::nullopt, qw, stream.get());
++    tela::linear::dequantize_weight(tela::linear::Format::int8, qw, d_w_base, stream.get());
++
++    std::vector<float> h_base(n);
++    CUDA_CHECK(cudaMemcpyAsync(h_base.data(), d_w_base, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++
++    // Construct BF16 A (R x cols) and B (rows x R) with rms(scale * B@A) ~ 3e-5 (below BF16 half-ULP ~ 2.4e-4).
++    std::vector<__nv_bfloat16> h_a(std::size_t(R) * cols), h_b(std::size_t(rows) * R);
++    for (auto& v : h_a) v = __float2bfloat16_rn(0.0045f * u_neg1_1(rng));
++    for (auto& v : h_b) v = __float2bfloat16_rn(0.0045f * u_neg1_1(rng));
++
++    __nv_bfloat16 *d_a = nullptr, *d_b = nullptr;
++    CUDA_CHECK(cudaMalloc(&d_a, h_a.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_b, h_b.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMemcpyAsync(d_a, h_a.data(), h_a.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_b, h_b.data(), h_b.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++
++    std::vector<tela::lora::Factors> fac{
++        tela::lora::Factors::make_lora(d_a, d_b, R, rows, scale, alpha_scale, strength, 0)};
++
++    CUDA_CHECK(cudaMemcpyAsync(d_w_legacy, d_w_base, n * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_w_fp32, d_w_base, n * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
++    tela::lora::fold(d_w_legacy, rows, cols, fac, stream.get());
++    tela::lora::fold_int8_fp32(d_w_fp32, rows, cols, fac, stream.get());
++
++    std::vector<float> h_legacy(n), h_fp32(n);
++    CUDA_CHECK(cudaMemcpyAsync(h_legacy.data(), d_w_legacy, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(h_fp32.data(), d_w_fp32, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
++
++    // Host reference for delta = BF16(B @ A), legacy BF16 fold, and FP32 FMA fold.
++    std::vector<double> d_true(n, 0.0);
++    std::size_t legacy_changed = 0, fp32_changed = 0, legacy_bit_mismatch = 0;
++    double max_fp32_abs = 0.0, dd = 0.0, ud_leg_pre = 0.0, ud_fp32_pre = 0.0;
++    for (int r = 0; r < rows; ++r) {
++      for (int c = 0; c < cols; ++c) {
++        double acc = 0.0;
++        for (int k = 0; k < R; ++k) {
++          acc += double(__bfloat162float(h_b[std::size_t(r) * R + k])) *
++                 double(__bfloat162float(h_a[std::size_t(k) * cols + c]));
++        }
++        const float d_bf16 = round_bf16_host(float(acc));
++        const std::size_t idx = std::size_t(r) * cols + c;
++        const float w = h_base[idx];
++        const float exp_leg = round_bf16_host(round_bf16_host(w) + round_bf16_host(scale * d_bf16));
++        const float exp_fp32 = std::fmaf(scale, d_bf16, w);
++        const double sd = double(scale) * double(d_bf16);
++        d_true[idx] = sd;
++        dd += sd * sd;
++        ud_leg_pre += (double(h_legacy[idx]) - double(w)) * sd;
++        ud_fp32_pre += (double(h_fp32[idx]) - double(w)) * sd;
++        if (h_legacy[idx] != round_bf16_host(w)) ++legacy_changed;
++        if (h_fp32[idx] != w) ++fp32_changed;
++        if (std::memcmp(&h_legacy[idx], &exp_leg, sizeof(float)) != 0) ++legacy_bit_mismatch;
++        max_fp32_abs = std::max(max_fp32_abs, std::fabs(double(h_fp32[idx]) - double(exp_fp32)));
++      }
++    }
++    const double leg_chg_pct = 100.0 * double(legacy_changed) / double(n);
++    const double fp32_chg_pct = 100.0 * double(fp32_changed) / double(n);
++    const double leg_gain_pre = ud_leg_pre / dd;
++    const double fp32_gain_pre = ud_fp32_pre / dd;
++
++    // Post-requantization unbiased projection gain averaged across 8 deterministic layer-key seeds.
++    const char* keys[8] = {
++        "blocks.0.attn.qkv_proj",  "blocks.0.attn.out_proj",  "blocks.0.mlp.fc1",  "blocks.0.mlp.fc2",
++        "blocks.15.attn.qkv_proj", "blocks.15.attn.out_proj", "blocks.35.mlp.fc1", "blocks.35.mlp.fc2",
++    };
++    double leg_gain_post_sum = 0.0, fp32_gain_post_sum = 0.0;
++    std::vector<float> h_post(n);
++    for (int s = 0; s < 8; ++s) {
++      const std::uint64_t seed = tela::lora::seed_of(keys[s]);
++      tela::linear::quantize_weight(tela::linear::Format::int8, d_w_legacy, seed, qw, stream.get());
++      tela::linear::dequantize_weight(tela::linear::Format::int8, qw, d_w_post, stream.get());
++      CUDA_CHECK(cudaMemcpyAsync(h_post.data(), d_w_post, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++      CUDA_CHECK(cudaStreamSynchronize(stream.get()));
++      double ud = 0.0;
++      for (std::size_t i = 0; i < n; ++i) ud += (double(h_post[i]) - double(h_base[i])) * d_true[i];
++      leg_gain_post_sum += ud / dd;
++
++      tela::linear::quantize_weight(tela::linear::Format::int8, d_w_fp32, seed, qw, stream.get());
++      tela::linear::dequantize_weight(tela::linear::Format::int8, qw, d_w_post, stream.get());
++      CUDA_CHECK(cudaMemcpyAsync(h_post.data(), d_w_post, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++      CUDA_CHECK(cudaStreamSynchronize(stream.get()));
++      ud = 0.0;
++      for (std::size_t i = 0; i < n; ++i) ud += (double(h_post[i]) - double(h_base[i])) * d_true[i];
++      fp32_gain_post_sum += ud / dd;
++    }
++    const double leg_gain_post = leg_gain_post_sum / 8.0;
++    const double fp32_gain_post = fp32_gain_post_sum / 8.0;
++
++    const bool ok1 = (legacy_bit_mismatch == 0) && (max_fp32_abs < 1e-6) &&
++                     (leg_chg_pct < 15.0) && (fp32_chg_pct > 95.0) &&
++                     (leg_gain_pre < 0.35) && (fp32_gain_pre > 0.99 && fp32_gain_pre < 1.01) &&
++                     (leg_gain_post < 0.35) && (fp32_gain_post > 0.85 && fp32_gain_post < 1.15);
++    std::printf(
++        "[fold_fp32:low_alpha_int8] legacy(chg=%.2f%% pre_gain=%.4f post_gain=%.4f bit_err=%zu) "
++        "fp32(chg=%.2f%% pre_gain=%.4f post_gain=%.4f max_abs=%.2e) | %s\n",
++        leg_chg_pct, leg_gain_pre, leg_gain_post, legacy_bit_mismatch,
++        fp32_chg_pct, fp32_gain_pre, fp32_gain_post, max_fp32_abs, ok1 ? "PASS" : "FAIL");
++    all_ok &= ok1;
++
++    cudaFree(d_w_src); cudaFree(d_w_base); cudaFree(d_w_legacy); cudaFree(d_w_fp32); cudaFree(d_w_post);
++    cudaFree(d_q_codes); cudaFree(d_q_scale); cudaFree(d_a); cudaFree(d_b);
++  }
++
++  // 2. Unaligned odd row_offset & non-vec4 tail isolation.
++  {
++    constexpr int rows = 63, cols = 131, row_off = 5, slice = 19, R = 8;
++    const std::size_t n = std::size_t(rows) * cols;
++    const float scale = 0.0625f;
++    std::vector<float> h_w0(n);
++    for (float& v : h_w0) v = 0.1f * u_neg1_1(rng);
++    std::vector<__nv_bfloat16> h_a(std::size_t(R) * cols), h_b(std::size_t(slice) * R);
++    for (auto& v : h_a) v = __float2bfloat16_rn(0.01f * u_neg1_1(rng));
++    for (auto& v : h_b) v = __float2bfloat16_rn(0.01f * u_neg1_1(rng));
++
++    float* d_w = nullptr;
++    __nv_bfloat16 *d_a = nullptr, *d_b = nullptr;
++    CUDA_CHECK(cudaMalloc(&d_w, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_a, h_a.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_b, h_b.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMemcpyAsync(d_w, h_w0.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_a, h_a.data(), h_a.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_b, h_b.data(), h_b.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++
++    std::vector<tela::lora::Factors> fac{
++        tela::lora::Factors::make_lora(d_a, d_b, R, slice, scale, 0.125f, 0.5f, row_off)};
++    tela::lora::fold_int8_fp32(d_w, rows, cols, fac, stream.get());
++
++    std::vector<float> h_got(n);
++    CUDA_CHECK(cudaMemcpyAsync(h_got.data(), d_w, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
++
++    std::size_t untouched_err = 0;
++    double slice_max_abs = 0.0;
++    for (int r = 0; r < rows; ++r) {
++      for (int c = 0; c < cols; ++c) {
++        const std::size_t idx = std::size_t(r) * cols + c;
++        if (r < row_off || r >= row_off + slice) {
++          if (std::memcmp(&h_got[idx], &h_w0[idx], sizeof(float)) != 0) ++untouched_err;
++        } else {
++          double acc = 0.0;
++          for (int k = 0; k < R; ++k) {
++            acc += double(__bfloat162float(h_b[std::size_t(r - row_off) * R + k])) *
++                   double(__bfloat162float(h_a[std::size_t(k) * cols + c]));
++          }
++          const float exp_v = std::fmaf(scale, round_bf16_host(float(acc)), h_w0[idx]);
++          slice_max_abs = std::max(slice_max_abs, std::fabs(double(h_got[idx]) - double(exp_v)));
++        }
++      }
++    }
++    const bool ok2 = (untouched_err == 0 && slice_max_abs < 1e-6);
++    std::printf("[fold_fp32:row_offset_odd] rows=%d cols=%d slice=[%d,%d) untouched_err=%zu slice_max_abs=%.2e | %s\n",
++                rows, cols, row_off, row_off + slice, untouched_err, slice_max_abs, ok2 ? "PASS" : "FAIL");
++    all_ok &= ok2;
++    cudaFree(d_w); cudaFree(d_a); cudaFree(d_b);
++  }
++
++  // 3. DoRA and mixed (LoRA + LoHa) must fall back bit-for-bit to legacy lora::fold.
++  {
++    constexpr int rows = 64, cols = 96, R = 8, R2 = 4;
++    const std::size_t n = std::size_t(rows) * cols;
++    std::vector<float> h_w0(n);
++    for (float& v : h_w0) v = 0.25f * u_neg1_1(rng);
++    std::vector<__nv_bfloat16> h_a(std::size_t(R) * cols), h_b(std::size_t(rows) * R);
++    std::vector<__nv_bfloat16> h_w1a(std::size_t(rows) * R2), h_w1b(std::size_t(R2) * cols);
++    std::vector<__nv_bfloat16> h_w2a(std::size_t(rows) * R2), h_w2b(std::size_t(R2) * cols);
++    std::vector<float> h_dora(rows);
++    for (auto& v : h_a) v = __float2bfloat16_rn(0.05f * u_neg1_1(rng));
++    for (auto& v : h_b) v = __float2bfloat16_rn(0.05f * u_neg1_1(rng));
++    for (auto& v : h_w1a) v = __float2bfloat16_rn(0.08f * u_neg1_1(rng));
++    for (auto& v : h_w1b) v = __float2bfloat16_rn(0.08f * u_neg1_1(rng));
++    for (auto& v : h_w2a) v = __float2bfloat16_rn(0.08f * u_neg1_1(rng));
++    for (auto& v : h_w2b) v = __float2bfloat16_rn(0.08f * u_neg1_1(rng));
++    for (float& v : h_dora) v = 1.0f + 0.2f * u_neg1_1(rng);
++
++    float *d_w1 = nullptr, *d_w2 = nullptr, *d_dora = nullptr;
++    __nv_bfloat16 *d_a = nullptr, *d_b = nullptr, *d_w1a = nullptr, *d_w1b = nullptr, *d_w2a = nullptr, *d_w2b = nullptr;
++    CUDA_CHECK(cudaMalloc(&d_w1, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_w2, n * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_dora, rows * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&d_a, h_a.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_b, h_b.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_w1a, h_w1a.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_w1b, h_w1b.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_w2a, h_w2a.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMalloc(&d_w2b, h_w2b.size() * sizeof(__nv_bfloat16)));
++    CUDA_CHECK(cudaMemcpyAsync(d_dora, h_dora.data(), rows * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_a, h_a.data(), h_a.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_b, h_b.data(), h_b.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_w1a, h_w1a.data(), h_w1a.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_w1b, h_w1b.data(), h_w1b.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_w2a, h_w2a.data(), h_w2a.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_w2b, h_w2b.data(), h_w2b.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream.get()));
++
++    // 3a. DoRA fallback
++    std::vector<tela::lora::Factors> dora_fac{
++        tela::lora::Factors::make_lora(d_a, d_b, R, rows, 0.5f, 1.0f, 0.5f, 0, d_dora, false)};
++    CUDA_CHECK(cudaMemcpyAsync(d_w1, h_w0.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_w2, h_w0.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
++    tela::lora::fold(d_w1, rows, cols, dora_fac, stream.get());
++    tela::lora::fold_int8_fp32(d_w2, rows, cols, dora_fac, stream.get());
++    std::vector<float> h1(n), h2(n);
++    CUDA_CHECK(cudaMemcpyAsync(h1.data(), d_w1, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(h2.data(), d_w2, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
++    const bool ok_dora = (std::memcmp(h1.data(), h2.data(), n * sizeof(float)) == 0);
++    std::printf("[fold_fp32:dora_fallback] bit_exact=%s | %s\n", ok_dora ? "yes" : "no", ok_dora ? "PASS" : "FAIL");
++    all_ok &= ok_dora;
++
++    // 3b. Mixed plain LoRA + LoHa fallback
++    std::vector<tela::lora::Factors> mix_fac{
++        tela::lora::Factors::make_lora(d_a, d_b, R, rows, 0.05f, 0.1f, 0.5f, 0),
++        tela::lora::Factors::make_loha(d_w1a, d_w1b, d_w2a, d_w2b, R2, R2, rows, 0.5f, 1.0f, 0.5f, 0),
++    };
++    CUDA_CHECK(cudaMemcpyAsync(d_w1, h_w0.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(d_w2, h_w0.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
++    tela::lora::fold(d_w1, rows, cols, mix_fac, stream.get());
++    tela::lora::fold_int8_fp32(d_w2, rows, cols, mix_fac, stream.get());
++    CUDA_CHECK(cudaMemcpyAsync(h1.data(), d_w1, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++    CUDA_CHECK(cudaMemcpyAsync(h2.data(), d_w2, n * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
++    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
++    const bool ok_mix = (std::memcmp(h1.data(), h2.data(), n * sizeof(float)) == 0);
++    std::printf("[fold_fp32:mixed_loha_fallback] bit_exact=%s | %s\n", ok_mix ? "yes" : "no", ok_mix ? "PASS" : "FAIL");
++    all_ok &= ok_mix;
++
++    cudaFree(d_w1); cudaFree(d_w2); cudaFree(d_dora);
++    cudaFree(d_a); cudaFree(d_b); cudaFree(d_w1a); cudaFree(d_w1b); cudaFree(d_w2a); cudaFree(d_w2b);
++  }
++  return all_ok;
++}
++
 +}  // namespace
 +
 +int main(int argc, char** argv) {
@@ -1595,6 +1873,7 @@ index 0000000..803cd26
 +  bool test_fc2_overlap = false;
 +  bool test_int8_swiglu_branch = false;
 +  bool test_sp2_comm = false;
++  bool test_fold_fp32 = false;
 +  int overlap_rows = 0;
 +  std::string transport_str = "all";
 +
@@ -1610,6 +1889,8 @@ index 0000000..803cd26
 +      test_int8_swiglu_branch = true;
 +    } else if (arg == "--test-sp2-comm") {
 +      test_sp2_comm = true;
++    } else if (arg == "--test-fold-fp32") {
++      test_fold_fp32 = true;
 +    } else if (arg == "--overlap-rows") {
 +      if (i + 1 >= argc || !parse_strict_int(argv[++i], overlap_rows) || overlap_rows <= 0) {
 +        std::fprintf(stderr, "Invalid or missing positive integer value for --overlap-rows.\n");
@@ -1662,7 +1943,7 @@ index 0000000..803cd26
 +    } else if (arg == "--help" || arg == "-h") {
 +      std::printf(
 +          "Usage: p2p-bench [--diag|--report] [--markdown] [--test-gate-fuse] [--test-fc2-overlap]\n"
-+          "                 [--test-int8-swiglu-branch] [--test-sp2-comm]\n"
++          "                 [--test-int8-swiglu-branch] [--test-sp2-comm] [--test-fold-fp32]\n"
 +          "                 [--overlap-rows <n>] [--emulate] [--devices <d0,d1>]\n"
 +          "                 [--rows <n>] [--cols <n>] [--iters <n>]\n"
 +          "                 [--transport all|p2p|host_bounce|host_pipeline|host_exchange]\n"
@@ -1722,6 +2003,9 @@ index 0000000..803cd26
 +  if (test_sp2_comm) {
 +    const int d1 = (force_emulate || count < 2) ? dev0 : dev1;
 +    return run_sp2_comm_test(dev0, d1, rows, cols, iters, chunk_bytes, transport_str) ? 0 : 2;
++  }
++  if (test_fold_fp32) {
++    return run_fold_fp32_test(dev0) ? 0 : 2;
 +  }
 +  bool all_ok = true;
 +  if (force_emulate || count < 2) {
@@ -6930,11 +7214,100 @@ index 95192b8..e4da9a5 100644
    const auto tail = std::find_if(factors.rbegin(), factors.rend(), is_active);
    if (tail == factors.rend() || tail->kind != AdapterKind::kron || tail->dora_scale != nullptr ||
        tail->row_offset != 0 || tail->out_rows != out_cols ||
+diff --git a/native/src/lora/fold.cu b/native/src/lora/fold.cu
+index d802ac0..068064c 100644
+--- a/native/src/lora/fold.cu
++++ b/native/src/lora/fold.cu
+@@ -42,7 +42,7 @@ kron_strip_kernel(__nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restri
+ 
+ __global__ void __launch_bounds__(k_threads)
+ apply_delta_kernel(float* __restrict__ w, const __nv_bfloat16* __restrict__ delta, std::size_t n, float scale,
+-                   bool aligned_vec4) {
++                   bool aligned_vec4, bool fp32) {
+   if (aligned_vec4) {
+     const std::size_t idx4 = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+     const std::size_t base = idx4 * 4;
+@@ -51,19 +51,19 @@ apply_delta_kernel(float* __restrict__ w, const __nv_bfloat16* __restrict__ delt
+       const uint2 dv = reinterpret_cast<const uint2*>(delta)[idx4];
+       const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&dv.x));
+       const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&dv.y));
+-      wv.x = round_bf16(round_bf16(wv.x) + round_bf16(scale * f01.x));
+-      wv.y = round_bf16(round_bf16(wv.y) + round_bf16(scale * f01.y));
+-      wv.z = round_bf16(round_bf16(wv.z) + round_bf16(scale * f23.x));
+-      wv.w = round_bf16(round_bf16(wv.w) + round_bf16(scale * f23.y));
++      wv.x = fp32 ? fmaf(scale, f01.x, wv.x) : round_bf16(round_bf16(wv.x) + round_bf16(scale * f01.x));
++      wv.y = fp32 ? fmaf(scale, f01.y, wv.y) : round_bf16(round_bf16(wv.y) + round_bf16(scale * f01.y));
++      wv.z = fp32 ? fmaf(scale, f23.x, wv.z) : round_bf16(round_bf16(wv.z) + round_bf16(scale * f23.x));
++      wv.w = fp32 ? fmaf(scale, f23.y, wv.w) : round_bf16(round_bf16(wv.w) + round_bf16(scale * f23.y));
+       reinterpret_cast<float4*>(w)[idx4] = wv;
+     } else {
+       for (std::size_t i = base; i < n; ++i)
+-        w[i] = round_bf16(round_bf16(w[i]) + round_bf16(scale * __bfloat162float(delta[i])));
++        w[i] = fp32 ? fmaf(scale, __bfloat162float(delta[i]), w[i]) : round_bf16(round_bf16(w[i]) + round_bf16(scale * __bfloat162float(delta[i])));
+     }
+     return;
+   }
+   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+-  if (i < n) w[i] = round_bf16(round_bf16(w[i]) + round_bf16(scale * __bfloat162float(delta[i])));
++  if (i < n) w[i] = fp32 ? fmaf(scale, __bfloat162float(delta[i]), w[i]) : round_bf16(round_bf16(w[i]) + round_bf16(scale * __bfloat162float(delta[i])));
+ }
+ 
+ __global__ void __launch_bounds__(k_threads)
+@@ -176,8 +176,8 @@ const __nv_bfloat16* materialize_strip(const Factors& f, int r0, int m, int eff_
+ 
+ }
+ 
+-void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream, void* scratch,
+-          std::size_t scratch_bytes) {
++static void fold_impl(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream, void* scratch,
++          std::size_t scratch_bytes, bool fp32) {
+   if (factors.empty() || rows <= 0 || cols <= 0) return;
+ 
+   const std::size_t row_bytes = std::size_t(cols) * sizeof(__nv_bfloat16);
+@@ -276,7 +276,7 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
+         const bool vec4 = ((reinterpret_cast<std::uintptr_t>(dst_r) & 15u) == 0) &&
+                           ((reinterpret_cast<std::uintptr_t>(delta) & 7u) == 0);
+         const std::size_t count = vec4 ? div_up(n, std::size_t(4)) : n;
+-        apply_delta_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(dst_r, delta, n, f.scale, vec4);
++        apply_delta_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(dst_r, delta, n, f.scale, vec4, fp32);
+       }
+       CUDA_CHECK(cudaGetLastError());
+     }
+@@ -284,6 +284,19 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
+   if (local_arena.capacity() > 0) gpu::sync_setup(stream);
+ }
+ 
++void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream, void* scratch,
++          std::size_t scratch_bytes) {
++  fold_impl(w, rows, cols, factors, stream, scratch, scratch_bytes, false);
++}
++
++void fold_int8_fp32(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream, void* scratch,
++          std::size_t scratch_bytes) {
++  const bool plain = std::all_of(factors.begin(), factors.end(), [](const Factors& f) {
++    return f.kind == AdapterKind::lora && f.dora_scale == nullptr;
++  });
++  fold_impl(w, rows, cols, factors, stream, scratch, scratch_bytes, plain);
++}
++
+ std::uint32_t seed_of(std::string_view key) {
+   std::uint32_t crc = 0xFFFFFFFFu;
+   for (const char byte : key) {
 diff --git a/native/src/lora/lora.h b/native/src/lora/lora.h
-index 1456dd5..0ddb5a7 100644
+index 1456dd5..84381c4 100644
 --- a/native/src/lora/lora.h
 +++ b/native/src/lora/lora.h
-@@ -263,6 +263,7 @@ struct BranchSlice {
+@@ -236,6 +236,9 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
+ 
+ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
+           void* scratch = nullptr, std::size_t scratch_bytes = 0);
++// Opt-in FP32 accumulation for ordinary LoRA before INT8 requantization.
++void fold_int8_fp32(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
++                    void* scratch = nullptr, std::size_t scratch_bytes = 0);
+ std::uint32_t seed_of(std::string_view key);
+ 
+ inline bool can_branch_down(std::span<const Factors> factors, int full_out_rows = 0) noexcept {
+@@ -263,6 +266,7 @@ struct BranchSlice {
  bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept;
  void branch_slices(const Factors& factor, const __nv_bfloat16* x, int rows, int cols, int width,
                     std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream);
@@ -9807,7 +10180,7 @@ index 0000000..537ba8b
 +
 +}
 diff --git a/native/src/models/h3/dit_weights.cpp b/native/src/models/h3/dit_weights.cpp
-index 2bcf66f..182a6bd 100644
+index 2bcf66f..e5df5e7 100644
 --- a/native/src/models/h3/dit_weights.cpp
 +++ b/native/src/models/h3/dit_weights.cpp
 @@ -1,4 +1,5 @@
@@ -9816,7 +10189,35 @@ index 2bcf66f..182a6bd 100644
  #include "models/h3/dit_weights_internal.h"
  #include "models/h3/dit_sampler_internal.h"
  #include "models/h3/lora_policy.h"
-@@ -68,6 +69,136 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
+@@ -19,6 +20,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstring>
++#include <cstdlib>
+ #include <format>
+ #include <optional>
+ #include <stdexcept>
+@@ -35,6 +37,19 @@ using linear::Format;
+ 
+ constexpr std::int64_t k_adaln_rows = 6 * modalities * hidden;
+ 
++}
++
++// Process-level experiment. Set before loading the model.
++bool use_fp32_fold(Format stored, Format target) {
++  static const bool enabled = [] {
++    const char* v = std::getenv("TELA_H3_INT8_FOLD_FP32");
++    return v && std::strcmp(v, "1") == 0;
++  }();
++  return enabled && stored == Format::int8 && target == Format::int8;
++}
++
++namespace {
++
+ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, linear::Weight& dst) {
+   const std::string rel = strip_diffusion_prefix(linear.key);
+   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
+@@ -68,6 +83,137 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
    if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
  }
  
@@ -9925,7 +10326,8 @@ index 2bcf66f..182a6bd 100644
 +    linear::dequantize_weight(stored, in, l.values, l.stream);
 +    const std::vector<lora::Factors> factors =
 +        lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
-+    lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
++    (use_fp32_fold(stored, target) ? lora::fold_int8_fp32 : lora::fold)(
++        l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
 +    Arena full_tmp;
 +    const std::size_t full_bytes = linear::weight_bytes(target, linear.rows, linear.cols);
 +    full_tmp.resize(full_bytes);
@@ -9953,7 +10355,17 @@ index 2bcf66f..182a6bd 100644
  }
  
  linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
-@@ -532,7 +663,7 @@ std::size_t load_arena_floor_bytes(const Model& model) {
+@@ -104,7 +250,8 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
+   linear::dequantize_weight(stored, in, l.values, l.stream);
+   const std::vector<lora::Factors> factors =
+       lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
+-  lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
++  (use_fp32_fold(stored, target) ? lora::fold_int8_fp32 : lora::fold)(
++        l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
+   const linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
+   linear::quantize_weight(target, l.values, is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt,
+                           out, l.stream);
+@@ -532,7 +679,7 @@ std::size_t load_arena_floor_bytes(const Model& model) {
    const H3Mode floor_mode{.qkv_chunk = linear::is_quantized(model.profile.precision.weights) ? 2048 : 0,
                            .skip_reuse = true, .ring_mode = RingMode::linear_2slot};
    const DitScratchBytes sc = measure_dit_scratch(model, 8192, 256, 0, {}, 8192, floor_mode);
@@ -9962,7 +10374,7 @@ index 2bcf66f..182a6bd 100644
           std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
  }
  
-@@ -684,6 +815,21 @@ void load_output_head(const detail::Load& l, std::string_view prefix, int out_di
+@@ -684,6 +831,21 @@ void load_output_head(const detail::Load& l, std::string_view prefix, int out_di
    bias = static_cast<const float*>(dev_b);
  }
  
@@ -9984,7 +10396,7 @@ index 2bcf66f..182a6bd 100644
  void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weights& w) {
    using bf16 = __nv_bfloat16;
    w.adaln_unpruned = bool(l.unpruned_adaln);
-@@ -754,10 +900,15 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
+@@ -754,10 +916,15 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
    std::size_t refiner_cond_bytes = 0;
    const Format target = model.profile.precision.weights;
  
@@ -10001,12 +10413,26 @@ index 2bcf66f..182a6bd 100644
      if (self_contained) continue;
      const Format stored = detail::check_linear(l, lin);
      const std::size_t vbytes = std::size_t(lin.rows) * lin.cols * sizeof(float);
-@@ -846,12 +997,14 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+@@ -846,12 +1013,28 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
          plan.blk_needs_fold_or_convert
              ? (plan.blk_value_bytes + plan.blk_stage_bytes + plan.blk_factor_bytes + fold_gemm_bytes)
              : 0;
 +    const bool is_sp_mode = (w4a4.tp_world > 1 && w4a4.parallel_mode == ParallelMode::sp);
      const std::string load_label = "load:" + checkpoint.filename().string();
++    if (model.tp_rank == 0 && plan.blk_factor_bytes > 0 && detail::use_fp32_fold(Format::int8, target)) {
++      int fp32_candidates = 0;
++      for (const lora::Linear& lin : blk_gemms) {
++        if (lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0 &&
++            detail::check_linear(l, lin) == Format::int8) {
++          ++fp32_candidates;
++        }
++      }
++      if (fp32_candidates > 0) {
++        log("lora_fold",
++            std::format("h3_int8_fp32=ON (TELA_H3_INT8_FOLD_FP32=1; {} INT8 block matrices eligible for FP32 LoRA accumulation)",
++                        fp32_candidates));
++      }
++    }
      resident = detail::load_dit_blocks(
          model, l, scratch, plan.effective_budget_bytes, fold_scratch,
          [&](int i, int j) {
@@ -10017,7 +10443,7 @@ index 2bcf66f..182a6bd 100644
          },
          [&](int) {
            if (plan.blk_needs_fold_or_convert) {
-@@ -864,7 +1017,9 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+@@ -864,7 +1047,9 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
              }
            }
          },
@@ -10028,7 +10454,7 @@ index 2bcf66f..182a6bd 100644
          [&](int i) {
            w.blocks[i].format = target;
            if (w4a4.on_calibrate) {
-@@ -929,10 +1084,19 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -929,10 +1114,19 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    model.stream_pieces = {};
    model.heap.reset();
    model.refiner_pinned.reset();
@@ -10048,7 +10474,7 @@ index 2bcf66f..182a6bd 100644
    const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
    const PddConfig pdd = detail::detect_pdd_config(file, l);
    const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
-@@ -941,7 +1105,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -941,7 +1135,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
  
    Heap scratch;
    void* ref_out_stage = nullptr;
@@ -10057,7 +10483,7 @@ index 2bcf66f..182a6bd 100644
      l.values = static_cast<float*>(scratch.alloc(plan.ref_value_bytes));
      l.stage = scratch.alloc(plan.ref_stage_bytes);
      if (plan.ref_factor_bytes > 0) {
-@@ -952,46 +1116,50 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -952,46 +1146,50 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
      if (plan.offload_refiner && plan.ref_out_bytes > 0) ref_out_stage = scratch.alloc(plan.ref_out_bytes);
    }
  
@@ -10146,7 +10572,7 @@ index 2bcf66f..182a6bd 100644
    }
  
    if (scratch.used() > 0) {
-@@ -1016,6 +1184,62 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -1016,6 +1214,62 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    }
    uploader.drain();
    gpu::sync_setup(stream);
@@ -11972,3 +12398,182 @@ index cb297d7..ff19124 100644
    }
    if (rows.reuse == attn::Reuse::load)
      attn::compact_query_permutation(key_permutation, order, layout.rows, sparse, heads, rows.active_rows,
+diff --git a/native/tests/l0/lora_fold_universal.cu b/native/tests/l0/lora_fold_universal.cu
+index 946b3ca..686b2fc 100644
+--- a/native/tests/l0/lora_fold_universal.cu
++++ b/native/tests/l0/lora_fold_universal.cu
+@@ -38,6 +38,18 @@ std::vector<float> run_fold_gpu(const lora::Stack& stack, std::string_view key,
+   return test_gpu::download_vec<float>(dw.ptr, init_w.size(), stream);
+ }
+ 
++std::vector<float> run_fold_int8_fp32_gpu(const lora::Stack& stack, std::string_view key, int rows, int cols,
++                                          std::span<const float> init_w, cudaStream_t stream,
++                                          std::size_t scratch_cap = std::size_t(4) << 20) {
++  DeviceBuf<float> dw(std::vector<float>(init_w.begin(), init_w.end()));
++  const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, key);
++  DeviceBuf<std::uint8_t> fmem(std::max<std::size_t>(fbytes, 256));
++  const auto factors = lora::read_factors(stack, lora::Apply::fold, key, fmem.ptr, stream);
++  DeviceBuf<std::uint8_t> ws(scratch_cap);
++  lora::fold_int8_fp32(dw.ptr, rows, cols, factors, stream, ws.ptr, ws.bytes());
++  return test_gpu::download_vec<float>(dw.ptr, init_w.size(), stream);
++}
++
+ void check_fold_parity(std::span<const float> got, std::span<const double> want, const std::string& label,
+                        double min_psnr = 60.0, double max_rel = 5e-3) {
+   for (float v : got) require(std::isfinite(v), label + ": non-finite output");
+@@ -419,6 +431,145 @@ void test_dora_and_diff_and_h3_shapes(const fs::path& dir, cudaStream_t stream,
+   }
+ }
+ 
++void test_fold_int8_fp32(const fs::path& dir, cudaStream_t stream, int& cases) {
++  Rng rng(4004);
++
++  // 1. Low-alpha Turbo-like LoRA (rank=128, alpha=8, strength=0.75 -> scale=0.046875):
++  //    delta magnitude (~3e-5) is well below BF16 half-ULP (~2.4e-4) of |W| ~ 0.08.
++  {
++    constexpr int rows = 128, cols = 256, R = 128;
++    const std::vector<lora::Linear> lins{{"blocks.0.attn.out_proj", rows, cols}};
++    std::vector<float> w0(std::size_t(rows) * cols);
++    for (float& v : w0) {
++      const float r = lora_oracle::rand_f32(rng, 1, 0.05f)[0];
++      v = (r >= 0.f ? 0.06f : -0.06f) + r;
++    }
++    const auto a = lora_oracle::rand_f32(rng, std::size_t(R) * cols, 0.004f);
++    const auto b = lora_oracle::rand_f32(rng, std::size_t(rows) * R, 0.004f);
++    StBuilder st;
++    st.add_bf16("blocks.0.attn.out_proj.lora_A.weight", {R, cols}, a);
++    st.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {rows, R}, b);
++    st.add_scalar<float>("blocks.0.attn.out_proj.alpha", Dtype::f32, 8.0f);
++    const fs::path p = dir / "fold_int8_fp32_low_alpha.safetensors";
++    st.write(p);
++
++    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.75f}}, lins);
++    const auto got_legacy = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
++    const auto got_fp32 = run_fold_int8_fp32_gpu(stack, lins[0].key, rows, cols, w0, stream);
++
++    const double scale = 0.75 * (8.0 / double(R));
++    const auto delta = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(b)), rows, R,
++                                           lora_oracle::bf16_to_f64(lora_oracle::to_bf16(a)), cols);
++    std::vector<double> want_fp32(w0.size());
++    std::size_t legacy_changed = 0, fp32_changed = 0;
++    for (std::size_t i = 0; i < w0.size(); ++i) {
++      const float d_bf16 = lora_oracle::round_bf16(float(delta[i]));
++      want_fp32[i] = double(std::fmaf(float(scale), d_bf16, w0[i]));
++      if (got_legacy[i] != lora_oracle::round_bf16(w0[i])) ++legacy_changed;
++      if (got_fp32[i] != w0[i]) ++fp32_changed;
++    }
++    const double legacy_pct = double(legacy_changed) / double(w0.size());
++    const double fp32_pct = double(fp32_changed) / double(w0.size());
++    require(legacy_pct < 0.15, "expected legacy BF16 fold to drop >85% low-alpha updates, got changed_pct=" +
++                                   std::to_string(legacy_pct));
++    require(fp32_pct > 0.90, "expected fold_int8_fp32 to preserve >90% low-alpha updates, got changed_pct=" +
++                                 std::to_string(fp32_pct));
++    check_fold_parity(got_fp32, want_fp32, "fold_int8_fp32_low_alpha", 95.0, 1e-4);
++    ++cases;
++  }
++
++  // 2. Unaligned / non-vec4 row_offset slice isolation under fold_int8_fp32.
++  {
++    constexpr int rows = 48, cols = 77, row_off = 5, slice = 19, R = 8;
++    const std::vector<lora::Linear> lins{{"blocks.0.attn.qkv_proj", rows, cols}};
++    const lora::KeyPolicy pol{
++        .alias = [](const void*, std::string_view k) -> std::optional<lora::Alias> {
++          if (k == "mid") return lora::Alias{"blocks.0.attn.qkv_proj", row_off, false};
++          return std::nullopt;
++        }};
++    const auto w0 = lora_oracle::rand_f32(rng, std::size_t(rows) * cols, 0.2f);
++    const auto a = lora_oracle::rand_f32(rng, std::size_t(R) * cols, 0.01f);
++    const auto b = lora_oracle::rand_f32(rng, std::size_t(slice) * R, 0.01f);
++    StBuilder st;
++    st.add_bf16("mid.lora_A.weight", {R, cols}, a);
++    st.add_bf16("mid.lora_B.weight", {slice, R}, b);
++    st.add_scalar<float>("mid.alpha", Dtype::f32, 1.0f);
++    const fs::path p = dir / "fold_int8_fp32_row_offset.safetensors";
++    st.write(p);
++
++    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.5f}}, lins, pol);
++    const auto got = run_fold_int8_fp32_gpu(stack, lins[0].key, rows, cols, w0, stream);
++    const double scale = 0.5 * (1.0 / double(R));
++    const auto delta = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(b)), slice, R,
++                                           lora_oracle::bf16_to_f64(lora_oracle::to_bf16(a)), cols);
++    auto want = lora_oracle::f32_to_f64(w0);
++    for (int r = 0; r < slice; ++r)
++      for (int c = 0; c < cols; ++c) {
++        const std::size_t wi = std::size_t(row_off + r) * cols + c;
++        const float d_bf16 = lora_oracle::round_bf16(float(delta[std::size_t(r) * cols + c]));
++        want[wi] = double(std::fmaf(float(scale), d_bf16, w0[wi]));
++      }
++    for (int r = 0; r < rows; ++r) {
++      if (r >= row_off && r < row_off + slice) continue;
++      for (int c = 0; c < cols; ++c)
++        require(got[std::size_t(r) * cols + c] == w0[std::size_t(r) * cols + c],
++                "fold_int8_fp32 modified untouched row");
++    }
++    check_fold_parity(got, want, "fold_int8_fp32_row_offset", 95.0, 1e-4);
++    ++cases;
++  }
++
++  // 3. DoRA factor must fall back bit-for-bit to legacy lora::fold.
++  {
++    constexpr int rows = 64, cols = 96, R = 8;
++    const std::vector<lora::Linear> lins{{"blocks.0.attn.out_proj", rows, cols}};
++    const auto w0 = lora_oracle::rand_f32(rng, std::size_t(rows) * cols, 0.3f);
++    const auto a = lora_oracle::rand_f32(rng, std::size_t(R) * cols, 0.1f);
++    const auto b = lora_oracle::rand_f32(rng, std::size_t(rows) * R, 0.1f);
++    const auto ds = lora_oracle::rand_pos_f32(rng, rows, 0.8f, 1.2f);
++    StBuilder st;
++    st.add_bf16("blocks.0.attn.out_proj.lora_A.weight", {R, cols}, a);
++    st.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {rows, R}, b);
++    st.add_f32("blocks.0.attn.out_proj.dora_scale", {rows}, ds);
++    const fs::path p = dir / "fold_int8_fp32_dora_fallback.safetensors";
++    st.write(p);
++    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.7f}}, lins);
++    const auto got_legacy = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
++    const auto got_fp32 = run_fold_int8_fp32_gpu(stack, lins[0].key, rows, cols, w0, stream);
++    require(got_fp32 == got_legacy, "fold_int8_fp32 must fall back bit-exact to legacy for DoRA");
++    ++cases;
++  }
++
++  // 4. Mixed plain LoRA + LoHa stack must fall back bit-for-bit to legacy lora::fold.
++  {
++    constexpr int rows = 64, cols = 48, R = 6, ra = 4, rb = 4;
++    const std::vector<lora::Linear> lins{{"blocks.0.attn.out_proj", rows, cols}};
++    const auto w0 = lora_oracle::rand_f32(rng, std::size_t(rows) * cols, 0.3f);
++    const auto a = lora_oracle::rand_f32(rng, std::size_t(R) * cols, 0.05f);
++    const auto b = lora_oracle::rand_f32(rng, std::size_t(rows) * R, 0.05f);
++    const auto w1a = lora_oracle::rand_f32(rng, std::size_t(rows) * rb, 0.1f);
++    const auto w1b = lora_oracle::rand_f32(rng, std::size_t(rb) * cols, 0.1f);
++    const auto w2a = lora_oracle::rand_f32(rng, std::size_t(rows) * ra, 0.1f);
++    const auto w2b = lora_oracle::rand_f32(rng, std::size_t(ra) * cols, 0.1f);
++    StBuilder st1, st2;
++    st1.add_bf16("blocks.0.attn.out_proj.lora_A.weight", {R, cols}, a);
++    st1.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {rows, R}, b);
++    st2.add_bf16("lycoris_blocks_0_attn_out_proj.hada_w1_a", {rows, rb}, w1a);
++    st2.add_bf16("lycoris_blocks_0_attn_out_proj.hada_w1_b", {rb, cols}, w1b);
++    st2.add_bf16("lycoris_blocks_0_attn_out_proj.hada_w2_a", {rows, ra}, w2a);
++    st2.add_bf16("lycoris_blocks_0_attn_out_proj.hada_w2_b", {ra, cols}, w2b);
++    const fs::path p1 = dir / "fold_int8_fp32_mix_lora.safetensors";
++    const fs::path p2 = dir / "fold_int8_fp32_mix_loha.safetensors";
++    st1.write(p1);
++    st2.write(p2);
++    const lora::Stack stack = lora::open(std::array<lora::File, 2>{lora::File{p1, 0.5f}, lora::File{p2, 0.5f}}, lins);
++    const auto got_legacy = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
++    const auto got_fp32 = run_fold_int8_fp32_gpu(stack, lins[0].key, rows, cols, w0, stream);
++    require(got_fp32 == got_legacy, "fold_int8_fp32 must fall back bit-exact to legacy for mixed LoRA+LoHa");
++    ++cases;
++  }
++}
++
+ }
+ 
+ int main() {
+@@ -430,7 +581,8 @@ int main() {
+     test_gpu::VramScope vram;
+     test_lokr_and_loha_fold(scratch.dir, stream.get(), cases);
+     test_dora_and_diff_and_h3_shapes(scratch.dir, stream.get(), cases);
+-    require(cases == 24, "expected 24 GPU fold cases, ran " + std::to_string(cases));
++    test_fold_int8_fp32(scratch.dir, stream.get(), cases);
++    require(cases == 28, "expected 28 GPU fold cases, ran " + std::to_string(cases));
+     vram.check_clean("lora_fold_universal");
+   });
+ }
