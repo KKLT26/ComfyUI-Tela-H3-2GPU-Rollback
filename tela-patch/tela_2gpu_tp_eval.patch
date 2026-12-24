@@ -22,7 +22,7 @@ index 07b0ca3..cf3a02d 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..cd51697
+index 0000000..bb3509c
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
 @@ -0,0 +1,1263 @@
@@ -501,7 +501,7 @@ index 0000000..cd51697
 +  };
 +
 +  std::printf("======================================================================\n");
-+  std::printf("                 Tela Dual GPU Diagnostics (v0.3.0-beta.1)\n");
++  std::printf("                 Tela Dual GPU Diagnostics (v0.4.0-beta.1)\n");
 +  std::printf("======================================================================\n");
 +  std::printf("  OS / Driver     : %s | NVIDIA %s (%s)\n", detect_os_label().c_str(), nvml.driver_version().c_str(),
 +              p0.tccDriver ? "TCC" : "WDDM/Standard");

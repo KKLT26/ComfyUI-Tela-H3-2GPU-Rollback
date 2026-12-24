@@ -121,18 +121,37 @@ Following independent code audit and stress review, three hardening fixes were l
 
 ---
 
-## 5. Caveats & Physical Dual-GPU Validation Matrix
+## 5. Physical Dual Tesla T4 Evaluation of M2.3-B (`bab71d7`)
 
-- **Single-GPU Emulation Only (So Far)**: All H3 numbers in Section 3 were measured on a single RTX 2080 Ti using `--tp-emulate 2` (where both ranks share one GPU's SMs and one PCIe Gen3 x16 link). True physical dual-GPU speedup (e.g., Kaggle `2× Tesla T4` or Windows dual-GPU) must be measured directly before flipping `TELA_TP_FC2_OVERLAP` from `off` to `auto`.
-- **Recommended Kaggle `2× Tesla T4` Matrix** (`1184×672, 73f, 8 steps, :branch LoRA`, fixed seed / `--qkv-chunk off`, Profiler OFF wall-clock first + Profiler ON diagnostic pass):
+Evaluated on Kaggle physical `2× Tesla T4` (`sm_75`, 15 GiB × 2, `50/50` blocks resident on both GPUs), `1184 × 672`, `73` frames, `8` steps, `:branch` Turbo LoRA (`0.75`), `--qkv-chunk off`, `--spark on`, `--audio generate`, `host_exchange`, `seed=42`.
 
-| Group | `TELA_TP_AR_GATE_FUSE` | `TELA_TP_FC2_OVERLAP` | `TELA_TP_OVERLAP_ROWS` | `--tp-chunk-mb` |
-| :---: | :---: | :---: | ---: | ---: |
-| **A** | `off` | `off` | default | `16` |
-| **B** | `on` | `off` | default | `16` |
-| **C** | `on` | `on` | `1536` | `16` |
-| **D** | `on` | `off` | default | `32` |
-| **E** | `on` | `on` | `1024` | `32` |
-| **F** | `on` | `on` | `1536` | `32` |
-| **G** | `on` | `on` | `3072` | `32` |
+- **Physical `0,1` `p2p-bench --test-fc2-overlap` preflight (`17371 × 5376`)**:
+  - `16 MiB` (`ov_rows=1536`, `iters=5`, 4 cases): `bit_mismatch=0`, `peer_mismatch=0`, `stress_fail=(0,0)/5`, `abort_recover=PASS`, `exposed_tail=35.02–35.30 ms`, `rc=0`.
+  - `32 MiB` (`ov_rows=3072`, `iters=5`, 4 cases): `bit_mismatch=0`, `peer_mismatch=0`, `stress_fail=(0,0)/5`, `abort_recover=PASS`, `exposed_tail=37.55–37.89 ms`, `rc=0`.
+- **7-Group Render Matrix**: Each configuration ran once with profiling disabled (`wall-*`, Profiler OFF, `--tp-timing off`) and once with profiling enabled (`prof-*`, Profiler ON, `--tp-timing on`). `DiT off` measures sampling (`dit_ms`); `CLI off` includes process startup, decoding, and (for `wall-01-A` only) initial prompt encoding; instrumented runs are used for diagnostics only.
+
+| Group | Gate | Overlap rows | Chunk MiB | DiT off (s) | CLI off (s) | DiT profiled (s) | AR2 mean (ms/step) | MLP mean (ms/step) |
+| :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A** | `off` | `0` | `16` | `172.819` | `347.3` | `173.401` | `2484.82` | `7647.82` |
+| **B** | `on` | `0` | `16` | `173.662` | `283.7` | `172.229` | `2489.62` | `7640.60` |
+| **C** | `on` | `1536` | `16` | `173.982` | `284.0` | `173.278` | `1039.82` | `7941.44` |
+| **D** | `on` | `0` | `32` | `172.920` | `282.5` | `172.338` | `2468.01` | `7668.39` |
+| **E** | `on` | `1024` | `32` | `172.543` | `281.6` | `172.964` | `975.26` | `7966.28` |
+| **F** | `on` | `1536` | `32` | `174.345` | `283.2` | `174.169` | `1048.67` | `7942.28` |
+| **G** | `on` | `3072` | `32` | `173.009` | `281.9` | `173.003` | `1180.64` | `7746.24` |
+
+### Interpretation & Scientific Caveats
+
+- **Matched-chunk wall-clock deltas (Profiler OFF)**: At `16 MiB`, **C vs B** was `+0.320 s` (`+0.18%`). At `32 MiB`, **E vs D** was `-0.377 s` (`-0.22%`), **F vs D** was `+1.425 s` (`+0.82%`), and **G vs D** was `+0.089 s` (`+0.05%`). With one profiler-off observation per configuration, these runs do **not** establish a repeatable DiT speedup on `2× Tesla T4`. **`TELA_TP_FC2_OVERLAP` therefore remains `off` by default** as an experimental opt-in flag.
+- **What `AR2` measures under overlap**: The rank-0 `AllReduce #2` interval covers only the exposed final compute-stream wait when overlap is enabled. Its mean fell by **`-58.2%`** (`C vs B`, `2489.62 -> 1039.82 ms/step`) and **`-60.5%`** (`E vs D`, `2468.01 -> 975.26 ms/step`). This confirms chunked overlap moved the majority of AR#2 wait off the final barrier, while total transfer time and exact PCIe hidden fraction remain separate metrics.
+- **Profiled Step 2 decomposition (`prof-03-C` vs `prof-02-B`, `+131.36 ms` step wall)**: `AR#2` `-1512.76 ms`, `QKV GEMM` scope `+811.08 ms`, `AR#1` `+676.60 ms`, `Total MLP` `+368.88 ms`, `Dense + OutProj` `-230.01 ms`, and `Unaccounted Strm` `+12.65 ms` (these six intervals sum to `+126.44 ms`, leaving `+4.92 ms` outside them). Note that the `QKV GEMM` scope covers the full `forward_slice()` call (including input prep and any LoRA), and `Unaccounted Strm` cannot isolate host launch overhead alone.
+- **Unconfirmed hypotheses for why overlap broke even on `2× T4`**: Power limiting (70W T4 TDP), thermal throttling, GPU 0 vs GPU 1 clock/thermal imbalance (`GPU 1` compute trailed `GPU 0` by `1.46 s/step` in `B` and `2.14 s/step` in `C`), HBM/L2 contention, and smaller-chunk `:branch` LoRA overhead (`250 -> 600` calls/step, directly observed in `Total MLP` and partially recovered by `3072` rows in `G`) remain candidate factors. Follow-up investigation should run warm interleaved `B-C-C-B` trials recording per-GPU clocks, power, temperatures, and NVIDIA `Clock Event Reasons` counters, reverse GPU assignment, and add a `1536`-row overlap-OFF control group (`Group H`) to separate chunk-size impact from scheduling. Desktop dual-GPU behavior (e.g., 3090/4090/5090) should not be assumed without direct testing.
+- **Historical cross-version context**: Compared descriptively to the earlier `v0.3.0-beta.1` `host_exchange` result (`187.42 s` DiT), Group B's `173.662 s` represents a **`-7.34%`** reduction (and `197.63 s -> 173.662 s`, `-12.13%` vs `v0.1.1 host_bounce`). Because those runs occurred in separate Kaggle sessions, treat this as historical context rather than a same-session cross-version A/B. (`wall-01-A`'s `347.3 s` CLI time is an expected cold-cache outlier due to initial Qwen3-VL text encoding; `prof-02-B` `[tela:perf]` internal `total=274.89 s` excludes outer Python wrapper overhead captured in `cli_s=281.4 s`.)
+
+### Decoded Output Parity (Physical `2× Tesla T4`)
+
+All **14/14** renders (`wall-01-A`..`wall-07-G` and `prof-01-A`..`prof-07-G`) matched identical decoded video and float32 PCM digests (`video_equal=True`, `pcm_equal=True`, `0` profiler warnings, `overlapped_ar=400` on all overlapped diagnostic runs). Raw latents, other seeds/lengths, and physical Windows dual GPUs were outside this comparison.
+
+- Decoded video SHA-256: `0d5b65b14df2bddb4ddb4f186edef2cb5fd2ccb359078d1eed22cf70fbac49c8`
+- Decoded PCM (`f32le`) SHA-256: `47e95b3ab51e8d3cbebd7b8096b554d4a648236f27ea6e329612d0f0f8973e2e`
 

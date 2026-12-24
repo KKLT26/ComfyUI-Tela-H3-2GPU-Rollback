@@ -96,6 +96,20 @@ tela serve --tp-devices 0,1 --preload-codecs off
   - Turbo 8 步 `:branch` LoRA（`0.75`）：`host_bounce` DiT `197.63 s`（总 `303.89 s`）→ **`host_exchange` DiT `187.42 s`（省 `10.21 s` / `-5.2%`，总 `294.04 s`，峰值显存 `12.81 GiB`）**，解码视频帧像素完全一致（`PSNR = inf dB`）。
 - **Windows 单卡模拟参考（`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM）**：`host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms`（通信层 `1.44×–1.46×`；真实 Windows 物理双卡实测数据持续征集中）。
 
+#### `v0.4.0-beta.1` SM75 底层算子加速、四层 Profiler 与 M2.3 实测
+- **默认开关策略**：
+  - **SM75 Spark INT8 `16 KiB` 内核（`sm75_16k_sb2`）**：Turing（`sm_75`）**默认开启**，消除 `33 KiB > 32 KiB` 共享内存占用悬崖（`2 blk/SM`、0 寄存器溢出；可用 `TELA_SM75_SPARK_MODE=16k|32k|baseline` 切换），详见 [`docs/V040_M1_BENCHMARK.md`](./docs/V040_M1_BENCHMARK.md)。
+  - **SM75 INT8 MMA GEMM（`v2_auto(sw4/sw8)`）**：Turing（`sm_75`）**默认开启**，双缓冲寄存器流水线 + 自适应 Swizzle 将全部 12 组 H3/VAE GEMM 推至实测峰值的 `81.0%–94.8%`（可用 `TELA_SM75_GEMM_MODE=auto|baseline|v2|v2s8` 切换），详见 [`docs/V040_M2_BENCHMARK.md`](./docs/V040_M2_BENCHMARK.md)。
+  - **`host_exchange` AR#2 + MLP 残差 Gate 融合（M2.3-A）**：`host_exchange` 下**默认开启**（`TELA_TP_AR_GATE_FUSE=auto|on|off`），详见 [`docs/V040_M23A_BENCHMARK.md`](./docs/V040_M23A_BENCHMARK.md)。
+  - **FC2 分块计算通信重叠（M2.3-B）**：**默认关闭（实验性）**，需显式 `TELA_TP_FC2_OVERLAP=on`（可选 `TELA_TP_OVERLAP_ROWS=<n>`），详见 [`docs/V040_M23B_BENCHMARK.md`](./docs/V040_M23B_BENCHMARK.md)。
+  - **四层 H3 DiT + Spark + 双卡 Profiler**：**默认关闭**（`TELA_H3_PROFILE=1` 开启）。
+  - **SM80+（RTX 30 / 40 / 50）**：完整保留上游原生执行路径，不受影响。
+- **单卡 RTX 2080 Ti 2×2 消融实测（`1184×672, 129f, 8 步, --qkv-chunk 4096 --vram-budget 19gb`, Profiler OFF）**：
+  - 原版基线（`A`）：DiT `173.4 s` / 整片 `203.6 s` → Spark `16k`（`B`）：`166.3 s`（`-4.1%`）→ GEMM `v2_auto`（`C`）：`158.4 s`（`-8.7%`）→ **组合默认（`D`）**：**DiT `156.7 s`（`-9.6%`）/ 整片 `185.3 s`（`-9.0%`）**；解码视频 `PSNR = inf dB`，解码 `f32le` 音频（`376,000` 采样）`max_abs = 0, bit_exact = True`。
+- **物理 `2× Tesla T4` 实测（`bab71d7`, `1184×672, 73f, 8 步, :branch LoRA, 50/50 全常驻`）**：
+  - 默认 `host_exchange` + Gate 融合（B 组，Profiler OFF）：DiT **`173.662 s`**（`CLI 283.7 s`），相比历史同配置 `v0.3.0-beta.1` `host_exchange`（`187.42 s`，跨会话历史对照）描述性下降 **`7.34%`**。
+  - 实验性 FC2 重叠（`C/E/F/G`）：`AR#2` 末尾暴露等待降 `58%–60%` 且 14/14 音视频解码哈希逐位一致，但同 chunk 墙钟 DiT 变化在 `-0.22%` 至 `+0.82%` 区间内（因此 `TELA_TP_FC2_OVERLAP` 保持默认关闭）。
+
 ### 2. 纯潜空间对齐与连续续接（`RTX 2080 Ti 22 GB`）
 
 | 测试项 | Video Cosine | Audio Cosine | 说明 |

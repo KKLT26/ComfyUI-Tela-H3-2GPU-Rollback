@@ -96,6 +96,20 @@ tela serve --tp-devices 0,1 --preload-codecs off
   - 8-step Turbo `:branch` LoRA (`0.75`): `host_bounce` DiT `197.63 s` (`303.89 s` total) → **`host_exchange` DiT `187.42 s` (`-10.21 s` / `-5.2%`, `294.04 s` total, `12.81 GiB` peak VRAM)**; decoded frames matched pixel-for-pixel (`PSNR = inf dB`).
 - **Windows Single-GPU Emulated Reference (`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM)**: `host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms` (`1.44×–1.46×` comm layer speedup; physical Windows dual-GPU community benchmarks welcome).
 
+#### `v0.4.0-beta.1` SM75 Kernel Optimization, Profiler & M2.3 Benchmarks
+- **Default Feature Policy**:
+  - **SM75 Spark INT8 `16 KiB` (`sm75_16k_sb2`)**: **Default ON** on Turing (`sm_75`), solving the `33 KiB > 32 KiB` shared-memory occupancy cliff (`2 blk/SM`, `0` spills; override via `TELA_SM75_SPARK_MODE=16k|32k|baseline`). See [`docs/V040_M1_BENCHMARK.md`](./docs/V040_M1_BENCHMARK.md).
+  - **SM75 INT8 MMA GEMM (`v2_auto(sw4/sw8)`)**: **Default ON** on Turing (`sm_75`), double-buffered fragment pipeline + adaptive swizzle pushing all 12 H3/VAE GEMMs to `81.0%–94.8%` of measured roofline (override via `TELA_SM75_GEMM_MODE=auto|baseline|v2|v2s8`). See [`docs/V040_M2_BENCHMARK.md`](./docs/V040_M2_BENCHMARK.md).
+  - **`host_exchange` AR#2 + MLP Gate Fusion (M2.3-A)**: **Default ON** for `host_exchange` (`TELA_TP_AR_GATE_FUSE=auto|on|off`). See [`docs/V040_M23A_BENCHMARK.md`](./docs/V040_M23A_BENCHMARK.md).
+  - **Chunked FC2 Compute-Comm Overlap (M2.3-B)**: **Default OFF (experimental)** — opt-in via `TELA_TP_FC2_OVERLAP=on` (optional `TELA_TP_OVERLAP_ROWS=<n>`). See [`docs/V040_M23B_BENCHMARK.md`](./docs/V040_M23B_BENCHMARK.md).
+  - **4-Layer H3 DiT + Spark + Dual-GPU Profiler**: **Default OFF** (`TELA_H3_PROFILE=1`).
+  - **SM80+ (RTX 30 / 40 / 50)**: Upstream kernel paths remain untouched.
+- **Single-GPU RTX 2080 Ti `2×2` Ablation (`1184×672, 129f, 8 steps, --qkv-chunk 4096 --vram-budget 19gb`, Profiler OFF)**:
+  - Baseline (`A`): DiT `173.4 s` / Total `203.6 s` → Spark `16k` (`B`): `166.3 s` (`-4.1%`) → GEMM `v2_auto` (`C`): `158.4 s` (`-8.7%`) → **Combined (`D`, default)**: **`156.7 s` (`-9.6%` DiT) / `185.3 s` (`-9.0%` Total)**; decoded video `PSNR = inf dB`, decoded f32 PCM audio (`376,000` samples) `max_abs = 0, bit_exact = True`.
+- **Physical `2× Tesla T4` Evaluation (`bab71d7`, `1184×672, 73f, 8 steps, :branch LoRA, 50/50 resident`)**:
+  - Default `host_exchange` + Gate Fusion (Group B, Profiler OFF): DiT **`173.662 s`** (`CLI 283.7 s`), a descriptive **`-7.34%`** reduction versus the historical `v0.3.0-beta.1` `host_exchange` run (`187.42 s`, separate Kaggle session).
+  - Experimental FC2 overlap (`C/E/F/G`): reduced exposed `AR#2` barrier wait by `58%–60%` with `14/14` identical decoded video & PCM audio digests, but matched-chunk Profiler-OFF DiT stayed within `-0.22%` to `+0.82%` on `2× T4` (`TELA_TP_FC2_OVERLAP` therefore stays `off` by default).
+
 ### 2. Pure-Latent Parity & Continuation (`RTX 2080 Ti 22 GB`)
 
 | Test Case | Video Cosine | Audio Cosine | Notes |
