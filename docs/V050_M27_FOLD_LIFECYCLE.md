@@ -1,8 +1,8 @@
 # Milestone M2.7: Fold Lifecycle, Zero-Spill `/free`, Persistent `.telafold` Cache & ComfyUI Bridge Integration (`feat/v0.5.0-fold-lifecycle`)
 
 > **Scope & Verification Boundary**
-> - All performance, parity, corruption-recovery, and `/free` lifecycle measurements in this document were executed on **local Windows 11 + single NVIDIA GeForce RTX 2080 Ti (22.5 GiB WDDM, SM75)** using real `tela.exe serve` single-GPU and 2-rank emulation (`--tp-emulate 2` / `--sp-emulate 2`), plus standalone CUDA tests (`p2p-bench.exe`).
-> - Physical dual-GPU (`2× T4` / desktop dual-GPU) wall-clock validation of M2.7 has **not** yet been run and is the next step after review.
+> - Sections 3.1–3.6 report local **Windows 11 + single NVIDIA GeForce RTX 2080 Ti (22.5 GiB WDDM, SM75)** single-GPU & 2-rank emulation tests (`--tp-emulate 2` / `--sp-emulate 2`) plus standalone CUDA tests (`p2p-bench.exe`).
+> - Section 5 reports **physical dual-GPU (`2× Tesla T4`, 15 GiB each, PCIe PHB, Linux `g++-13`, 8 steps, 1184×672, 73f, audio=generate)** end-to-end 6-group lifecycle benchmarks (`A / B / B_hit / C / D / D_hit` + Profiler-ON + 3-seed parity) run on `feat/v0.5.0-fold-lifecycle @ c2a4d92` (patch SHA-256 `05d356901af6`).
 > - Engine default `TELA_H3_INT8_FOLD_FP32` remains **OFF** (explicit opt-in `=1`), and ComfyUI Bridge dual-GPU `lora_mode="auto"` default remains **`:branch`**.
 
 ---
@@ -110,3 +110,46 @@ Forces `os::prefers_nvme_spill()` to trigger whenever unborrowed VRAM exceeds ti
   - **SHA-256**: `05d356901af69151607293384944a0d3d2bb5d995dbd2ba8a268458b57c97b64`
   - Verified clean `git apply --check` and `git apply` onto a fresh `git archive` of `3fe81c8`.
 - **Privacy audit**: `0` personal paths/usernames/identifiers across `tela.exe`, `p2p-bench.exe`, `tela.dll`, `tela_2gpu_tp_eval.patch`, `tela_bridge.py`, `kaggle_fold_vs_branch_serve.py`, and this document.
+
+---
+
+## 5. Physical 2× Tesla T4 6-Group Lifecycle Benchmark (`c2a4d92`)
+
+**Environment & Fixed Controls**:
+- **Hardware**: Physical 2× NVIDIA Tesla T4 (SM75, 14.56 GiB usable each, PCIe PHB, 4 vCPU, 30 GiB RAM, 57.6 GiB disk), Ubuntu Linux `g++-13` SM75 build (`734.2s`, 0 errors), `p2p-bench --test-fold-fp32` **4/4 PASS**.
+- **Models & Params**: `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (`19.53 GiB`) + `qwen3vl_32b_minimax_h3_int4.safetensors` + `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` (`0.75`), `1184×672`, `73 frames`, `8 steps`, `euler`, `cfg=1.0`, `--audio generate`, `Spark ON`, `--spark-reblock-reuse off`, `--qkv-chunk 4096`, `host_exchange` 16 MiB, `--ram-budget 24gb`, `--preload-codecs off`.
+- **Total run duration**: `150.8 min`, exit code `0`, all `13/13` artifacts archived locally.
+
+### 5.1 Pre-M2.7 (`00c09b0`) vs M2.7 (`c2a4d92`) Lifecycle Comparison
+
+| Group | Parallel / LoRA / Cache | Pre-M2.7 Ready | **M2.7 Ready** | Pre-M2.7 `/free` | **M2.7 `/free` (`spill`)** | Pre-M2.7 `after_free` (`load`) | **M2.7 `after_free` (`load`)** | **Combined `free + after_free`** |
+|---|---|---:|---:|---:|---:|---|---|---|
+| **A** | `tp2` `:branch` | `72.64s` | `122.62s` | `91.38s` | **`3.77s` (`0.0 MiB`, `-95.9%`)** | `301.30s` (`83.24s`) | **`266.85s` (`54.79s`)** | `392.68s -> 270.62s` (**`-31.1%`**) |
+| **B** | `tp2` FP32 `:fold` (`miss` build) | `196.05s` | `247.18s`* | `87.66s` | **`1.34s` (`0.0 MiB`, `-98.5%`)** | `276.67s` (`~85s`) | **`204.03s` (`3.69s`)** | `364.33s -> 205.37s` (**`-43.6%`**) |
+| **B_hit** | `tp2` FP32 `:fold` (`hit` restart) | `196.05s` | **`15.34s` (`-92.2%`, `12.8×`)** | `87.66s` | **`1.34s` (`0.0 MiB`, `-98.5%`)** | `276.67s` (`~85s`) | **`190.72s` (`3.88s`)** | `364.33s -> 192.06s` (**`-47.3%`**) |
+| **C** | `sp2` `:branch` | `79.09s` | `196.11s` | `97.93s` | **`1.14s` (`0.0 MiB`, `-98.8%`)** | `310.63s` (`~89s`) | `313.00s` (`80.99s`) | `408.56s -> 314.14s` (**`-23.1%`**) |
+| **D** | `sp2` FP32 `:fold` (`miss` build) | `208.08s` | `266.03s`* | `99.66s` | **`0.77s` (`0.0 MiB`, `-99.2%`)** | `290.21s` (`~90s`) | **`186.99s` (`3.95s`)** | `389.87s -> 187.76s` (**`-51.8%`**) |
+| **D_hit** | `sp2` FP32 `:fold` (`hit` restart) | `208.08s` | **`38.97s` (`-81.3%`, `5.3×`)** | `99.66s` | **`0.78s` (`0.0 MiB`, `-99.2%`)** | `290.21s` (`~90s`) | **`220.14s` (`26.57s`)** | `389.87s -> 220.92s` (**`-43.3%`**) |
+
+> *Honest note on one-time cold build (`B` `247.18s`, `D` `266.03s`)*: First-time `.telafold` construction includes a one-time `100%` full-checkpoint digest (`31.87s` / `44.76s` over `19.53 GiB`) plus writing the deduplicated `~18 GiB` `.telafold` file to disk. This one-time overhead is amortized immediately on the first restart (`15.34s` / `38.97s` via stat-indexed digest hit) and on every single `POST /free` + restore cycle (`-169s` to `-202s` saved per cycle).
+
+### 5.2 Warm Steady-State Performance & Profiler Step 3 Breakdown (Physical 2× T4)
+
+| Group | Mode / LoRA | Warm Med Wall (s) | Warm Med DiT (s) | Warm Med VAE (s) | Comm Med (s / %) | Sampling Residency (R0, R1) | Step 3 Wall / LoRA / MLP (ms) |
+|---|---|---:|---:|---:|---|---|---|
+| **A** | `tp2` `:branch` | `212.10` | `174.83` | `30.76` | `28.66s` (`16.4%`) | `50/50`, `50/50` | `20975.4` / `2970.5` / `8685.3` |
+| **B** | `tp2` FP32 `:fold` | **`186.69` (`-11.98%`)** | **`150.80` (`-13.74%`)** | `30.74` | `27.99s` (`18.6%`) | `50/50`, `50/50` | `18427.2` / `0.0` / `7257.2` |
+| **C** | `sp2` `:branch` | `206.31` | `168.42` | `30.93` | `15.14s` (`9.0%`) | `36/50`, `37/50` | `20177.9` / `2918.2` / `9344.1` |
+| **D** | `sp2` FP32 `:fold` | **`184.19` (`-10.72%` vs C / `-13.16%` vs A)** | **`147.26` (`-12.56%` vs C / `-15.77%` vs A)** | `31.45` | `14.65s` (`10.0%`) | `40/50`, `40/50` | `17904.9` / `0.0` / `8011.1` |
+
+### 5.3 Per-Rank Lifecycle Telemetry, Residency & Bit-Exact Parity (Physical 2× T4)
+- **Zero-Spill `dit_park` across all 6 groups**:
+  - `B` / `B_hit`: `rank0 park_ms=942.4 / 940.9 (borrowed=9251.1 / 10826.0 MiB)`, `rank1 park_ms=390.8 / 390.9 (borrowed=9194.3 / 9302.0 MiB, shadow=107.7 MiB)`, **`spill_added_mib=0.0`**.
+  - `D` / `D_hit`: `rank0 park_ms=388.9 / 394.3 (borrowed=13464.4 / 15804.0 MiB)`, `rank1 park_ms=368.9 / 374.2 (borrowed=15628.3 / 15802.0 MiB, shadow=173.7 MiB)`, **`spill_added_mib=0.0`**.
+  - `A` / `C`: `spill_added_mib=0.0` on both ranks (`A` `borrowed=7958.5 / 6436.0 MiB`, `C` `borrowed=13440.4 / 13440.4 MiB`).
+- **Exact `dit_residency` Branch Budget**:
+  - `A`: `rank=0 expected_branch_mib=1165.5 (non_block=71.8)`, `rank=1 expected_branch_mib=1093.8 (non_block=0.0)`.
+  - `C`: `rank=0 expected_branch_mib=1471.8 (non_block=71.8)`, `rank=1 expected_branch_mib=1400.0 (non_block=0.0)`.
+- **Bit-Exact Determinism & Zero Drift vs `00c09b0`**:
+  - All 6 groups (`A`, `B`, `B_hit`, `C`, `D`, `D_hit`) produced 100% bit-exact MP4s across `first == warm1 == after_free == hit` (`B`/`B_hit` `sha=57e89e676d`, `D`/`D_hit` `sha=a65738e8a2`).
+  - All 12 multi-seed (`42 / 43 / 44`) video PSNR and audio correlation numbers matched pre-M2.7 `00c09b0` to **all 6 decimal places** (e.g., `seed42 A vs B = 21.650786 dB`, `C vs D = 19.500881 dB`, `seed44 A vs B = 18.906071 dB`, `C vs D = 19.754395 dB`), confirming zero numerical drift from single-pass `.telafold` caching and zero-spill borrowing.
