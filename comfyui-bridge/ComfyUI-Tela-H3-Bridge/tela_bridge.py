@@ -1420,6 +1420,7 @@ def _ensure_managed_tela_serve(
     auto_free_vram: bool,
     prompt: dict[str, Any] | None,
     unique_id: Any,
+    timeout_s: float = 600.0,
 ) -> tuple[bool, str, int, tuple[int, int] | None]:
     """Silently launch `tela.exe serve` in the background (CREATE_NO_WINDOW) if not already running.
 
@@ -1480,11 +1481,23 @@ def _ensure_managed_tela_serve(
     models_dir = str(Path(folder_paths.models_dir).resolve())
     ram_budget_arg, spill_dir_arg = _resolve_ram_budget_and_spill()
 
+    fold_cache_env = os.environ.get("TELA_FOLD_CACHE", "").strip().lower()
+    fold_cache_dir_env = os.environ.get("TELA_FOLD_CACHE_DIR", "").strip()
+    env_startup_raw = os.environ.get("TELA_STARTUP_TIMEOUT_S", "").strip()
+    try:
+        startup_timeout_s = max(float(env_startup_raw), 30.0) if env_startup_raw else max(float(timeout_s), 600.0)
+    except ValueError:
+        logger.warning("[TelaBridge] Ignoring invalid TELA_STARTUP_TIMEOUT_S=%r", env_startup_raw)
+        startup_timeout_s = max(float(timeout_s), 600.0)
+    initial_free_timeout_s = max(min(float(timeout_s), 600.0), 300.0)
+
     def _build_lora_specs(cur_tp: str) -> list[str]:
         cur_tp2 = cur_tp in ("0,1", "emulate2") or ("," in cur_tp)
         specs: list[str] = []
         for lname, strength, explicit_mode in loras:
-            if lora_mode != "auto":
+            if lora_mode == "fold_legacy":
+                mode = "fold"
+            elif lora_mode != "auto":
                 mode = lora_mode
             elif explicit_mode in ("branch", "fold"):
                 mode = explicit_mode
@@ -1493,6 +1506,15 @@ def _ensure_managed_tela_serve(
             resolved_lora = folder_paths.get_full_path("loras", lname) or lname
             specs.append(f"{resolved_lora}:{strength:g}:{mode}")
         return specs
+
+    def _resolve_fp32_fold_env(cur_lora_specs: list[str]) -> str:
+        if lora_mode == "fold_legacy":
+            return "0"
+        env_raw = os.environ.get("TELA_H3_INT8_FOLD_FP32", "").strip()
+        has_fold = any(spec.endswith(":fold") for spec in cur_lora_specs)
+        if lora_mode == "fold" or (lora_mode == "auto" and has_fold):
+            return "0" if env_raw == "0" else "1"
+        return "1" if env_raw == "1" else "0"
 
     def _make_cfg(cur_tp: str, cur_lora_specs: list[str]) -> tuple[Any, ...]:
         return (
@@ -1507,6 +1529,9 @@ def _ensure_managed_tela_serve(
             host_bounce_env,
             tp_transport_env,
             tp_chunk_mb_env,
+            _resolve_fp32_fold_env(cur_lora_specs),
+            fold_cache_env,
+            fold_cache_dir_env,
         )
 
     lora_specs = _build_lora_specs(resolved_tp)
@@ -1521,6 +1546,8 @@ def _ensure_managed_tela_serve(
         global _ATEXIT_REGISTERED
         assert exe is not None
         child_env = _build_tela_child_env(exe)
+        fp32_fold_val = _resolve_fp32_fold_env(cur_lora_specs)
+        child_env["TELA_H3_INT8_FOLD_FP32"] = fp32_fold_val
         missing_dlls = _check_windows_runtime_dlls(exe, child_env)
         if missing_dlls:
             raise RuntimeError(_format_missing_dll_hint(missing_dlls, exe))
@@ -1571,7 +1598,12 @@ def _ensure_managed_tela_serve(
         log_path = log_dir / f"tela_serve_managed_{port}.log"
         log_f = open(log_path, "wb")
 
-        logger.info("[TelaBridge] Auto-launching background tela serve (no window): %s", " ".join(cmd))
+        logger.info(
+            "[TelaBridge] Auto-launching background tela serve (no window, fp32_fold=%s, startup_timeout=%.0fs): %s",
+            fp32_fold_val,
+            startup_timeout_s,
+            " ".join(cmd),
+        )
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -1601,7 +1633,7 @@ def _ensure_managed_tela_serve(
 
         # Wait until ready=true (outside lock so /free doesn't deadlock)
         t0 = time.perf_counter()
-        while time.perf_counter() - t0 < 240.0:
+        while time.perf_counter() - t0 < startup_timeout_s:
             if proc.poll() is not None:
                 log_f.flush()
                 tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
@@ -1613,8 +1645,14 @@ def _ensure_managed_tela_serve(
             if _is_tela_ready(base_url, 1.0):
                 logger.info("[TelaBridge] Managed tela serve ready in %.1fs (%s)", time.perf_counter() - t0, base_url)
                 if auto_free_vram and not split_isolated:
-                    # Park immediately so Qwen3-VL encodes with full GPU 0 VRAM on the first prompt (~470ms restore).
-                    TelaClient(base_url, timeout_s=30.0, auto_free_vram=True).free_vram()
+                    # Park immediately so Qwen3-VL encodes with full GPU 0 VRAM on the first prompt.
+                    t_free0 = time.perf_counter()
+                    TelaClient(base_url, timeout_s=initial_free_timeout_s, auto_free_vram=True).free_vram()
+                    logger.info(
+                        "[TelaBridge] Initial /free completed in %.2fs (timeout=%.0fs)",
+                        time.perf_counter() - t_free0,
+                        initial_free_timeout_s,
+                    )
                 elif split_isolated and split_plan is not None:
                     logger.info(
                         "[TelaBridge] Split Mode isolated (DiT=GPU%d, Aux=GPU%d): skipping initial /free so DiT stays permanently hot.",
@@ -1626,7 +1664,7 @@ def _ensure_managed_tela_serve(
 
         with _MANAGED_SERVERS_LOCK:
             _stop_managed_server(base_url)
-        raise RuntimeError(f"Auto-launched tela serve timed out after 240s. Check log: {log_path}")
+        raise RuntimeError(f"Auto-launched tela serve timed out after {startup_timeout_s:.0f}s. Check log: {log_path}")
 
     with _MANAGED_SERVERS_LOCK:
         existing = _MANAGED_SERVERS.get(base_url)
@@ -1730,10 +1768,15 @@ class TelaH3RemoteModelLoader:
                     },
                 ),
                 "lora_mode": (
-                    ["auto", "branch", "fold"],
+                    ["auto", "branch", "fold", "fold_legacy"],
                     {
                         "default": "auto",
-                        "tooltip": "LoRA mode for auto-launched tela serve: auto (branch on 2-GPU TP, fold on 1-GPU), branch (BF16 bypass), fold (fused INT8, lower VRAM).",
+                        "tooltip": (
+                            "LoRA mode for auto-launched tela serve: auto (branch on 2-GPU TP/SP, FP32 fold on 1-GPU), "
+                            "branch (BF16 bypass, bit-exact accuracy baseline), "
+                            "fold (FP32-accumulated INT8 fold + persistent .telafold cache, faster steady-state), "
+                            "fold_legacy (legacy BF16-rounded fold, debug/compatibility only)."
+                        ),
                     },
                 ),
                 "spark": (
@@ -1806,17 +1849,22 @@ class TelaH3RemoteModelLoader:
             )
         else:
             iso_sig = ()
+        env_sig = (
+            os.environ.get("TELA_H3_INT8_FOLD_FP32", "").strip(),
+            os.environ.get("TELA_FOLD_CACHE", "").strip().lower(),
+            os.environ.get("TELA_FOLD_CACHE_DIR", "").strip(),
+        )
         if backend == "auto":
             use_tela = _is_tela_ready(tela_url, timeout_s=0.6) or _can_auto_launch_tela(tela_url, auto_launch)
             if use_tela:
                 if split_capable and not has_prompt_graph:
                     return float("nan")
-                return (backend, tela_url, True, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig)
+                return (backend, tela_url, True, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig, env_sig)
             return (backend, tela_url, False, auto_launch, sigma_shift_video, sigma_shift_audio)
         if backend == "tela":
             if split_capable and not has_prompt_graph:
                 return float("nan")
-            return (backend, tela_url, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig)
+            return (backend, tela_url, auto_launch, tp_devices, lora_mode, spark, auto_free_vram, ckpt, tuple(loras), iso_sig, env_sig)
         return (backend, sigma_shift_video, sigma_shift_audio)
 
     def check_lazy_status(
@@ -1908,6 +1956,7 @@ class TelaH3RemoteModelLoader:
                 auto_free_vram=auto_free_vram,
                 prompt=prompt,
                 unique_id=unique_id,
+                timeout_s=timeout_s,
             )
         else:
             _resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=False)

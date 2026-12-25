@@ -1,5 +1,5 @@
 diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
-index 07b0ca3..67d3351 100644
+index 07b0ca3..7fb9b25 100644
 --- a/native/CMakeLists.txt
 +++ b/native/CMakeLists.txt
 @@ -187,6 +187,7 @@ add_library(tela_core STATIC
@@ -10,7 +10,15 @@ index 07b0ca3..67d3351 100644
    src/core/pinned_uploader.cpp
    src/core/ring.cpp
    src/core/safetensors.cpp
-@@ -585,6 +586,9 @@ if(MSVC)
+@@ -317,6 +318,7 @@ add_library(tela_h3_dit STATIC
+   src/models/h3/dit_liteca.cpp
+   src/models/h3/dit_quantize.cpp
+   src/models/h3/dit_weights.cpp
++  src/models/h3/fold_cache.cpp
+   src/models/h3/dit_sampler.cpp
+   src/models/h3/dit_spectral.cpp
+   src/models/h3/dit_windowed.cpp
+@@ -585,6 +587,9 @@ if(MSVC)
  endif()
  
  add_executable(tela-validate apps/validate/main.cpp)
@@ -3011,6 +3019,47 @@ index 0000000..c7dc10a
 +void set_active_mlp_swiglu_name(const char* name) noexcept;
 +
 +}  // namespace tela::prof
+diff --git a/native/src/core/heap.cpp b/native/src/core/heap.cpp
+index 6f1676c..4cb3e58 100644
+--- a/native/src/core/heap.cpp
++++ b/native/src/core/heap.cpp
+@@ -573,10 +573,15 @@ void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void*
+   if (!src_dev) throw std::invalid_argument("Heap::spill_device_range: null device pointer");
+   if (offset > used_ || bytes > used_ - offset)
+     throw std::out_of_range("Heap::spill_device_range: range exceeds heap");
+-  SpillSession& session = ensure_spill_session(bytes);
+   ensure_host(used_, k_no_tail);
+-  if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("heap_spill");
+   const std::vector<Copy> spans = sources(offset, bytes);
++  std::size_t unborrowed_bytes = 0;
++  for (const Copy& span : spans) {
++    if (!span.file && span.bytes > 0) unborrowed_bytes += span.bytes;
++  }
++  if (unborrowed_bytes == 0) return;
++  SpillSession& session = ensure_spill_session(unborrowed_bytes);
++  if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("heap_spill");
+   const auto* base_dev = static_cast<const std::byte*>(src_dev);
+   struct StagedSpan {
+     std::size_t abs_off;
+@@ -680,10 +685,16 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
+       if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
+       ensure_host(used_, k_no_tail);
+       const std::size_t snap_bytes = snap_end - target_mapped;
+-      if (os::prefers_nvme_spill(snap_bytes)) {
++      const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
++      std::size_t unborrowed_bytes = 0;
++      for (const Copy& copy : copies) {
++        if (!copy.file) unborrowed_bytes += copy.bytes;
++      }
++      if (unborrowed_bytes == 0) {
++        // Entire range is backed by immutable borrowed files; zero D2H or disk spill needed.
++      } else if (os::prefers_nvme_spill(unborrowed_bytes)) {
+         spill_device_range(target_mapped, snap_bytes, reinterpret_cast<const void*>(base_ + target_mapped), stream);
+       } else {
+-        const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
+         bool need_bounce = false;
+         if (!host_->is_pinned()) {
+           for (const Copy& copy : copies) {
 diff --git a/native/src/engine/engine.cpp b/native/src/engine/engine.cpp
 index f6b33ab..fdaea20 100644
 --- a/native/src/engine/engine.cpp
@@ -7215,7 +7264,7 @@ index 95192b8..e4da9a5 100644
    if (tail == factors.rend() || tail->kind != AdapterKind::kron || tail->dora_scale != nullptr ||
        tail->row_offset != 0 || tail->out_rows != out_cols ||
 diff --git a/native/src/lora/fold.cu b/native/src/lora/fold.cu
-index d802ac0..068064c 100644
+index d802ac0..c6bad5a 100644
 --- a/native/src/lora/fold.cu
 +++ b/native/src/lora/fold.cu
 @@ -42,7 +42,7 @@ kron_strip_kernel(__nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restri
@@ -7273,7 +7322,7 @@ index d802ac0..068064c 100644
        }
        CUDA_CHECK(cudaGetLastError());
      }
-@@ -284,6 +284,19 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
+@@ -284,6 +284,20 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
    if (local_arena.capacity() > 0) gpu::sync_setup(stream);
  }
  
@@ -7283,10 +7332,11 @@ index d802ac0..068064c 100644
 +}
 +
 +void fold_int8_fp32(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream, void* scratch,
-+          std::size_t scratch_bytes) {
-+  const bool plain = std::all_of(factors.begin(), factors.end(), [](const Factors& f) {
++          std::size_t scratch_bytes, bool* out_used_fp32) {
++  const bool plain = !factors.empty() && std::all_of(factors.begin(), factors.end(), [](const Factors& f) {
 +    return f.kind == AdapterKind::lora && f.dora_scale == nullptr;
 +  });
++  if (out_used_fp32) *out_used_fp32 = plain;
 +  fold_impl(w, rows, cols, factors, stream, scratch, scratch_bytes, plain);
 +}
 +
@@ -7294,20 +7344,29 @@ index d802ac0..068064c 100644
    std::uint32_t crc = 0xFFFFFFFFu;
    for (const char byte : key) {
 diff --git a/native/src/lora/lora.h b/native/src/lora/lora.h
-index 1456dd5..84381c4 100644
+index 1456dd5..731412b 100644
 --- a/native/src/lora/lora.h
 +++ b/native/src/lora/lora.h
-@@ -236,6 +236,9 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
+@@ -223,6 +223,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
+ bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
+ bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
+ std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
++std::size_t factor_bytes_sharded(const Stack& stack, Apply apply, std::string_view key, int full_rows, int full_cols,
++                                 int row_parts, int tp_world, int tp_rank, bool col_parallel);
+ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
+                                   cudaStream_t stream, PinnedUploader* uploader = nullptr);
+ std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key, std::byte* host_dst,
+@@ -236,6 +238,9 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
  
  void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
            void* scratch = nullptr, std::size_t scratch_bytes = 0);
 +// Opt-in FP32 accumulation for ordinary LoRA before INT8 requantization.
 +void fold_int8_fp32(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
-+                    void* scratch = nullptr, std::size_t scratch_bytes = 0);
++                    void* scratch = nullptr, std::size_t scratch_bytes = 0, bool* out_used_fp32 = nullptr);
  std::uint32_t seed_of(std::string_view key);
  
  inline bool can_branch_down(std::span<const Factors> factors, int full_out_rows = 0) noexcept {
-@@ -263,6 +266,7 @@ struct BranchSlice {
+@@ -263,6 +268,7 @@ struct BranchSlice {
  bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept;
  void branch_slices(const Factors& factor, const __nv_bfloat16* x, int rows, int cols, int width,
                     std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream);
@@ -7315,6 +7374,59 @@ index 1456dd5..84381c4 100644
  bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
                         __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols);
  void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
+diff --git a/native/src/lora/stack.cpp b/native/src/lora/stack.cpp
+index 8f45cc6..45cde65 100644
+--- a/native/src/lora/stack.cpp
++++ b/native/src/lora/stack.cpp
+@@ -830,6 +830,48 @@ std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key)
+   return bytes;
+ }
+ 
++std::size_t factor_bytes_sharded(const Stack& stack, Apply apply, std::string_view key, int full_rows, int full_cols,
++                                 int row_parts, int tp_world, int tp_rank, bool col_parallel) {
++  if (tp_world <= 1) return factor_bytes(stack, apply, key);
++  if (tp_world != 2 || (tp_rank != 0 && tp_rank != 1)) return factor_bytes(stack, apply, key);
++  std::size_t bytes = 0;
++  for (const PlannedItem& p : plan_target(stack, apply, key)) {
++    if (p.kind != AdapterKind::lora || p.dora_elems > 0 || p.pad_rank <= 0 || p.out_rows <= 0) {
++      return factor_bytes(stack, apply, key);
++    }
++    if (col_parallel) {
++      const int part_rows = full_rows / std::max(1, row_parts);
++      const int half_part = part_rows / 2;
++      const int f_lo = p.row_offset;
++      const int f_hi = p.row_offset + p.out_rows;
++      int seg_runs = 0;
++      int prev_dst_end = -1;
++      int kept_rows = 0;
++      for (int part = 0; part < row_parts; ++part) {
++        const int keep_lo = part * part_rows + tp_rank * half_part;
++        const int keep_hi = keep_lo + half_part;
++        const int lo = std::max(f_lo, keep_lo);
++        const int hi = std::min(f_hi, keep_hi);
++        if (hi > lo) {
++          const int dst_r0 = part * half_part + (lo - keep_lo);
++          const int cnt = hi - lo;
++          if (seg_runs == 0 || dst_r0 != prev_dst_end) ++seg_runs;
++          prev_dst_end = dst_r0 + cnt;
++          kept_rows += cnt;
++        }
++      }
++      if (kept_rows > 0) {
++        bytes += std::size_t(seg_runs) * bf16_aligned(p.pad_rank, full_cols) +
++                 bf16_aligned(kept_rows, p.pad_rank);
++      }
++    } else {
++      const int local_cols = full_cols / 2;
++      bytes += bf16_aligned(p.pad_rank, local_cols) + bf16_aligned(p.out_rows, p.pad_rank);
++    }
++  }
++  return round_up(bytes, k_align);
++}
++
+ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
+                                   cudaStream_t stream, PinnedUploader* uploader) {
+   const std::vector<PlannedItem> items = plan_target(stack, apply, key);
 diff --git a/native/src/models/common/quantize.cpp b/native/src/models/common/quantize.cpp
 index 4af131d..006a3e7 100644
 --- a/native/src/models/common/quantize.cpp
@@ -10180,16 +10292,19 @@ index 0000000..537ba8b
 +
 +}
 diff --git a/native/src/models/h3/dit_weights.cpp b/native/src/models/h3/dit_weights.cpp
-index 2bcf66f..e5df5e7 100644
+index 2bcf66f..8d3b49c 100644
 --- a/native/src/models/h3/dit_weights.cpp
 +++ b/native/src/models/h3/dit_weights.cpp
-@@ -1,4 +1,5 @@
+@@ -1,6 +1,8 @@
  #include "models/h3/dit_graph.h"
 +#include "models/h3/dit_tp.h"
  #include "models/h3/dit_weights_internal.h"
  #include "models/h3/dit_sampler_internal.h"
++#include "models/h3/fold_cache.h"
  #include "models/h3/lora_policy.h"
-@@ -19,6 +20,7 @@
+ #include "models/common/quantize.h"
+ 
+@@ -19,6 +21,7 @@
  #include <chrono>
  #include <cmath>
  #include <cstring>
@@ -10197,7 +10312,7 @@ index 2bcf66f..e5df5e7 100644
  #include <format>
  #include <optional>
  #include <stdexcept>
-@@ -35,6 +37,19 @@ using linear::Format;
+@@ -35,6 +38,17 @@ using linear::Format;
  
  constexpr std::int64_t k_adaln_rows = 6 * modalities * hidden;
  
@@ -10212,15 +10327,15 @@ index 2bcf66f..e5df5e7 100644
 +  return enabled && stored == Format::int8 && target == Format::int8;
 +}
 +
-+namespace {
-+
  void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, linear::Weight& dst) {
    const std::string rel = strip_diffusion_prefix(linear.key);
    const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
-@@ -68,6 +83,137 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
+@@ -68,6 +82,310 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
    if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
  }
  
++namespace {
++
 +void read_tensor_slice(const Safetensors& f, const TensorView& tv, std::size_t byte_off, void* dst, std::size_t len) {
 +  if (len == 0) return;
 +  const ByteSource src = f.slice(tv);
@@ -10238,9 +10353,111 @@ index 2bcf66f..e5df5e7 100644
 +
 +}
 +
++linear::Weight load_linear_from_fold_cache(const Load& l, const FoldCacheView& cache, int block_idx, int j,
++                                           int tp_rank) {
++  const auto t_u0 = std::chrono::steady_clock::now();
++  const FoldCacheEntry* e = cache.find(block_idx, j, tp_rank);
++  if (!e) {
++    throw CorruptFoldCacheError(cache.path, std::format("missing entry block={} j={} rank={}", block_idx, j, tp_rank));
++  }
++  const os::MappedFile& mf = *cache.file;
++  const std::byte* c_ptr = mf.data() + static_cast<std::size_t>(e->codes_offset);
++  const std::byte* s_ptr = mf.data() + static_cast<std::size_t>(e->scale_offset);
++  cache.verify_entry(*e, c_ptr, s_ptr);
++
++  const std::size_t c_bytes = static_cast<std::size_t>(e->codes_bytes);
++  const std::size_t s_bytes = static_cast<std::size_t>(e->scale_bytes);
++  const std::size_t c_off = static_cast<std::size_t>(e->codes_offset);
++  const std::size_t s_off = static_cast<std::size_t>(e->scale_offset);
++
++  if (l.block_host_direct && l.block_borrow) {
++    void* c_va = l.alloc(c_bytes, 256, cache.file, c_off);
++    void* s_va = l.alloc(s_bytes, 256, cache.file, s_off);
++    l.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_u0).count();
++    return {.codes = c_va, .scale = static_cast<float*>(s_va), .rows = e->rows, .cols = e->cols};
++  }
++
++  void* c_va = l.alloc(c_bytes, 256);
++  void* s_va = l.alloc(s_bytes, 256);
++  const ByteSource c_src{c_ptr, c_bytes, cache.file.get(), c_off};
++  const ByteSource s_src{s_ptr, s_bytes, cache.file.get(), s_off};
++  if (!l.block_host_direct && !l.block_dev_copies && l.uploader) {
++    const DevCopy pair[2] = {{c_va, c_src}, {s_va, s_src}};
++    l.uploader->upload_batch(pair, l.stream);
++  } else {
++    upload(l, c_va, c_src);
++    upload(l, s_va, s_src);
++  }
++  if (!l.block_stage && !l.block_host_direct) {
++    const std::size_t c_heap_off = reinterpret_cast<std::uintptr_t>(c_va) - l.heap.base_address();
++    const std::size_t s_heap_off = reinterpret_cast<std::uintptr_t>(s_va) - l.heap.base_address();
++    l.heap.borrow_range(c_heap_off, c_bytes, cache.file, c_off);
++    l.heap.borrow_range(s_heap_off, s_bytes, cache.file, s_off);
++  }
++  l.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_u0).count();
++  return {.codes = c_va, .scale = static_cast<float*>(s_va), .rows = e->rows, .cols = e->cols};
++}
++
++linear::Weight load_linear_from_peer_shard(const Load& l, const SharedPeerLinear& shard, Format target) {
++  const auto t_u0 = std::chrono::steady_clock::now();
++  linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, shard.rows, shard.cols)), target, shard.rows,
++                                   shard.cols);
++  upload(l, out.codes, shard.codes.data(), shard.codes.size());
++  if (out.scale) upload(l, out.scale, shard.scale.data(), shard.scale.size() * sizeof(float));
++  if (!l.block_host_direct && !l.uploader) gpu::sync_setup(l.stream);
++  l.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_u0).count();
++  return out;
++}
++
 +linear::Weight load_linear_tp(const Load& l, const lora::Linear& linear, Format target, int j, int tp_world,
-+                              int tp_rank, bool sp_mode = false) {
-+  if (tp_world <= 1 || (sp_mode && j != 0)) return load_linear(l, linear, target);
++                              int tp_rank, bool sp_mode = false, SharedPeerLinear* peer_stash_out = nullptr) {
++  if (tp_world <= 1 || (sp_mode && j != 0)) {
++    if (peer_stash_out && tp_world == 2 && sp_mode && j != 0 && target == Format::int8) {
++      const Format stored = check_linear(l, linear);
++      const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
++      if (is_patched || stored != target) {
++        const auto t_f0 = std::chrono::steady_clock::now();
++        linear::Weight in = wrap_weight(l.stage, stored, linear.rows, linear.cols);
++        upload_linear_stored(l, linear, stored, in);
++        linear::dequantize_weight(stored, in, l.values, l.stream);
++        const std::vector<lora::Factors> factors =
++            lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
++        if (use_fp32_fold(stored, target)) {
++          bool used_fp32 = false;
++          lora::fold_int8_fp32(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch,
++                               l.fold_scratch_bytes, &used_fp32);
++          if (!factors.empty()) {
++            if (used_fp32) ++l.fold_fp32_count;
++            else ++l.fold_bf16_count;
++          }
++        } else {
++          lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
++          if (!factors.empty()) ++l.fold_bf16_count;
++        }
++        const linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target,
++                                               linear.rows, linear.cols);
++        linear::quantize_weight(target, l.values,
++                                is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt,
++                                out, l.stream);
++        const std::size_t c_bytes = std::size_t(linear.rows) * std::size_t(linear.cols);
++        peer_stash_out->rows = linear.rows;
++        peer_stash_out->cols = linear.cols;
++        peer_stash_out->codes.resize(c_bytes);
++        peer_stash_out->scale.resize(std::size_t(linear.rows));
++        if (l.uploader && c_bytes >= (std::size_t(4) << 20)) {
++          l.uploader->download(peer_stash_out->codes.data(), out.codes, c_bytes, l.stream);
++        } else {
++          CUDA_CHECK(cudaMemcpyAsync(peer_stash_out->codes.data(), out.codes, c_bytes, cudaMemcpyDeviceToHost, l.stream));
++        }
++        CUDA_CHECK(cudaMemcpyAsync(peer_stash_out->scale.data(), out.scale,
++                                   peer_stash_out->scale.size() * sizeof(float), cudaMemcpyDeviceToHost, l.stream));
++        gpu::sync_download(l.stream);
++        l.fold_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
++        return out;
++      }
++    }
++    return load_linear(l, linear, target);
++  }
 +  if (tp_world != 2 || (tp_rank != 0 && tp_rank != 1))
 +    throw std::invalid_argument("load_linear_tp: only tp_world=2 is supported");
 +  if (target != Format::int8 && target != Format::bf16)
@@ -10257,115 +10474,232 @@ index 2bcf66f..e5df5e7 100644
 +  std::vector<std::byte> host_codes(std::size_t(out_rows) * std::size_t(out_cols) * elem_bytes);
 +  std::vector<float> host_scale(target == Format::int8 ? std::size_t(out_rows) : 0);
 +
-+  auto slice_from_full = [&](const std::byte* full_codes, const float* full_scale, bool swap_halves) {
++  auto slice_from_full_into = [&](const std::byte* full_codes, const float* full_scale, bool swap_halves, int rank,
++                                  std::vector<std::byte>& dst_c, std::vector<float>& dst_s) {
++    dst_c.resize(std::size_t(out_rows) * std::size_t(out_cols) * elem_bytes);
++    dst_s.resize(target == Format::int8 ? std::size_t(out_rows) : 0);
 +    if (is_col_parallel) {
 +      const int part_rows = linear.rows / row_parts;
 +      const int half_part = part_rows / 2;
 +      const std::size_t row_bytes = std::size_t(linear.cols) * elem_bytes;
 +      for (int p = 0; p < row_parts; ++p) {
 +        const int src_p = (swap_halves && row_parts == 2) ? (1 - p) : p;
-+        const int src_r0 = src_p * part_rows + tp_rank * half_part;
++        const int src_r0 = src_p * part_rows + rank * half_part;
 +        const int dst_r0 = p * half_part;
-+        std::memcpy(host_codes.data() + std::size_t(dst_r0) * row_bytes,
++        std::memcpy(dst_c.data() + std::size_t(dst_r0) * row_bytes,
 +                    full_codes + std::size_t(src_r0) * row_bytes, std::size_t(half_part) * row_bytes);
 +        if (full_scale) {
-+          std::memcpy(host_scale.data() + dst_r0, full_scale + src_r0, std::size_t(half_part) * sizeof(float));
++          std::memcpy(dst_s.data() + dst_r0, full_scale + src_r0, std::size_t(half_part) * sizeof(float));
 +        }
 +      }
 +    } else {
 +      const std::size_t src_row_bytes = std::size_t(linear.cols) * elem_bytes;
 +      const std::size_t dst_row_bytes = std::size_t(out_cols) * elem_bytes;
-+      const std::size_t col_off_bytes = std::size_t(tp_rank) * dst_row_bytes;
++      const std::size_t col_off_bytes = std::size_t(rank) * dst_row_bytes;
 +      for (int r = 0; r < linear.rows; ++r) {
-+        std::memcpy(host_codes.data() + std::size_t(r) * dst_row_bytes,
++        std::memcpy(dst_c.data() + std::size_t(r) * dst_row_bytes,
 +                    full_codes + std::size_t(r) * src_row_bytes + col_off_bytes, dst_row_bytes);
 +      }
-+      if (full_scale) std::memcpy(host_scale.data(), full_scale, std::size_t(linear.rows) * sizeof(float));
++      if (full_scale) std::memcpy(dst_s.data(), full_scale, std::size_t(linear.rows) * sizeof(float));
 +    }
 +  };
++  auto slice_from_full = [&](const std::byte* full_codes, const float* full_scale, bool swap_halves) {
++    slice_from_full_into(full_codes, full_scale, swap_halves, tp_rank, host_codes, host_scale);
++  };
 +
++  bool borrow_col_copy = false;
++  ResolvedTensor copy_res{};
 +  if (is_copy) {
++    const auto t_io0 = std::chrono::steady_clock::now();
 +    const std::string rel = strip_diffusion_prefix(linear.key);
-+    const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
-+    const TensorView& codes = res.file->at(res.name);
++    copy_res = resolve_tensor(l, rel + ".weight");
++    const TensorView& codes = copy_res.file->at(copy_res.name);
 +    if (target == Format::bf16 && codes.dtype != Dtype::bf16) {
 +      const std::size_t full_elems = std::size_t(linear.rows) * std::size_t(linear.cols);
 +      std::vector<__nv_bfloat16> full_bf16(full_elems);
-+      read_into(*res.file, res.name, full_bf16.data(), full_elems);
-+      slice_from_full(reinterpret_cast<const std::byte*>(full_bf16.data()), nullptr, res.swap_row_halves);
++      read_into(*copy_res.file, copy_res.name, full_bf16.data(), full_elems);
++      slice_from_full(reinterpret_cast<const std::byte*>(full_bf16.data()), nullptr, copy_res.swap_row_halves);
 +    } else if (is_col_parallel) {
 +      const int part_rows = linear.rows / row_parts;
 +      const int half_part = part_rows / 2;
 +      const std::size_t row_bytes = std::size_t(linear.cols) * elem_bytes;
-+      const TensorView* sc_view = (target == Format::int8) ? &res.file->at(res.name + "_scale") : nullptr;
++      const TensorView* sc_view = (target == Format::int8) ? &copy_res.file->at(copy_res.name + "_scale") : nullptr;
 +      for (int p = 0; p < row_parts; ++p) {
-+        const int src_p = (res.swap_row_halves && row_parts == 2) ? (1 - p) : p;
++        const int src_p = (copy_res.swap_row_halves && row_parts == 2) ? (1 - p) : p;
 +        const int src_r0 = src_p * part_rows + tp_rank * half_part;
 +        const int dst_r0 = p * half_part;
-+        read_tensor_slice(*res.file, codes, std::size_t(src_r0) * row_bytes,
++        read_tensor_slice(*copy_res.file, codes, std::size_t(src_r0) * row_bytes,
 +                          host_codes.data() + std::size_t(dst_r0) * row_bytes, std::size_t(half_part) * row_bytes);
 +        if (sc_view) {
-+          read_tensor_slice(*res.file, *sc_view, std::size_t(src_r0) * sizeof(float),
++          read_tensor_slice(*copy_res.file, *sc_view, std::size_t(src_r0) * sizeof(float),
 +                            host_scale.data() + dst_r0, std::size_t(half_part) * sizeof(float));
 +        }
 +      }
++      if (target == Format::int8 && codes.dtype == Dtype::i8 && l.checkpoint_owner &&
++          copy_res.file == l.checkpoint_owner.get() && !l.block_stage && !l.block_host_direct) {
++        const ByteSource c_src = copy_res.file->slice(codes);
++        const ByteSource s_src = copy_res.file->slice(*sc_view);
++        if (c_src.file && s_src.file && sc_view->dtype == Dtype::f32) borrow_col_copy = true;
++      }
 +    } else {
 +      std::vector<std::byte> full_codes(codes.bytes);
-+      read_tensor_slice(*res.file, codes, 0, full_codes.data(), codes.bytes);
++      read_tensor_slice(*copy_res.file, codes, 0, full_codes.data(), codes.bytes);
 +      std::vector<float> full_scale;
 +      if (target == Format::int8) {
 +        full_scale.resize(std::size_t(linear.rows));
-+        read_tensor_slice(*res.file, res.file->at(res.name + "_scale"), 0, full_scale.data(),
++        read_tensor_slice(*copy_res.file, copy_res.file->at(copy_res.name + "_scale"), 0, full_scale.data(),
 +                          full_scale.size() * sizeof(float));
 +      }
-+      slice_from_full(full_codes.data(), full_scale.empty() ? nullptr : full_scale.data(), res.swap_row_halves);
++      slice_from_full(full_codes.data(), full_scale.empty() ? nullptr : full_scale.data(), copy_res.swap_row_halves);
 +    }
++    l.slice_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
 +  } else {
++    const auto t_f0 = std::chrono::steady_clock::now();
 +    linear::Weight in = wrap_weight(l.stage, stored, linear.rows, linear.cols);
 +    upload_linear_stored(l, linear, stored, in);
 +    linear::dequantize_weight(stored, in, l.values, l.stream);
 +    const std::vector<lora::Factors> factors =
 +        lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
-+    (use_fp32_fold(stored, target) ? lora::fold_int8_fp32 : lora::fold)(
-+        l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
-+    Arena full_tmp;
-+    const std::size_t full_bytes = linear::weight_bytes(target, linear.rows, linear.cols);
-+    full_tmp.resize(full_bytes);
-+    const linear::Weight full_w = wrap_weight(full_tmp.at(0), target, linear.rows, linear.cols);
++    if (use_fp32_fold(stored, target)) {
++      bool used_fp32 = false;
++      lora::fold_int8_fp32(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes,
++                           &used_fp32);
++      if (!factors.empty()) {
++        if (used_fp32) ++l.fold_fp32_count;
++        else ++l.fold_bf16_count;
++      }
++    } else {
++      lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
++      if (!factors.empty()) ++l.fold_bf16_count;
++    }
++    Arena fallback_tmp;
++    void* full_out_ptr = l.fold_out_stage;
++    if (!full_out_ptr) {
++      const std::size_t full_bytes = linear::weight_bytes(target, linear.rows, linear.cols);
++      fallback_tmp.resize(full_bytes);
++      full_out_ptr = fallback_tmp.at(0);
++    }
++    const linear::Weight full_w = wrap_weight(full_out_ptr, target, linear.rows, linear.cols);
 +    linear::quantize_weight(target, l.values,
 +                            is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt,
 +                            full_w, l.stream);
 +    const std::size_t full_codes_bytes = std::size_t(linear.rows) * std::size_t(linear.cols) * elem_bytes;
 +    std::vector<std::byte> full_codes(full_codes_bytes);
 +    std::vector<float> full_scale(target == Format::int8 ? std::size_t(linear.rows) : 0);
-+    CUDA_CHECK(cudaMemcpyAsync(full_codes.data(), full_w.codes, full_codes_bytes, cudaMemcpyDeviceToHost, l.stream));
++    if (l.uploader && full_codes_bytes >= (std::size_t(4) << 20)) {
++      l.uploader->download(full_codes.data(), full_w.codes, full_codes_bytes, l.stream);
++    } else {
++      CUDA_CHECK(cudaMemcpyAsync(full_codes.data(), full_w.codes, full_codes_bytes, cudaMemcpyDeviceToHost, l.stream));
++    }
 +    if (full_w.scale) {
 +      CUDA_CHECK(cudaMemcpyAsync(full_scale.data(), full_w.scale, full_scale.size() * sizeof(float),
 +                                 cudaMemcpyDeviceToHost, l.stream));
 +    }
 +    gpu::sync_download(l.stream);
++    l.fold_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
++
++    const auto t_s0 = std::chrono::steady_clock::now();
 +    slice_from_full(full_codes.data(), full_scale.empty() ? nullptr : full_scale.data(), false);
++    if (peer_stash_out) {
++      peer_stash_out->rows = out_rows;
++      peer_stash_out->cols = out_cols;
++      slice_from_full_into(full_codes.data(), full_scale.empty() ? nullptr : full_scale.data(), false, 1 - tp_rank,
++                           peer_stash_out->codes, peer_stash_out->scale);
++    }
++    l.slice_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s0).count();
 +  }
 +
++  const auto t_u0 = std::chrono::steady_clock::now();
 +  linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, out_rows, out_cols)), target, out_rows, out_cols);
 +  upload(l, out.codes, host_codes.data(), host_codes.size());
 +  if (out.scale) upload(l, out.scale, host_scale.data(), host_scale.size() * sizeof(float));
 +  if (!l.block_host_direct && !l.uploader) gpu::sync_setup(l.stream);
++  if (borrow_col_copy) {
++    const TensorView& codes = copy_res.file->at(copy_res.name);
++    const TensorView& sc_view = copy_res.file->at(copy_res.name + "_scale");
++    const ByteSource c_src = copy_res.file->slice(codes);
++    const ByteSource s_src = copy_res.file->slice(sc_view);
++    const std::shared_ptr<const os::MappedFile> c_map{l.checkpoint_owner, c_src.file};
++    const std::shared_ptr<const os::MappedFile> s_map{l.checkpoint_owner, s_src.file};
++    const std::size_t codes_base_off = reinterpret_cast<std::uintptr_t>(out.codes) - l.heap.base_address();
++    const std::size_t scale_base_off = reinterpret_cast<std::uintptr_t>(out.scale) - l.heap.base_address();
++    const int part_rows = linear.rows / row_parts;
++    const int half_part = part_rows / 2;
++    const std::size_t row_bytes = std::size_t(linear.cols) * elem_bytes;
++    for (int p = 0; p < row_parts; ++p) {
++      const int src_p = (copy_res.swap_row_halves && row_parts == 2) ? (1 - p) : p;
++      const int src_r0 = src_p * part_rows + tp_rank * half_part;
++      const int dst_r0 = p * half_part;
++      l.heap.borrow_range(codes_base_off + std::size_t(dst_r0) * row_bytes, std::size_t(half_part) * row_bytes, c_map,
++                          c_src.offset_bytes + std::size_t(src_r0) * row_bytes);
++      l.heap.borrow_range(scale_base_off + std::size_t(dst_r0) * sizeof(float), std::size_t(half_part) * sizeof(float),
++                          s_map, s_src.offset_bytes + std::size_t(src_r0) * sizeof(float));
++    }
++  }
++  l.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_u0).count();
 +  return out;
  }
  
  linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
-@@ -104,7 +250,8 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
+@@ -99,15 +417,55 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
+   }
+   linear::Weight in = wrap_weight(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
+                                   stored, linear.rows, linear.cols);
++  const auto t_lin0 = std::chrono::steady_clock::now();
+   upload_linear_stored(l, linear, stored, in);
+-  if (is_copy) return in;
++  if (is_copy) {
++    if (!l.block_stage && !l.block_host_direct && (target == Format::bf16 || target == Format::int8) &&
++        l.checkpoint_owner) {
++      const ResolvedTensor res = resolve_tensor(l, strip_diffusion_prefix(linear.key) + ".weight", false);
++      const TensorView& codes = res.file->at(res.name);
++      if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves) {
++        if (target == Format::bf16 && codes.dtype == Dtype::bf16) {
++          const ByteSource c_src = res.file->slice(codes);
++          if (c_src.file) {
++            const std::size_t off = reinterpret_cast<std::uintptr_t>(in.codes) - l.heap.base_address();
++            l.heap.borrow_range(off, codes.bytes, {l.checkpoint_owner, c_src.file}, c_src.offset_bytes);
++          }
++        } else if (target == Format::int8 && codes.dtype == Dtype::i8 && in.scale) {
++          const TensorView& sc = res.file->at(res.name + "_scale");
++          const ByteSource c_src = res.file->slice(codes);
++          const ByteSource s_src = res.file->slice(sc);
++          if (c_src.file && s_src.file && sc.dtype == Dtype::f32) {
++            const std::size_t c_off = reinterpret_cast<std::uintptr_t>(in.codes) - l.heap.base_address();
++            const std::size_t s_off = reinterpret_cast<std::uintptr_t>(in.scale) - l.heap.base_address();
++            l.heap.borrow_range(c_off, codes.bytes, {l.checkpoint_owner, c_src.file}, c_src.offset_bytes);
++            l.heap.borrow_range(s_off, sc.bytes, {l.checkpoint_owner, s_src.file}, s_src.offset_bytes);
++          }
++        }
++      }
++    }
++    l.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lin0).count();
++    return in;
++  }
    linear::dequantize_weight(stored, in, l.values, l.stream);
    const std::vector<lora::Factors> factors =
        lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
 -  lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
-+  (use_fp32_fold(stored, target) ? lora::fold_int8_fp32 : lora::fold)(
-+        l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
++  if (use_fp32_fold(stored, target)) {
++    bool used_fp32 = false;
++    lora::fold_int8_fp32(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes,
++                         &used_fp32);
++    if (!factors.empty()) {
++      if (used_fp32) ++l.fold_fp32_count;
++      else ++l.fold_bf16_count;
++    }
++  } else {
++    lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
++    if (!factors.empty()) ++l.fold_bf16_count;
++  }
    const linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
    linear::quantize_weight(target, l.values, is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt,
                            out, l.stream);
-@@ -532,7 +679,7 @@ std::size_t load_arena_floor_bytes(const Model& model) {
++  l.fold_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lin0).count();
+   return out;
+ }
+ 
+@@ -532,7 +890,7 @@ std::size_t load_arena_floor_bytes(const Model& model) {
    const H3Mode floor_mode{.qkv_chunk = linear::is_quantized(model.profile.precision.weights) ? 2048 : 0,
                            .skip_reuse = true, .ring_mode = RingMode::linear_2slot};
    const DitScratchBytes sc = measure_dit_scratch(model, 8192, 256, 0, {}, 8192, floor_mode);
@@ -10374,7 +10708,19 @@ index 2bcf66f..e5df5e7 100644
           std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
  }
  
-@@ -684,6 +831,21 @@ void load_output_head(const detail::Load& l, std::string_view prefix, int out_di
+@@ -589,9 +947,10 @@ struct ResidencyPlan {
+   std::size_t branch_non_block_bytes = 0;
+   bool offload_refiner = false;
+   std::size_t ref_value_bytes = 0, ref_stage_bytes = 0, ref_factor_bytes = 0, ref_out_bytes = 0;
+-  std::size_t blk_value_bytes = 0, blk_stage_bytes = 0, blk_factor_bytes = 0;
++  std::size_t blk_value_bytes = 0, blk_stage_bytes = 0, blk_factor_bytes = 0, blk_max_out_bytes = 0;
+   std::size_t adaln_value_bytes = 0, adaln_stage_bytes = 0, adaln_factor_bytes = 0;
+   bool blk_needs_fold_or_convert = false;
++  bool adaln_needs_fold = false;
+ };
+ 
+ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, const Safetensors& file, const Model& model,
+@@ -684,6 +1043,21 @@ void load_output_head(const detail::Load& l, std::string_view prefix, int out_di
    bias = static_cast<const float*>(dev_b);
  }
  
@@ -10396,43 +10742,180 @@ index 2bcf66f..e5df5e7 100644
  void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weights& w) {
    using bf16 = __nv_bfloat16;
    w.adaln_unpruned = bool(l.unpruned_adaln);
-@@ -754,10 +916,15 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
+@@ -753,11 +1127,23 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
+   std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes();
    std::size_t refiner_cond_bytes = 0;
    const Format target = model.profile.precision.weights;
++  const bool is_tp_peer = (model.tp_world > 1 && model.tp_rank > 0);
  
 +  const bool is_sp_mode = (w4a4.tp_world > 1 && w4a4.parallel_mode == ParallelMode::sp);
 +  std::size_t blk_idx = 0;
    for (const lora::Linear& lin : h3_lin.block_gemms()) {
+-    const std::size_t br_bytes = round_up(lora::factor_bytes(stack, lora::Apply::branch, lin.key), std::size_t(256));
 +    const int j = static_cast<int>(blk_idx % 4);
 +    ++blk_idx;
 +    const auto [s_rows, s_cols] = detail::tp_linear_dims(lin, j, w4a4.tp_world, is_sp_mode);
-     const std::size_t br_bytes = round_up(lora::factor_bytes(stack, lora::Apply::branch, lin.key), std::size_t(256));
++    const int shard_world = (is_sp_mode && j != 0) ? 1 : w4a4.tp_world;
++    const int row_parts = (j == 0) ? 3 : 2;
++    const bool is_col_parallel = (j == 0 || j == 2);
++    const std::size_t br_bytes = round_up(
++        lora::factor_bytes_sharded(stack, lora::Apply::branch, lin.key, lin.rows, lin.cols, row_parts, shard_world,
++                                   w4a4.tp_rank, is_col_parallel),
++        std::size_t(256));
      plan.expected_branch_bytes += br_bytes;
 -    total_blocks_est += linear::weight_bytes(target, lin.rows, lin.cols);
 +    total_blocks_est += linear::weight_bytes(target, s_rows, s_cols);
      if (self_contained) continue;
      const Format stored = detail::check_linear(l, lin);
      const std::size_t vbytes = std::size_t(lin.rows) * lin.cols * sizeof(float);
-@@ -846,12 +1013,28 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
-         plan.blk_needs_fold_or_convert
-             ? (plan.blk_value_bytes + plan.blk_stage_bytes + plan.blk_factor_bytes + fold_gemm_bytes)
-             : 0;
+@@ -766,6 +1152,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
+     plan.blk_value_bytes = std::max(plan.blk_value_bytes, vbytes);
+     plan.blk_stage_bytes = std::max(plan.blk_stage_bytes, sbytes);
+     plan.blk_factor_bytes = std::max(plan.blk_factor_bytes, fbytes);
++    plan.blk_max_out_bytes = std::max(plan.blk_max_out_bytes, linear::weight_bytes(target, lin.rows, lin.cols));
+     if (fbytes > 0 || stored != target) plan.blk_needs_fold_or_convert = true;
+   }
+ 
+@@ -789,6 +1176,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
+       plan.adaln_stage_bytes = std::max(plan.adaln_stage_bytes, sbytes);
+       plan.adaln_factor_bytes = std::max(plan.adaln_factor_bytes, fbytes);
+       plan.blk_needs_fold_or_convert = true;
++      plan.adaln_needs_fold = true;
+     }
+   }
+ 
+@@ -812,24 +1200,38 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
+       plan.ref_out_bytes = std::max(plan.ref_out_bytes, linear::weight_bytes(Format::bf16, lin.rows, lin.cols));
+     }
+   };
+-  for (const lora::Linear& lin : h3_lin.refiner_gemms()) scan_non_block(lin, true);
+-  scan_non_block(h3_lin.condition(), true);
+-  for (const lora::Linear& lin : h3_lin.head_io()) scan_non_block(lin, false);
++  if (!is_tp_peer) {
++    for (const lora::Linear& lin : h3_lin.refiner_gemms()) scan_non_block(lin, true);
++    scan_non_block(h3_lin.condition(), true);
++    for (const lora::Linear& lin : h3_lin.head_io()) scan_non_block(lin, false);
++  }
+ 
+   const std::size_t arena_floor = detail::load_arena_floor_bytes(model);
+   plan.offload_refiner = w4a4.force_host_refiner ||
+       (total_blocks_est + refiner_cond_bytes + plan.expected_branch_bytes + arena_floor) > plan.effective_budget_bytes;
++  if (plan.expected_branch_bytes > 0) {
++    log("dit_residency",
++        std::format("rank={} parallel={} expected_branch_mib={:.1f} non_block_branch_mib={:.1f} budget_mib={:.0f}",
++                    model.tp_rank, model.tp_world <= 1 ? "single" : (is_sp_mode ? "sp2" : "tp2"),
++                    double(plan.expected_branch_bytes) / 1048576.0,
++                    double(plan.branch_non_block_bytes) / 1048576.0,
++                    double(plan.effective_budget_bytes) / 1048576.0));
++  }
+   return plan;
+ }
+ 
+ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
+                        bool self_contained_w4a4, bool self_contained_nvfp4, const W4A4LoadOptions& w4a4,
+                        const H3Linears& h3_lin, const ResidencyPlan& plan,
+-                       std::chrono::steady_clock::time_point t_load_start) {
++                       std::chrono::steady_clock::time_point t_load_start,
++                       std::shared_ptr<detail::FoldCacheView>& fold_cache,
++                       std::shared_ptr<detail::SharedPeerShards>& shared_peer, bool allow_cache_build,
++                       std::string& cache_tag_out) {
+   using linear::Format;
+   Weights& w = model.weights;
+   const auto blk_gemms = h3_lin.block_gemms();
+   int resident = block_count;
++  cache_tag_out = "off";
+   if (model.profile.precision.weights == Format::int4 || model.profile.precision.weights == Format::nvfp4) {
+     const bool is_nvfp4 = model.profile.precision.weights == Format::nvfp4;
+     resident = detail::load_quantized_blocks(
+@@ -841,30 +1243,115 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+   } else {
+     const Format target = model.profile.precision.weights;
+     constexpr std::size_t k_fold_gemm_scratch = std::size_t(64) << 20;
+-    const std::size_t fold_gemm_bytes = plan.blk_factor_bytes > 0 ? k_fold_gemm_scratch : 0;
+-    const std::size_t fold_scratch =
+-        plan.blk_needs_fold_or_convert
+-            ? (plan.blk_value_bytes + plan.blk_stage_bytes + plan.blk_factor_bytes + fold_gemm_bytes)
+-            : 0;
 +    const bool is_sp_mode = (w4a4.tp_world > 1 && w4a4.parallel_mode == ParallelMode::sp);
      const std::string load_label = "load:" + checkpoint.filename().string();
-+    if (model.tp_rank == 0 && plan.blk_factor_bytes > 0 && detail::use_fp32_fold(Format::int8, target)) {
-+      int fp32_candidates = 0;
-+      for (const lora::Linear& lin : blk_gemms) {
-+        if (lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0 &&
-+            detail::check_linear(l, lin) == Format::int8) {
-+          ++fp32_candidates;
++    const bool fp32_on = detail::use_fp32_fold(Format::int8, target);
++
++    const bool fold_cache_eligible =
++        (target == Format::int8 && plan.blk_factor_bytes > 0 && !self_contained_w4a4 && !self_contained_nvfp4);
++    detail::FoldBuildStats build_stats{};
++    if (fold_cache_eligible && model.tp_rank == 0 && !fold_cache && allow_cache_build && detail::fold_cache_enabled()) {
++      const detail::FoldCacheLayout layout =
++          (w4a4.tp_world <= 1) ? detail::FoldCacheLayout::single
++                               : (is_sp_mode ? detail::FoldCacheLayout::sp2 : detail::FoldCacheLayout::tp2);
++      const std::string key_hex =
++          detail::compute_h3_fold_cache_key(l.file, l.overlay, l.stack, blk_gemms, layout, fp32_on);
++      const std::filesystem::path cache_dir = detail::fold_cache_dir();
++      fold_cache = detail::try_open_h3_fold_cache(cache_dir, key_hex, layout, fp32_on, blk_gemms);
++      if (fold_cache) {
++        cache_tag_out = "hit";
++      } else {
++        const std::size_t build_gemm_bytes = plan.blk_factor_bytes > 0 ? k_fold_gemm_scratch : 0;
++        l.values = static_cast<float*>(scratch.alloc(plan.blk_value_bytes));
++        l.stage = scratch.alloc(plan.blk_stage_bytes);
++        if (plan.blk_factor_bytes > 0) l.factors = scratch.alloc(plan.blk_factor_bytes);
++        if (build_gemm_bytes > 0) {
++          l.fold_scratch = scratch.alloc(build_gemm_bytes);
++          l.fold_scratch_bytes = build_gemm_bytes;
++        }
++        void* full_out_dev = scratch.alloc(plan.blk_max_out_bytes);
++        fold_cache = detail::build_h3_fold_cache_single_pass(l, blk_gemms, layout, fp32_on, cache_dir, key_hex,
++                                                             full_out_dev, build_stats);
++        gpu::sync_setup(l.stream);
++        scratch.reset();
++        l.values = nullptr, l.stage = nullptr, l.factors = nullptr;
++        l.fold_scratch = nullptr, l.fold_scratch_bytes = 0, l.fold_out_stage = nullptr;
++        if (fold_cache) {
++          cache_tag_out = "miss";
++          l.fold_ms += build_stats.fold_ms;
++          l.slice_io_ms += build_stats.slice_io_ms;
 +        }
 +      }
-+      if (fp32_candidates > 0) {
-+        log("lora_fold",
-+            std::format("h3_int8_fp32=ON (TELA_H3_INT8_FOLD_FP32=1; {} INT8 block matrices eligible for FP32 LoRA accumulation)",
-+                        fp32_candidates));
++    } else if (fold_cache) {
++      cache_tag_out = "hit";
++    }
++
++    const bool use_fold_cache = (fold_cache != nullptr);
++    const bool use_peer_shards =
++        (!use_fold_cache && model.tp_world == 2 && model.tp_rank == 1 && shared_peer != nullptr &&
++         shared_peer->by_idx.size() == blk_gemms.size());
++
++    bool populate_peer_shards = false;
++    if (!use_fold_cache && model.tp_world == 2 && model.tp_rank == 0 && plan.blk_factor_bytes > 0 &&
++        target == Format::int8 && !shared_peer) {
++      std::size_t peer_est = 0;
++      for (std::size_t idx = 0; idx < blk_gemms.size(); ++idx) {
++        const int j = static_cast<int>(idx % 4);
++        const auto [sr, sc] = detail::tp_linear_dims(blk_gemms[idx], j, w4a4.tp_world, is_sp_mode);
++        peer_est += linear::weight_bytes(target, sr, sc);
++      }
++      const std::size_t avail = os::host_mem_info().available_bytes;
++      if (avail > peer_est + (std::size_t(6) << 30)) {
++        shared_peer = std::make_shared<detail::SharedPeerShards>();
++        shared_peer->fp32_enabled = fp32_on;
++        shared_peer->by_idx.resize(blk_gemms.size());
++        populate_peer_shards = true;
 +      }
 +    }
++
++    const bool eff_blk_needs_fold =
++        (use_fold_cache || use_peer_shards) ? plan.adaln_needs_fold : plan.blk_needs_fold_or_convert;
++    const std::size_t eff_val_bytes =
++        (use_fold_cache || use_peer_shards) ? plan.adaln_value_bytes : plan.blk_value_bytes;
++    const std::size_t eff_stage_bytes =
++        (use_fold_cache || use_peer_shards) ? plan.adaln_stage_bytes : plan.blk_stage_bytes;
++    const std::size_t eff_fac_bytes =
++        (use_fold_cache || use_peer_shards) ? plan.adaln_factor_bytes : plan.blk_factor_bytes;
++    const std::size_t fold_gemm_bytes = (eff_blk_needs_fold && eff_fac_bytes > 0) ? k_fold_gemm_scratch : 0;
++    const std::size_t fold_out_bytes =
++        (!use_fold_cache && !use_peer_shards && eff_blk_needs_fold && w4a4.tp_world > 1) ? plan.blk_max_out_bytes : 0;
++    const std::size_t fold_scratch =
++        eff_blk_needs_fold ? (eff_val_bytes + eff_stage_bytes + eff_fac_bytes + fold_gemm_bytes + fold_out_bytes) : 0;
++
      resident = detail::load_dit_blocks(
          model, l, scratch, plan.effective_budget_bytes, fold_scratch,
          [&](int i, int j) {
@@ -10442,19 +10925,88 @@ index 2bcf66f..e5df5e7 100644
 +          return linear::weight_bytes(target, s_rows, s_cols);
          },
          [&](int) {
-           if (plan.blk_needs_fold_or_convert) {
-@@ -864,7 +1047,9 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+-          if (plan.blk_needs_fold_or_convert) {
+-            l.values = static_cast<float*>(scratch.alloc(plan.blk_value_bytes));
+-            l.stage = scratch.alloc(plan.blk_stage_bytes);
+-            if (plan.blk_factor_bytes > 0) l.factors = scratch.alloc(plan.blk_factor_bytes);
++          if (eff_blk_needs_fold) {
++            l.values = static_cast<float*>(scratch.alloc(eff_val_bytes));
++            l.stage = scratch.alloc(eff_stage_bytes);
++            if (eff_fac_bytes > 0) l.factors = scratch.alloc(eff_fac_bytes);
+             if (fold_gemm_bytes > 0) {
+               l.fold_scratch = scratch.alloc(fold_gemm_bytes);
+               l.fold_scratch_bytes = fold_gemm_bytes;
              }
++            if (fold_out_bytes > 0) l.fold_out_stage = scratch.alloc(fold_out_bytes);
            }
          },
 -        [&](int, int, std::size_t idx) { return detail::load_linear(l, blk_gemms[idx], target); },
-+        [&](int, int j, std::size_t idx) {
-+          return detail::load_linear_tp(l, blk_gemms[idx], target, j, w4a4.tp_world, w4a4.tp_rank, is_sp_mode);
++        [&](int i, int j, std::size_t idx) {
++          if (use_fold_cache) {
++            return detail::load_linear_from_fold_cache(l, *fold_cache, i, j, w4a4.tp_rank);
++          }
++          if (use_peer_shards && !shared_peer->by_idx[idx].codes.empty()) {
++            return detail::load_linear_from_peer_shard(l, shared_peer->by_idx[idx], target);
++          }
++          detail::SharedPeerLinear* stash = populate_peer_shards ? &shared_peer->by_idx[idx] : nullptr;
++          return detail::load_linear_tp(l, blk_gemms[idx], target, j, w4a4.tp_world, w4a4.tp_rank, is_sp_mode, stash);
 +        },
          [&](int i) {
            w.blocks[i].format = target;
            if (w4a4.on_calibrate) {
-@@ -929,10 +1114,19 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -872,7 +1359,36 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+             w4a4.on_calibrate(i + 1, block_count, ms, load_label);
+           }
+         },
+-        !plan.blk_needs_fold_or_convert, plan.blk_needs_fold_or_convert, plan.expected_branch_bytes, plan.branch_non_block_bytes);
++        !eff_blk_needs_fold, eff_blk_needs_fold, plan.expected_branch_bytes, plan.branch_non_block_bytes);
++
++    if (populate_peer_shards) {
++      shared_peer->actual_fp32_count = l.fold_fp32_count;
++      shared_peer->actual_bf16_count = l.fold_bf16_count;
++    }
++
++    if (model.tp_rank == 0 && plan.blk_factor_bytes > 0 && target == Format::int8) {
++      std::uint32_t exec_fp32 = l.fold_fp32_count;
++      std::uint32_t exec_bf16 = l.fold_bf16_count;
++      if (cache_tag_out == "hit" && fold_cache) {
++        exec_fp32 = fold_cache->actual_fp32_count;
++        exec_bf16 = fold_cache->actual_bf16_count;
++      } else if (cache_tag_out == "miss") {
++        exec_fp32 = build_stats.actual_fp32_count;
++        exec_bf16 = build_stats.actual_bf16_count;
++      }
++      if (exec_fp32 + exec_bf16 > 0) {
++        if (fp32_on) {
++          log("lora_fold",
++              std::format("h3_int8_fp32=ON (TELA_H3_INT8_FOLD_FP32=1; {} INT8 block matrices executed_fp32={} "
++                          "bf16_fallback={} cache={})",
++                          exec_fp32 + exec_bf16, exec_fp32, exec_bf16, cache_tag_out));
++        } else {
++          log("lora_fold",
++              std::format("h3_int8_fp32=OFF ({} INT8 block matrices executed_fp32={} bf16_fallback={} cache={})",
++                          exec_fp32 + exec_bf16, exec_fp32, exec_bf16, cache_tag_out));
++        }
++      }
++    }
+   }
+ 
+   model.resident_blocks = resident;
+@@ -894,10 +1410,9 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+   }
+ }
+ 
+-}
+-
+-void load(Model& model, const std::filesystem::path& checkpoint, const lora::Stack& stack, cudaStream_t stream,
+-          const W4A4LoadOptions& w4a4) {
++void load_impl(Model& model, const std::filesystem::path& checkpoint, const lora::Stack& stack, cudaStream_t stream,
++               const W4A4LoadOptions& w4a4, std::shared_ptr<detail::FoldCacheView>& fold_cache,
++               std::shared_ptr<detail::SharedPeerShards>& shared_peer, bool allow_cache_build) {
+   using bf16 = __nv_bfloat16;
+   using linear::Format;
+ 
+@@ -929,10 +1444,19 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    model.stream_pieces = {};
    model.heap.reset();
    model.refiner_pinned.reset();
@@ -10474,7 +11026,7 @@ index 2bcf66f..e5df5e7 100644
    const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
    const PddConfig pdd = detail::detect_pdd_config(file, l);
    const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
-@@ -941,7 +1135,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -941,7 +1465,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
  
    Heap scratch;
    void* ref_out_stage = nullptr;
@@ -10483,7 +11035,7 @@ index 2bcf66f..e5df5e7 100644
      l.values = static_cast<float*>(scratch.alloc(plan.ref_value_bytes));
      l.stage = scratch.alloc(plan.ref_stage_bytes);
      if (plan.ref_factor_bytes > 0) {
-@@ -952,46 +1146,50 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -952,60 +1476,65 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
      if (plan.offload_refiner && plan.ref_out_bytes > 0) ref_out_stage = scratch.alloc(plan.ref_out_bytes);
    }
  
@@ -10572,10 +11124,37 @@ index 2bcf66f..e5df5e7 100644
    }
  
    if (scratch.used() > 0) {
-@@ -1016,6 +1214,62 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+     gpu::sync_setup(stream);
+     scratch.reset();
+     l.values = nullptr, l.stage = nullptr, l.factors = nullptr;
+-    l.fold_scratch = nullptr, l.fold_scratch_bytes = 0;
++    l.fold_scratch = nullptr, l.fold_scratch_bytes = 0, l.fold_out_stage = nullptr;
+   }
+ 
+   model.heap.align_granularity();
+   w.non_block_bytes = model.heap.used();
+ 
++  std::string cache_tag = "off";
+   stream_dit_blocks(model, l, scratch, checkpoint, self_contained_w4a4, self_contained_nvfp4, w4a4, h3_lin, plan,
+-                    t_load_start);
++                    t_load_start, fold_cache, shared_peer, allow_cache_build, cache_tag);
+   for (int i = 0; i < block_count; ++i) {
+     w.blocks[i].base_adaln = w.blocks[i].adaln;
+     w.blocks[i].base_adaln_bias = w.blocks[i].adaln_bias;
+@@ -1016,6 +1545,73 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    }
    uploader.drain();
    gpu::sync_setup(stream);
++  {
++    const double rank_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load_start).count();
++    log("dit_load_timing",
++        std::format("rank={} parallel={} cache={} total_s={:.2f} fold_s={:.2f} slice_io_s={:.2f} upload_s={:.2f} "
++                    "resident={}/{} borrowed_mib={:.1f} used_mib={:.1f}",
++                    model.tp_rank, model.tp_world <= 1 ? "single" : (model.is_sp() ? "sp2" : "tp2"), cache_tag, rank_s,
++                    l.fold_ms / 1000.0, l.slice_io_ms / 1000.0, l.upload_ms / 1000.0, model.resident_blocks,
++                    block_count, double(model.heap.borrowed_bytes()) / 1048576.0,
++                    double(model.heap.used()) / 1048576.0));
++  }
 +
 +  if (model.tp_world == 2 && model.tp_rank == 0) {
 +    int dev_count = 0;
@@ -10607,8 +11186,9 @@ index 2bcf66f..e5df5e7 100644
 +      peer_opts.tp_dev0 = dev0;
 +      peer_opts.tp_dev1 = dev1;
 +      peer_opts.on_calibrate = {};
-+      load(*rt->peer, checkpoint, stack, rt->peer_stream, peer_opts);
++      load_impl(*rt->peer, checkpoint, stack, rt->peer_stream, peer_opts, fold_cache, shared_peer, false);
 +    }
++    shared_peer.reset();
 +    model.tp_ref_sms = model.profile.facts.sms;
 +    rt->peer->tp_ref_sms = model.profile.facts.sms;
 +    const PeerTransport tp_tr =
@@ -10635,6 +11215,936 @@ index 2bcf66f..e5df5e7 100644
    if (os::plan_host_tier(file.total_bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
      file.advise_dontneed();
      os::trim_working_set(std::size_t(256) << 20);
+@@ -1023,3 +1619,32 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+ }
+ 
+ }
++
++void load(Model& model, const std::filesystem::path& checkpoint, const lora::Stack& stack, cudaStream_t stream,
++          const W4A4LoadOptions& w4a4) {
++  std::shared_ptr<detail::FoldCacheView> fold_cache;
++  std::shared_ptr<detail::SharedPeerShards> shared_peer;
++  for (int attempt = 0; attempt < 2; ++attempt) {
++    try {
++      load_impl(model, checkpoint, stack, stream, w4a4, fold_cache, shared_peer, true);
++      return;
++    } catch (const detail::CorruptFoldCacheError& e) {
++      gpu::drain_teardown(stream);
++      model.tp_rt.reset();
++      model.stream_pieces = {};
++      model.heap.reset();
++      model.weights.reset();
++      model.refiner_pinned.reset();
++      shared_peer.reset();
++      detail::remove_corrupt_fold_cache(fold_cache);
++      if (attempt == 0) {
++        log("fold_cache",
++            std::format("corruption detected ({}); removed corrupt cache and rebuilding from checkpoint", e.what()));
++        continue;
++      }
++      throw;
++    }
++  }
++}
++
++}
+diff --git a/native/src/models/h3/dit_weights_internal.h b/native/src/models/h3/dit_weights_internal.h
+index 4b6bd07..0515d4f 100644
+--- a/native/src/models/h3/dit_weights_internal.h
++++ b/native/src/models/h3/dit_weights_internal.h
+@@ -49,6 +49,12 @@ struct Load {
+   void* factors = nullptr;
+   void* fold_scratch = nullptr;
+   std::size_t fold_scratch_bytes = 0;
++  void* fold_out_stage = nullptr;
++  mutable std::uint32_t fold_fp32_count = 0;
++  mutable std::uint32_t fold_bf16_count = 0;
++  mutable double fold_ms = 0.0;
++  mutable double slice_io_ms = 0.0;
++  mutable double upload_ms = 0.0;
+ 
+   std::byte* block_stage = nullptr;
+   bool block_host_direct = false;
+@@ -112,6 +118,8 @@ void upload(const Load& l, void* to, const void* from, std::size_t bytes);
+ void upload_batch(const Load& l, std::span<const DevCopy> copies);
+ void read_host_batch(const Load& l, std::span<const HostCopy> copies);
+ void drain_uploader(const Load& l);
++bool use_fp32_fold(linear::Format stored, linear::Format target);
++void upload_linear_stored(const Load& l, const lora::Linear& linear, linear::Format stored, linear::Weight& dst);
+ 
+ template <class T>
+ const T* upload(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
+diff --git a/native/src/models/h3/fold_cache.cpp b/native/src/models/h3/fold_cache.cpp
+new file mode 100644
+index 0000000..a8fe0d9
+--- /dev/null
++++ b/native/src/models/h3/fold_cache.cpp
+@@ -0,0 +1,751 @@
++#include "models/h3/fold_cache.h"
++#include "models/h3/dit_weights_internal.h"
++
++#include "core/check.h"
++#include "core/log.h"
++#include "core/math.h"
++#include "core/parse.h"
++#include "core/sha256.h"
++#include "models/common/quantize.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <format>
++#include <limits>
++#include <utility>
++
++namespace tela::model::detail {
++namespace {
++
++namespace fs = std::filesystem;
++
++constexpr char k_magic[16] = {'T', 'E', 'L', 'A', 'H', '3', 'F', 'O', 'L', 'D', 'C', 'A', 'C', 'H', 'E', '1'};
++constexpr std::uint32_t k_version = 1;
++constexpr std::size_t k_header_bytes = 4096;
++constexpr std::size_t k_align = 256;
++constexpr std::size_t k_default_cap_gib = 48;
++constexpr std::size_t k_min_free_headroom = std::size_t(2) << 30;
++
++struct FileHeader {
++  char magic[16];
++  std::uint32_t version;
++  std::uint32_t layout_mode;
++  std::uint32_t num_entries;
++  std::uint32_t flags;  // bit 0: fp32_enabled
++  std::uint32_t actual_fp32_count;
++  std::uint32_t actual_bf16_count;
++  std::uint64_t total_file_bytes;
++  std::uint64_t table_offset;
++  std::uint64_t table_bytes;
++  std::uint8_t cache_key[32];
++  std::uint8_t table_sha256[32];
++  std::uint8_t header_sha256[32];
++};
++static_assert(sizeof(FileHeader) <= k_header_bytes);
++
++struct FileGuard {
++  std::FILE* fp = nullptr;
++  ~FileGuard() noexcept {
++    if (fp) std::fclose(fp);
++  }
++};
++
++inline std::uint64_t rotl64(std::uint64_t x, int r) noexcept { return (x << r) | (x >> (64 - r)); }
++
++inline std::uint64_t mix64(std::uint64_t z) noexcept {
++  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
++  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
++  return z ^ (z >> 31);
++}
++
++inline std::uint64_t load_u64_le(const std::uint8_t* p) noexcept {
++  std::uint64_t v = 0;
++  std::memcpy(&v, p, sizeof(v));
++  return v;
++}
++
++bool decode_hex32(std::string_view hex, std::uint8_t out[32]) noexcept {
++  if (hex.size() != 64) return false;
++  auto nib = [](char c) noexcept -> int {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    return -1;
++  };
++  for (std::size_t i = 0; i < 32; ++i) {
++    const int hi = nib(hex[2 * i]), lo = nib(hex[2 * i + 1]);
++    if (hi < 0 || lo < 0) return false;
++    out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
++  }
++  return true;
++}
++
++std::array<std::uint64_t, 4> full_content_hash256(const os::MappedFile& mf) {
++  // Stream through 100% of file bytes via 4 independent 64-bit lanes (~8-12 GB/s, zero-copy when mmap'd).
++  std::uint64_t s0 = 0x243F6A8885A308D3ull ^ mf.size();
++  std::uint64_t s1 = 0x13198A2E03707344ull ^ (mf.size() * 0x9E3779B97F4A7C15ull);
++  std::uint64_t s2 = 0xA4093822299F31D0ull;
++  std::uint64_t s3 = 0x082EFA98EC4E6C89ull;
++  auto absorb = [&](const std::uint8_t* p, std::size_t n) {
++    std::size_t off = 0;
++    while (off + 32 <= n) {
++      s0 = rotl64(s0 ^ (load_u64_le(p + off + 0) * 0x9E3779B97F4A7C15ull), 27) * 0xBF58476D1CE4E5B9ull;
++      s1 = rotl64(s1 ^ (load_u64_le(p + off + 8) * 0xBF58476D1CE4E5B9ull), 31) * 0x94D049BB133111EBull;
++      s2 = rotl64(s2 ^ (load_u64_le(p + off + 16) * 0x94D049BB133111EBull), 29) * 0x9E3779B97F4A7C15ull;
++      s3 = rotl64(s3 ^ (load_u64_le(p + off + 24) * 0xD6E8FEB86659FD93ull), 33) * 0xBF58476D1CE4E5B9ull;
++      off += 32;
++    }
++    while (off < n) {
++      const std::uint64_t b = p[off++];
++      s0 = mix64(s0 ^ (b + 0x9E3779B97F4A7C15ull));
++      std::swap(s0, s1);
++    }
++  };
++
++  constexpr std::size_t k_chunk = std::size_t(4) << 20;
++  std::vector<std::byte> buf;
++  for (std::size_t off = 0; off < mf.size(); off += k_chunk) {
++    const std::size_t len = std::min(k_chunk, mf.size() - off);
++    if (mf.data()) {
++      absorb(reinterpret_cast<const std::uint8_t*>(mf.data() + off), len);
++    } else {
++      if (buf.size() < len) buf.resize(len);
++      mf.read_cached(off, buf.data(), len);
++      absorb(reinterpret_cast<const std::uint8_t*>(buf.data()), len);
++    }
++  }
++  return {mix64(s0 ^ s2), mix64(s1 ^ s3), mix64(s2 ^ rotl64(s0, 17)), mix64(s3 ^ rotl64(s1, 23))};
++}
++
++void hash_safetensors_fingerprint(Sha256& h, const Safetensors& st, bool full_file_content) {
++  const std::size_t n_shards = st.shard_count();
++  h.update_val(n_shards);
++  std::vector<std::byte> buf;
++  for (std::size_t s = 0; s < n_shards; ++s) {
++    const os::MappedFile& mf = st.shard(s);
++    const std::uint64_t sz = mf.size();
++    h.update_val(sz);
++    if (sz == 0) continue;
++
++    auto read_span = [&](std::size_t off, std::size_t len) -> const std::byte* {
++      if (mf.data()) return mf.data() + off;
++      if (buf.size() < len) buf.resize(len);
++      mf.read_cached(off, buf.data(), len);
++      return buf.data();
++    };
++
++    // Always hash the complete safetensors JSON header verbatim via SHA-256.
++    std::uint64_t hdr_len = 0;
++    if (sz >= 8) {
++      std::memcpy(&hdr_len, read_span(0, 8), 8);
++      const std::size_t hdr_total = static_cast<std::size_t>(std::min<std::uint64_t>(sz, 8 + std::min<std::uint64_t>(hdr_len, std::uint64_t(64) << 20)));
++      constexpr std::size_t k_step = std::size_t(1) << 20;
++      for (std::size_t off = 0; off < hdr_total; off += k_step) {
++        const std::size_t take = std::min(k_step, hdr_total - off);
++        h.update(read_span(off, take), take);
++      }
++    }
++
++    if (full_file_content) {
++      if (sz <= (std::size_t(64) << 20)) {
++        constexpr std::size_t k_step = std::size_t(4) << 20;
++        for (std::size_t off = 0; off < sz; off += k_step) {
++          const std::size_t take = std::min(k_step, static_cast<std::size_t>(sz - off));
++          h.update(read_span(off, take), take);
++        }
++      } else {
++        const auto d256 = full_content_hash256(mf);
++        h.update(d256.data(), sizeof(d256));
++      }
++    } else {
++      // Checkpoint (~18 GiB): sample 4 deterministic 256 KiB payload windows across the shard.
++      constexpr std::size_t k_win = std::size_t(256) << 10;
++      const std::size_t data_off = (sz >= 8 && 8 + hdr_len < sz) ? static_cast<std::size_t>(8 + hdr_len) : 0;
++      const std::size_t data_len = static_cast<std::size_t>(sz) - data_off;
++      const std::size_t offsets[4] = {
++          data_off,
++          data_off + data_len / 3,
++          data_off + (data_len * 2) / 3,
++          static_cast<std::size_t>(sz) > k_win ? (static_cast<std::size_t>(sz) - k_win) : 0,
++      };
++      for (std::size_t off : offsets) {
++        if (off >= sz) continue;
++        const std::size_t take = std::min(k_win, static_cast<std::size_t>(sz - off));
++        h.update_val(off);
++        h.update(read_span(off, take), take);
++      }
++    }
++  }
++}
++
++void write_all_checked(std::FILE* fp, const void* data, std::size_t bytes) {
++  if (bytes == 0) return;
++  if (std::fwrite(data, 1, bytes, fp) != bytes) throw std::runtime_error("fold_cache: fwrite failed");
++}
++
++void write_pad_to_align(std::FILE* fp, std::uint64_t& pos) {
++  const std::uint64_t next = round_up(pos, std::uint64_t(k_align));
++  const std::uint64_t pad = next - pos;
++  if (pad > 0) {
++    static constexpr std::byte k_zeros[k_align]{};
++    write_all_checked(fp, k_zeros, static_cast<std::size_t>(pad));
++    pos = next;
++  }
++}
++
++void evict_fold_cache_over_cap(const fs::path& dir, const fs::path& keep, std::size_t cap_bytes) noexcept {
++  if (cap_bytes == 0) return;
++  try {
++    std::error_code ec;
++    struct Item {
++      fs::path path;
++      std::size_t bytes = 0;
++      fs::file_time_type mtime{};
++    };
++    std::vector<Item> items;
++    std::size_t total = 0;
++    for (const auto& de : fs::directory_iterator(dir, ec)) {
++      if (ec) break;
++      std::error_code fec;
++      if (!de.is_regular_file(fec) || fec || de.path().extension() != ".telafold") continue;
++      const auto sz = de.file_size(fec);
++      if (fec) continue;
++      const auto mt = de.last_write_time(fec);
++      if (fec) continue;
++      total += static_cast<std::size_t>(sz);
++      items.push_back({de.path(), static_cast<std::size_t>(sz), mt});
++    }
++    if (total <= cap_bytes) return;
++    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
++      return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path;
++    });
++    const fs::path keep_name = keep.filename();
++    for (const Item& it : items) {
++      if (total <= cap_bytes) break;
++      if (it.path.filename() == keep_name) continue;
++      std::error_code rec;
++      if (fs::remove(it.path, rec) || !fs::exists(it.path, rec)) {
++        total = total > it.bytes ? (total - it.bytes) : 0;
++        log("fold_cache", std::format("evicted LRU entry {} ({:.2f} GiB)", it.path.filename().string(),
++                                      double(it.bytes) / double(std::size_t(1) << 30)));
++      }
++    }
++  } catch (...) {
++  }
++}
++
++void sweep_stale_fold_temps(const fs::path& dir) noexcept {
++  try {
++    std::error_code ec;
++    if (!fs::is_directory(dir, ec) || ec) return;
++    for (const auto& de : fs::directory_iterator(dir, ec)) {
++      if (ec) break;
++      const std::string name = de.path().filename().string();
++      if (name.find(".telafold.tmp.") != std::string::npos) {
++        std::error_code rec;
++        fs::remove(de.path(), rec);
++      }
++    }
++  } catch (...) {
++  }
++}
++
++std::uint32_t expected_entry_count(FoldCacheLayout layout, std::size_t num_linears) noexcept {
++  switch (layout) {
++    case FoldCacheLayout::single: return static_cast<std::uint32_t>(num_linears);
++    case FoldCacheLayout::tp2: return static_cast<std::uint32_t>(num_linears * 2);
++    case FoldCacheLayout::sp2: return static_cast<std::uint32_t>((num_linears / 4) * 5);
++  }
++  return 0;
++}
++
++std::pair<int, int> layout_linear_dims(const lora::Linear& lin, int j, FoldCacheLayout layout) noexcept {
++  if (layout == FoldCacheLayout::single) return {lin.rows, lin.cols};
++  if (layout == FoldCacheLayout::sp2) return (j == 0) ? std::pair<int, int>{lin.rows / 2, lin.cols}
++                                                      : std::pair<int, int>{lin.rows, lin.cols};
++  if (j == 0 || j == 2) return {lin.rows / 2, lin.cols};
++  return {lin.rows, lin.cols / 2};
++}
++
++void slice_int8_for_rank(const std::byte* full_codes, const float* full_scale, const lora::Linear& linear, int j,
++                         int rank, bool is_col_parallel, int row_parts, std::vector<std::byte>& dst_codes,
++                         std::vector<float>& dst_scale) {
++  if (is_col_parallel) {
++    const int part_rows = linear.rows / row_parts;
++    const int half_part = part_rows / 2;
++    const int out_rows = row_parts * half_part;
++    const std::size_t row_bytes = std::size_t(linear.cols);
++    dst_codes.resize(std::size_t(out_rows) * row_bytes);
++    dst_scale.resize(std::size_t(out_rows));
++    for (int p = 0; p < row_parts; ++p) {
++      const int src_r0 = p * part_rows + rank * half_part;
++      const int dst_r0 = p * half_part;
++      std::memcpy(dst_codes.data() + std::size_t(dst_r0) * row_bytes,
++                  full_codes + std::size_t(src_r0) * row_bytes, std::size_t(half_part) * row_bytes);
++      std::memcpy(dst_scale.data() + dst_r0, full_scale + src_r0, std::size_t(half_part) * sizeof(float));
++    }
++  } else {
++    const int out_cols = linear.cols / 2;
++    const std::size_t src_row_bytes = std::size_t(linear.cols);
++    const std::size_t dst_row_bytes = std::size_t(out_cols);
++    const std::size_t col_off_bytes = std::size_t(rank) * dst_row_bytes;
++    dst_codes.resize(std::size_t(linear.rows) * dst_row_bytes);
++    dst_scale.resize(std::size_t(linear.rows));
++    for (int r = 0; r < linear.rows; ++r) {
++      std::memcpy(dst_codes.data() + std::size_t(r) * dst_row_bytes,
++                  full_codes + std::size_t(r) * src_row_bytes + col_off_bytes, dst_row_bytes);
++    }
++    std::memcpy(dst_scale.data(), full_scale, std::size_t(linear.rows) * sizeof(float));
++  }
++}
++
++}  // namespace
++
++std::uint64_t fold_hash64(const void* data, std::size_t len, std::uint64_t seed) noexcept {
++  const auto* p = static_cast<const std::uint8_t*>(data);
++  std::uint64_t s0 = seed ^ (len * 0x9E3779B97F4A7C15ull);
++  std::uint64_t s1 = (seed + 0xBF58476D1CE4E5B9ull) ^ 0x94D049BB133111EBull;
++  std::uint64_t s2 = seed ^ 0xA4093822299F31D0ull;
++  std::uint64_t s3 = seed ^ 0x082EFA98EC4E6C89ull;
++  std::size_t off = 0;
++  while (off + 32 <= len) {
++    s0 = rotl64(s0 ^ (load_u64_le(p + off + 0) * 0x9E3779B97F4A7C15ull), 27) * 0xBF58476D1CE4E5B9ull;
++    s1 = rotl64(s1 ^ (load_u64_le(p + off + 8) * 0xBF58476D1CE4E5B9ull), 31) * 0x94D049BB133111EBull;
++    s2 = rotl64(s2 ^ (load_u64_le(p + off + 16) * 0x94D049BB133111EBull), 29) * 0x9E3779B97F4A7C15ull;
++    s3 = rotl64(s3 ^ (load_u64_le(p + off + 24) * 0xD6E8FEB86659FD93ull), 33) * 0xBF58476D1CE4E5B9ull;
++    off += 32;
++  }
++  while (off + 8 <= len) {
++    s0 = mix64(s0 ^ load_u64_le(p + off));
++    std::swap(s0, s1);
++    off += 8;
++  }
++  while (off < len) {
++    s2 = mix64(s2 ^ (std::uint64_t(p[off++]) + 0x9E3779B97F4A7C15ull));
++  }
++  return mix64(s0 ^ rotl64(s1, 13) ^ rotl64(s2, 29) ^ rotl64(s3, 47));
++}
++
++bool fold_cache_enabled() noexcept {
++  const std::string env = parse::ascii_lower(std::string(parse::trim(os::env_var("TELA_FOLD_CACHE"))));
++  if (env == "0" || env == "off" || env == "false") return false;
++  return true;
++}
++
++fs::path fold_cache_dir() {
++  if (const std::string env = os::env_var("TELA_FOLD_CACHE_DIR"); !env.empty()) {
++    return parse::path_from_utf8(env);
++  }
++  return parse::default_cache_dir() / "h3_fold_cache";
++}
++
++std::size_t fold_cache_max_bytes() noexcept {
++  const std::string env = std::string(parse::trim(os::env_var("TELA_FOLD_CACHE_MAX_GB")));
++  if (!env.empty()) {
++    char* end = nullptr;
++    const double gb = std::strtod(env.c_str(), &end);
++    if (end && *end == '\0' && gb >= 0.0) {
++      return static_cast<std::size_t>(gb * double(std::size_t(1) << 30));
++    }
++  }
++  return k_default_cap_gib * (std::size_t(1) << 30);
++}
++
++const FoldCacheEntry* FoldCacheView::find(int block_idx, int linear_j, int rank) const noexcept {
++  const std::uint32_t bit = (rank == 0) ? 1u : 2u;
++  for (const FoldCacheEntry& e : entries) {
++    if (e.block_idx == std::uint32_t(block_idx) && e.linear_j == std::uint32_t(linear_j) && (e.rank_mask & bit)) {
++      return &e;
++    }
++  }
++  return nullptr;
++}
++
++void FoldCacheView::verify_entry(const FoldCacheEntry& e, const void* codes_ptr, const void* scale_ptr) const {
++  const std::uint64_t ch = fold_hash64(codes_ptr, static_cast<std::size_t>(e.codes_bytes));
++  const std::uint64_t sh = fold_hash64(scale_ptr, static_cast<std::size_t>(e.scale_bytes));
++  if (ch != e.codes_hash64 || sh != e.scale_hash64) {
++    throw CorruptFoldCacheError(
++        path, std::format("fold_cache checksum mismatch at block={} j={} rank_mask={}", e.block_idx, e.linear_j,
++                          e.rank_mask));
++  }
++}
++
++std::string compute_h3_fold_cache_key(const Safetensors& ckpt, const Safetensors* overlay, const lora::Stack& stack,
++                                      std::span<const lora::Linear> blk_gemms, FoldCacheLayout layout,
++                                      bool fp32_enabled) {
++  Sha256 h;
++  h.update_len_str("tela_h3_int8_fold_cache_v1");
++  const std::uint32_t layout_u32 = static_cast<std::uint32_t>(layout);
++  const std::uint32_t fp32_u32 = fp32_enabled ? 1u : 0u;
++  const std::uint32_t blk_cnt = static_cast<std::uint32_t>(block_count);
++  const std::uint32_t hid_u32 = static_cast<std::uint32_t>(hidden);
++  const std::uint32_t heads_u32 = static_cast<std::uint32_t>(heads);
++  const std::uint32_t hdim_u32 = static_cast<std::uint32_t>(head_dim);
++  h.update_val(layout_u32).update_val(fp32_u32).update_val(blk_cnt).update_val(hid_u32).update_val(heads_u32)
++      .update_val(hdim_u32);
++
++  hash_safetensors_fingerprint(h, ckpt, false);
++  const std::uint8_t has_ov = overlay ? 1u : 0u;
++  h.update_val(has_ov);
++  if (overlay) hash_safetensors_fingerprint(h, *overlay, true);
++
++  std::uint32_t fold_file_count = 0;
++  for (const lora::File& lf : stack.files) {
++    if (lf.apply == lora::Apply::fold && lf.strength != 0.f) ++fold_file_count;
++  }
++  h.update_val(fold_file_count);
++  for (std::size_t idx = 0; idx < stack.files.size(); ++idx) {
++    const lora::File& lf = stack.files[idx];
++    if (lf.apply != lora::Apply::fold || lf.strength == 0.f) continue;
++    std::uint32_t str_bits = 0;
++    std::memcpy(&str_bits, &lf.strength, sizeof(str_bits));
++    h.update_val(str_bits);
++    hash_safetensors_fingerprint(h, stack.maps[idx], true);
++  }
++
++  const std::uint32_t n_lin = static_cast<std::uint32_t>(blk_gemms.size());
++  h.update_val(n_lin);
++  for (const lora::Linear& lin : blk_gemms) {
++    const std::uint32_t seed = lora::seed_of(lin.key);
++    const std::uint64_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, lin.key);
++    h.update_len_str(lin.key).update_val(lin.rows).update_val(lin.cols).update_val(seed).update_val(fbytes);
++  }
++  return h.hex();
++}
++
++std::shared_ptr<FoldCacheView> try_open_h3_fold_cache(const fs::path& cache_dir, const std::string& key_hex,
++                                                      FoldCacheLayout layout, bool fp32_enabled,
++                                                      std::span<const lora::Linear> blk_gemms) {
++  std::uint8_t want_key[32]{};
++  if (!decode_hex32(key_hex, want_key)) return nullptr;
++  sweep_stale_fold_temps(cache_dir);
++  const fs::path path = cache_dir / (key_hex + ".telafold");
++  std::error_code ec;
++  if (!fs::is_regular_file(path, ec) || ec) return nullptr;
++
++  auto remove_bad = [&](std::string_view reason) {
++    log("fold_cache", std::format("discarding invalid cache {} ({})", path.filename().string(), reason));
++    std::error_code rec;
++    fs::remove(path, rec);
++  };
++
++  std::shared_ptr<os::MappedFile> mf;
++  try {
++    mf = std::make_shared<os::MappedFile>(path);
++  } catch (const std::exception& e) {
++    remove_bad(e.what());
++    return nullptr;
++  }
++
++  const std::uint64_t fsize = mf->size();
++  if (fsize < k_header_bytes) {
++    mf.reset();
++    remove_bad("truncated header");
++    return nullptr;
++  }
++
++  FileHeader hdr{};
++  if (mf->data()) {
++    std::memcpy(&hdr, mf->data(), sizeof(hdr));
++  } else {
++    mf->read_cached(0, &hdr, sizeof(hdr));
++  }
++
++  const std::uint32_t want_entries = expected_entry_count(layout, blk_gemms.size());
++  const std::uint32_t want_flags = fp32_enabled ? 1u : 0u;
++  if (std::memcmp(hdr.magic, k_magic, sizeof(k_magic)) != 0 || hdr.version != k_version ||
++      hdr.layout_mode != static_cast<std::uint32_t>(layout) || hdr.num_entries != want_entries ||
++      hdr.flags != want_flags || hdr.total_file_bytes != fsize ||
++      std::memcmp(hdr.cache_key, want_key, 32) != 0 || hdr.table_offset != k_header_bytes ||
++      hdr.table_bytes != std::uint64_t(want_entries) * sizeof(FoldCacheEntry) ||
++      hdr.table_offset + hdr.table_bytes > fsize) {
++    mf.reset();
++    remove_bad("header/key/size mismatch");
++    return nullptr;
++  }
++
++  const auto got_hdr_sha = Sha256::bytes(&hdr, offsetof(FileHeader, header_sha256));
++  if (std::memcmp(got_hdr_sha.data(), hdr.header_sha256, 32) != 0) {
++    mf.reset();
++    remove_bad("header sha256 mismatch");
++    return nullptr;
++  }
++
++  std::vector<FoldCacheEntry> entries(want_entries);
++  if (mf->data()) {
++    std::memcpy(entries.data(), mf->data() + hdr.table_offset, static_cast<std::size_t>(hdr.table_bytes));
++  } else {
++    mf->read_cached(static_cast<std::size_t>(hdr.table_offset), entries.data(), static_cast<std::size_t>(hdr.table_bytes));
++  }
++
++  const auto got_tbl_sha = Sha256::bytes(entries.data(), static_cast<std::size_t>(hdr.table_bytes));
++  if (std::memcmp(got_tbl_sha.data(), hdr.table_sha256, 32) != 0) {
++    mf.reset();
++    remove_bad("entry table sha256 mismatch");
++    return nullptr;
++  }
++
++  for (const FoldCacheEntry& e : entries) {
++    if (e.block_idx >= std::uint32_t(block_count) || e.linear_j >= 4u) {
++      mf.reset();
++      remove_bad("out-of-range block/j");
++      return nullptr;
++    }
++    const lora::Linear& lin = blk_gemms[std::size_t(e.block_idx) * 4 + e.linear_j];
++    const auto [exp_r, exp_c] = layout_linear_dims(lin, int(e.linear_j), layout);
++    const std::uint64_t exp_cb = std::uint64_t(exp_r) * std::uint64_t(exp_c);
++    const std::uint64_t exp_sb = std::uint64_t(exp_r) * sizeof(float);
++    if (e.rows != exp_r || e.cols != exp_c || e.codes_bytes != exp_cb || e.scale_bytes != exp_sb ||
++        (e.codes_offset % k_align) != 0 || (e.scale_offset % k_align) != 0 ||
++        e.codes_offset > fsize || e.codes_bytes > fsize - e.codes_offset ||
++        e.scale_offset > fsize || e.scale_bytes > fsize - e.scale_offset) {
++      mf.reset();
++      remove_bad("entry bounds/alignment mismatch");
++      return nullptr;
++    }
++  }
++
++  // Touch mtime for LRU tracking (best-effort).
++  fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
++
++  auto view = std::make_shared<FoldCacheView>();
++  view->path = path;
++  view->key_hex = key_hex;
++  view->layout = layout;
++  view->fp32_enabled = fp32_enabled;
++  view->actual_fp32_count = hdr.actual_fp32_count;
++  view->actual_bf16_count = hdr.actual_bf16_count;
++  view->file = std::move(mf);
++  view->entries = std::move(entries);
++  return view;
++}
++
++std::shared_ptr<FoldCacheView> build_h3_fold_cache_single_pass(
++    const Load& l, std::span<const lora::Linear> blk_gemms, FoldCacheLayout layout, bool fp32_enabled,
++    const fs::path& cache_dir, const std::string& key_hex, void* full_out_dev, FoldBuildStats& stats_out) {
++  std::uint8_t key_bytes[32]{};
++  if (!decode_hex32(key_hex, key_bytes)) return nullptr;
++
++  std::error_code ec;
++  fs::create_directories(cache_dir, ec);
++  if (ec) {
++    log("fold_cache", std::format("skip build: cannot create dir {} ({})", cache_dir.string(), ec.message()));
++    return nullptr;
++  }
++  sweep_stale_fold_temps(cache_dir);
++
++  // Estimate total cache file bytes (single, tp2, sp2 all store ~18.5 GiB deduplicated).
++  std::uint64_t est_bytes = k_header_bytes + round_up(std::uint64_t(expected_entry_count(layout, blk_gemms.size())) *
++                                                          sizeof(FoldCacheEntry),
++                                                      std::uint64_t(k_align));
++  for (const lora::Linear& lin : blk_gemms) {
++    est_bytes += round_up(std::uint64_t(lin.rows) * std::uint64_t(lin.cols), std::uint64_t(k_align)) +
++                 round_up(std::uint64_t(lin.rows) * sizeof(float), std::uint64_t(k_align)) + 2 * k_align;
++  }
++  const std::size_t cap_bytes = fold_cache_max_bytes();
++  if (cap_bytes > 0 && est_bytes > cap_bytes) {
++    log("fold_cache", std::format("skip build: cache entry ({:.2f} GiB) exceeds TELA_FOLD_CACHE_MAX_GB ({:.2f} GiB)",
++                                  double(est_bytes) / double(std::size_t(1) << 30),
++                                  double(cap_bytes) / double(std::size_t(1) << 30)));
++    return nullptr;
++  }
++  const fs::space_info sp = fs::space(cache_dir, ec);
++  if (ec || sp.available < est_bytes + k_min_free_headroom) {
++    const double need_gib = double(est_bytes + k_min_free_headroom) / double(std::size_t(1) << 30);
++    const double avail_gib = ec ? 0.0 : (double(sp.available) / double(std::size_t(1) << 30));
++    log("fold_cache", std::format("skip build: insufficient disk in {} (need {:.1f} GiB, avail {:.1f} GiB)",
++                                  cache_dir.string(), need_gib, avail_gib));
++    return nullptr;
++  }
++
++  static std::atomic<std::uint64_t> s_seq{0};
++  const fs::path final_path = cache_dir / (key_hex + ".telafold");
++  const fs::path tmp_path = cache_dir / std::format("{}.telafold.tmp.{}.{}", key_hex, os::process_id(),
++                                                    s_seq.fetch_add(1, std::memory_order_relaxed));
++
++  const std::uint32_t n_entries = expected_entry_count(layout, blk_gemms.size());
++  const std::uint64_t table_bytes = std::uint64_t(n_entries) * sizeof(FoldCacheEntry);
++  std::vector<FoldCacheEntry> entries;
++  entries.reserve(n_entries);
++
++  std::vector<std::byte> full_codes;
++  std::vector<float> full_scale;
++  std::vector<std::byte> slice_codes;
++  std::vector<float> slice_scale;
++
++  try {
++    FileGuard fg{os::open_file_write(tmp_path)};
++    if (!fg.fp) throw std::runtime_error("cannot open temp file");
++
++    // Reserve header + entry table space upfront.
++    std::vector<std::byte> init_zeros(k_header_bytes + round_up(static_cast<std::size_t>(table_bytes), k_align));
++    write_all_checked(fg.fp, init_zeros.data(), init_zeros.size());
++    std::uint64_t file_pos = init_zeros.size();
++
++    auto write_entry = [&](int blk, int j, std::uint32_t rank_mask, int rows, int cols, const std::byte* c_ptr,
++                           std::size_t c_bytes, const float* s_ptr, std::size_t s_count) {
++      const auto t_io0 = std::chrono::steady_clock::now();
++      write_pad_to_align(fg.fp, file_pos);
++      const std::uint64_t c_off = file_pos;
++      write_all_checked(fg.fp, c_ptr, c_bytes);
++      file_pos += c_bytes;
++
++      write_pad_to_align(fg.fp, file_pos);
++      const std::uint64_t s_off = file_pos;
++      const std::size_t s_bytes = s_count * sizeof(float);
++      write_all_checked(fg.fp, s_ptr, s_bytes);
++      file_pos += s_bytes;
++
++      FoldCacheEntry e{};
++      e.block_idx = static_cast<std::uint32_t>(blk);
++      e.linear_j = static_cast<std::uint32_t>(j);
++      e.rank_mask = rank_mask;
++      e.rows = rows;
++      e.cols = cols;
++      e.codes_offset = c_off;
++      e.codes_bytes = c_bytes;
++      e.scale_offset = s_off;
++      e.scale_bytes = s_bytes;
++      e.codes_hash64 = fold_hash64(c_ptr, c_bytes);
++      e.scale_hash64 = fold_hash64(s_ptr, s_bytes);
++      entries.push_back(e);
++      stats_out.slice_io_ms +=
++          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
++    };
++
++    for (int i = 0; i < block_count; ++i) {
++      for (int j = 0; j < 4; ++j) {
++        const lora::Linear& lin = blk_gemms[std::size_t(i) * 4 + j];
++        const linear::Format stored = check_linear(l, lin);
++        const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
++        const std::size_t full_c_bytes = std::size_t(lin.rows) * std::size_t(lin.cols);
++        full_codes.resize(full_c_bytes);
++        full_scale.resize(std::size_t(lin.rows));
++
++        if (!is_patched && stored == linear::Format::int8) {
++          const auto t_io0 = std::chrono::steady_clock::now();
++          const std::string rel = strip_diffusion_prefix(lin.key);
++          const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
++          const TensorView& codes_tv = res.file->at(res.name);
++          const TensorView& scale_tv = res.file->at(res.name + "_scale");
++          const ByteSource c_src = res.file->slice(codes_tv);
++          const ByteSource s_src = res.file->slice(scale_tv);
++          if (c_src.file) c_src.file->read_cached(c_src.offset_bytes, full_codes.data(), full_c_bytes);
++          else std::memcpy(full_codes.data(), c_src.ptr(), full_c_bytes);
++          if (s_src.file) s_src.file->read_cached(s_src.offset_bytes, full_scale.data(), full_scale.size() * sizeof(float));
++          else std::memcpy(full_scale.data(), s_src.ptr(), full_scale.size() * sizeof(float));
++          if (res.swap_row_halves) {
++            swap_row_halves(full_codes.data(), lin.rows, std::size_t(lin.cols));
++            swap_row_halves(full_scale.data(), lin.rows, 1);
++          }
++          stats_out.slice_io_ms +=
++              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
++        } else {
++          const auto t_f0 = std::chrono::steady_clock::now();
++          linear::Weight in = wrap_weight(l.stage, stored, lin.rows, lin.cols);
++          upload_linear_stored(l, lin, stored, in);
++          linear::dequantize_weight(stored, in, l.values, l.stream);
++          const std::vector<lora::Factors> factors =
++              lora::read_factors(l.stack, lora::Apply::fold, lin.key, l.factors, l.stream, l.uploader);
++          if (fp32_enabled && stored == linear::Format::int8) {
++            bool used_fp32 = false;
++            lora::fold_int8_fp32(l.values, lin.rows, lin.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes,
++                                 &used_fp32);
++            if (!factors.empty()) {
++              if (used_fp32) ++stats_out.actual_fp32_count;
++              else ++stats_out.actual_bf16_count;
++            }
++          } else {
++            lora::fold(l.values, lin.rows, lin.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
++            if (!factors.empty()) ++stats_out.actual_bf16_count;
++          }
++          const linear::Weight full_w = wrap_weight(full_out_dev, linear::Format::int8, lin.rows, lin.cols);
++          linear::quantize_weight(linear::Format::int8, l.values,
++                                  is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
++                                  full_w, l.stream);
++          if (l.uploader && full_c_bytes >= (std::size_t(4) << 20)) {
++            l.uploader->download(full_codes.data(), full_w.codes, full_c_bytes, l.stream);
++          } else {
++            CUDA_CHECK(cudaMemcpyAsync(full_codes.data(), full_w.codes, full_c_bytes, cudaMemcpyDeviceToHost, l.stream));
++          }
++          CUDA_CHECK(cudaMemcpyAsync(full_scale.data(), full_w.scale, full_scale.size() * sizeof(float),
++                                     cudaMemcpyDeviceToHost, l.stream));
++          gpu::sync_download(l.stream);
++          stats_out.fold_ms +=
++              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
++        }
++
++        if (layout == FoldCacheLayout::single) {
++          write_entry(i, j, 1u, lin.rows, lin.cols, full_codes.data(), full_codes.size(), full_scale.data(),
++                      full_scale.size());
++        } else if (layout == FoldCacheLayout::sp2 && j != 0) {
++          write_entry(i, j, 3u, lin.rows, lin.cols, full_codes.data(), full_codes.size(), full_scale.data(),
++                      full_scale.size());
++        } else {
++          const bool is_col_parallel = (j == 0 || j == 2);
++          const int row_parts = (j == 0) ? 3 : 2;
++          const auto [out_r, out_c] = layout_linear_dims(lin, j, layout);
++          for (int r = 0; r < 2; ++r) {
++            slice_int8_for_rank(full_codes.data(), full_scale.data(), lin, j, r, is_col_parallel, row_parts,
++                                slice_codes, slice_scale);
++            write_entry(i, j, r == 0 ? 1u : 2u, out_r, out_c, slice_codes.data(), slice_codes.size(),
++                        slice_scale.data(), slice_scale.size());
++          }
++        }
++      }
++    }
++
++    write_pad_to_align(fg.fp, file_pos);
++    if (entries.size() != n_entries) throw std::runtime_error("entry count mismatch");
++
++    FileHeader hdr{};
++    std::memcpy(hdr.magic, k_magic, sizeof(k_magic));
++    hdr.version = k_version;
++    hdr.layout_mode = static_cast<std::uint32_t>(layout);
++    hdr.num_entries = n_entries;
++    hdr.flags = fp32_enabled ? 1u : 0u;
++    hdr.actual_fp32_count = stats_out.actual_fp32_count;
++    hdr.actual_bf16_count = stats_out.actual_bf16_count;
++    hdr.total_file_bytes = file_pos;
++    hdr.table_offset = k_header_bytes;
++    hdr.table_bytes = table_bytes;
++    std::memcpy(hdr.cache_key, key_bytes, 32);
++    const auto tbl_sha = Sha256::bytes(entries.data(), static_cast<std::size_t>(table_bytes));
++    std::memcpy(hdr.table_sha256, tbl_sha.data(), 32);
++    const auto hdr_sha = Sha256::bytes(&hdr, offsetof(FileHeader, header_sha256));
++    std::memcpy(hdr.header_sha256, hdr_sha.data(), 32);
++
++    if (std::fseek(fg.fp, 0, SEEK_SET) != 0) throw std::runtime_error("fseek header failed");
++    write_all_checked(fg.fp, &hdr, sizeof(hdr));
++    if (std::fseek(fg.fp, static_cast<long>(k_header_bytes), SEEK_SET) != 0)
++      throw std::runtime_error("fseek table failed");
++    write_all_checked(fg.fp, entries.data(), static_cast<std::size_t>(table_bytes));
++    if (std::fflush(fg.fp) != 0) throw std::runtime_error("fflush failed");
++    os::sync_file(fg.fp, tmp_path);
++    if (std::fclose(std::exchange(fg.fp, nullptr)) != 0) throw std::runtime_error("fclose failed");
++    os::atomic_replace(tmp_path, final_path, true);
++  } catch (const std::exception& e) {
++    std::error_code rec;
++    fs::remove(tmp_path, rec);
++    log("fold_cache", std::format("build failed ({}); falling back to direct fold", e.what()));
++    return nullptr;
++  }
++
++  evict_fold_cache_over_cap(cache_dir, final_path, cap_bytes);
++  return try_open_h3_fold_cache(cache_dir, key_hex, layout, fp32_enabled, blk_gemms);
++}
++
++void remove_corrupt_fold_cache(std::shared_ptr<FoldCacheView>& view) noexcept {
++  if (!view) return;
++  const fs::path p = view->path;
++  view->file.reset();
++  view.reset();
++  std::error_code ec;
++  fs::remove(p, ec);
++}
++
++}  // namespace tela::model::detail
+diff --git a/native/src/models/h3/fold_cache.h b/native/src/models/h3/fold_cache.h
+new file mode 100644
+index 0000000..5dcc360
+--- /dev/null
++++ b/native/src/models/h3/fold_cache.h
+@@ -0,0 +1,108 @@
++#pragma once
++
++#include "core/os.h"
++#include "core/safetensors.h"
++#include "lora/lora.h"
++#include "models/h3/dit.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <memory>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace tela::model::detail {
++
++struct Load;
++
++enum class FoldCacheLayout : std::uint32_t {
++  single = 0,
++  tp2 = 1,
++  sp2 = 2,
++};
++
++struct FoldCacheEntry {
++  std::uint32_t block_idx = 0;
++  std::uint32_t linear_j = 0;
++  std::uint32_t rank_mask = 0;  // bit 0 = rank 0, bit 1 = rank 1 (sp2 j=1..3 uses 0b11)
++  std::uint32_t reserved = 0;
++  std::int32_t rows = 0;
++  std::int32_t cols = 0;
++  std::uint64_t codes_offset = 0;
++  std::uint64_t codes_bytes = 0;
++  std::uint64_t scale_offset = 0;
++  std::uint64_t scale_bytes = 0;
++  std::uint64_t codes_hash64 = 0;
++  std::uint64_t scale_hash64 = 0;
++};
++static_assert(sizeof(FoldCacheEntry) == 72);
++
++struct CorruptFoldCacheError : std::runtime_error {
++  std::filesystem::path path;
++  CorruptFoldCacheError(std::filesystem::path p, const std::string& msg)
++      : std::runtime_error(msg), path(std::move(p)) {}
++};
++
++struct FoldCacheView {
++  std::filesystem::path path;
++  std::string key_hex;
++  FoldCacheLayout layout = FoldCacheLayout::single;
++  bool fp32_enabled = false;
++  std::uint32_t actual_fp32_count = 0;
++  std::uint32_t actual_bf16_count = 0;
++  std::shared_ptr<const os::MappedFile> file;
++  std::vector<FoldCacheEntry> entries;
++
++  const FoldCacheEntry* find(int block_idx, int linear_j, int rank) const noexcept;
++  void verify_entry(const FoldCacheEntry& e, const void* codes_ptr, const void* scale_ptr) const;
++};
++
++struct SharedPeerLinear {
++  std::vector<std::byte> codes;
++  std::vector<float> scale;
++  int rows = 0;
++  int cols = 0;
++};
++
++struct SharedPeerShards {
++  bool fp32_enabled = false;
++  std::uint32_t actual_fp32_count = 0;
++  std::uint32_t actual_bf16_count = 0;
++  std::vector<SharedPeerLinear> by_idx;  // block_count * 4 entries for rank 1
++};
++
++struct FoldBuildStats {
++  double fold_ms = 0.0;
++  double slice_io_ms = 0.0;
++  std::uint32_t actual_fp32_count = 0;
++  std::uint32_t actual_bf16_count = 0;
++};
++
++bool fold_cache_enabled() noexcept;
++std::filesystem::path fold_cache_dir();
++std::size_t fold_cache_max_bytes() noexcept;
++
++std::uint64_t fold_hash64(const void* data, std::size_t len, std::uint64_t seed = 0x9E3779B97F4A7C15ull) noexcept;
++
++std::string compute_h3_fold_cache_key(const Safetensors& ckpt, const Safetensors* overlay,
++                                      const lora::Stack& stack, std::span<const lora::Linear> blk_gemms,
++                                      FoldCacheLayout layout, bool fp32_enabled);
++
++std::shared_ptr<FoldCacheView> try_open_h3_fold_cache(const std::filesystem::path& cache_dir,
++                                                      const std::string& key_hex, FoldCacheLayout layout,
++                                                      bool fp32_enabled, std::span<const lora::Linear> blk_gemms);
++
++// Single-pass GPU fold of all 200 H3 INT8 block matrices -> atomic deduplicated .telafold cache file.
++// Returns nullptr if disk space is insufficient or write fails (caller falls back to RAM sharing / direct fold).
++std::shared_ptr<FoldCacheView> build_h3_fold_cache_single_pass(
++    const Load& l, std::span<const lora::Linear> blk_gemms, FoldCacheLayout layout, bool fp32_enabled,
++    const std::filesystem::path& cache_dir, const std::string& key_hex, void* full_out_dev,
++    FoldBuildStats& stats_out);
++
++void remove_corrupt_fold_cache(std::shared_ptr<FoldCacheView>& view) noexcept;
++
++}  // namespace tela::model::detail
 diff --git a/native/src/models/h3/kernels/dit_embed.cu b/native/src/models/h3/kernels/dit_embed.cu
 index 4afc15b..b8c2686 100644
 --- a/native/src/models/h3/kernels/dit_embed.cu
@@ -10950,7 +12460,7 @@ index 0331c3e..b2bc40b 100644
    engine::PackSettings pack;
    engine::CodecOpsdSettings codec_opsd;
 diff --git a/native/src/models/h3/pipeline.cpp b/native/src/models/h3/pipeline.cpp
-index 342b096..f008c30 100644
+index 342b096..8af3c32 100644
 --- a/native/src/models/h3/pipeline.cpp
 +++ b/native/src/models/h3/pipeline.cpp
 @@ -1,4 +1,5 @@
@@ -10999,7 +12509,7 @@ index 342b096..f008c30 100644
    model.graph_cache.reset();
    model.liteca_cache.reset();
    if (release_va) plan::close(model.plan);
-@@ -349,13 +365,18 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
+@@ -349,26 +365,50 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
  }
  
  std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
@@ -11020,18 +12530,39 @@ index 342b096..f008c30 100644
  }
  
  void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = nullptr) {
-@@ -369,6 +390,10 @@ void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = n
++  const auto t0 = std::chrono::steady_clock::now();
+   if (stream) gpu::sync_setup(stream);
+   plan::release_caches(model.plan);
+   model.liteca_cache.reset();
+   model.arena.release();
++  const std::size_t used_before = model.heap.used();
++  const std::size_t borrowed_before = model.heap.borrowed_bytes();
++  const std::size_t spill_before = model.heap.spill_bytes();
+   bool parked = false;
+   if (model.heap.used() > 0 && !model.heap.is_parked()) model.heap.park(stream, HostPin::unpinned), parked = true;
+   if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked())
      model.branch_heap.park(stream, HostPin::unpinned), parked = true;
    if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked())
      model.controlnet->heap.park(stream, HostPin::unpinned), parked = true;
++  if (parked) {
++    const double park_ms =
++        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    const std::size_t spill_delta =
++        model.heap.spill_bytes() > spill_before ? (model.heap.spill_bytes() - spill_before) : 0;
++    log("dit_park",
++        std::format("rank={} reason={} park_ms={:.1f} used_mib={:.1f} borrowed_mib={:.1f} shadow_mib={:.1f} spill_added_mib={:.1f}",
++                    model.tp_rank, reason ? reason : "free", park_ms,
++                    double(used_before) / 1048576.0, double(borrowed_before) / 1048576.0,
++                    double(model.heap.host_shadow_bytes()) / 1048576.0, double(spill_delta) / 1048576.0));
++  }
 +  if (model.tp_rt && model.tp_rt->peer) {
 +    gpu::DeviceGuard dg(model.tp_rt->dev1);
-+    park_heaps(*model.tp_rt->peer, model.tp_rt->peer_stream, nullptr);
++    park_heaps(*model.tp_rt->peer, model.tp_rt->peer_stream, reason);
 +  }
    unpin_dit_hosts(model);
    if (parked && reason) {
      model.heap_parks.fetch_add(1, std::memory_order_relaxed);
-@@ -583,6 +608,19 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -583,6 +623,19 @@ class H3Pipeline final : public engine::Pipeline {
      if (!next.controlnet.path.empty() && profile.precision.weights != linear::Format::int8 &&
          profile.precision.weights != linear::Format::bf16)
        throw engine::ValidationError("controlnet: --controlnet needs --quant dit=int8 or dit=bf16", "controlnet");
@@ -11051,7 +12582,7 @@ index 342b096..f008c30 100644
      const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
      const std::vector<lora::File> cur_eff =
          configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
-@@ -668,6 +706,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -668,6 +721,7 @@ class H3Pipeline final : public engine::Pipeline {
        deferred_eff_loras_.clear();
        deferred_cn_bytes_ = 0;
      }
@@ -11059,7 +12590,7 @@ index 342b096..f008c30 100644
      committed = true;
      if (!plan.defer_dit_load && plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
        write_banner(since_ms(start) / 1000.0);
-@@ -676,6 +715,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -676,6 +730,7 @@ class H3Pipeline final : public engine::Pipeline {
    engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
      if (!is_ready_)
        throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
@@ -11067,7 +12598,7 @@ index 342b096..f008c30 100644
      models::h3::check_inputs(in);
      const auto start = Clock::now();
      engine::RenderResult out;
-@@ -785,6 +825,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -785,6 +840,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    void free_vram(cudaStream_t stream) override {
      if (stream) gpu::sync_setup(stream);
@@ -11075,7 +12606,7 @@ index 342b096..f008c30 100644
      model_.graph_cache.reset();
      park_heaps(model_, stream);
      codecs_.reset();
-@@ -793,6 +834,218 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -793,6 +849,218 @@ class H3Pipeline final : public engine::Pipeline {
      if (stream) gpu::sync_setup(stream);
    }
  
@@ -11294,7 +12825,7 @@ index 342b096..f008c30 100644
    engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
  
    void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
-@@ -818,6 +1071,33 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -818,6 +1086,33 @@ class H3Pipeline final : public engine::Pipeline {
      st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
                        (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
      st.heap_parks = model_.heap_parks.load(std::memory_order_relaxed);
@@ -11328,7 +12859,7 @@ index 342b096..f008c30 100644
      return st;
    }
  
-@@ -842,6 +1122,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -842,6 +1137,7 @@ class H3Pipeline final : public engine::Pipeline {
      preview_tae_view_ = {};
      preview_tae_.reset();
      preview_tae_failed_ = false;
@@ -11336,7 +12867,7 @@ index 342b096..f008c30 100644
      clear_model_state(model_, true);
      dit_load_pending_ = false;
      banner_pending_ = false;
-@@ -1196,11 +1477,23 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1196,11 +1492,23 @@ class H3Pipeline final : public engine::Pipeline {
                                            s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
              : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
      if (options_.is_oneshot) model_.liteca_cache.reset();
@@ -11362,7 +12893,7 @@ index 342b096..f008c30 100644
          model_.graph_cache.reset();
          plan::release_caches(model_.plan);
          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-@@ -1311,6 +1604,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1311,6 +1619,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    model::Options options_;
    model::Model model_;
@@ -11370,7 +12901,7 @@ index 342b096..f008c30 100644
    std::unique_ptr<engine::Codecs> codecs_;
    std::unique_ptr<tae::Decoder> preview_tae_;
    engine::PreviewFramesView preview_tae_view_{};
-@@ -1416,8 +1710,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
+@@ -1416,8 +1725,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
  
  void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                   std::size_t need_bytes, std::size_t headroom_bytes, const char* reason) {
@@ -11385,7 +12916,7 @@ index 342b096..f008c30 100644
    if (mapped + need_bytes + headroom_bytes <= budget) {
      if (model.arena.capacity() > need_bytes) model.arena.release();
      if (model.liteca_cache &&
-@@ -1429,7 +1728,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
+@@ -1429,7 +1743,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
    model.arena.release();
    const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
    bool evicted = false;
@@ -11400,7 +12931,7 @@ index 342b096..f008c30 100644
      model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
    const std::size_t branch_mapped = model.branch_heap.mapped();
    const std::size_t heap_budget_bytes = keep_budget_bytes > branch_mapped ? keep_budget_bytes - branch_mapped : 0;
-@@ -1536,6 +1841,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
+@@ -1536,6 +1856,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
           next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
           next.av_lambda != cur.av_lambda || next.keep_int8_blocks_mask != cur.keep_int8_blocks_mask ||
           next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||

@@ -44,9 +44,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-RELEASE_BRANCH = os.environ.get("TELA_RELEASE_BRANCH", "feat/v0.5.0-fold-fp32")
+RELEASE_BRANCH = os.environ.get("TELA_RELEASE_BRANCH", "feat/v0.5.0-fold-lifecycle")
 RELEASE_REF = os.environ.get("TELA_RELEASE_REF", RELEASE_BRANCH)
-EXPECTED_PATCH_SHA256 = "55c84f52a4f98a647511296f009fb7a1ca063259222cdae856d5f5bf1b902e04"
+EXPECTED_PATCH_SHA256 = "ef9b86d8a21b3e6453cdc8771d4175ede0f0bb94dc44dddcc55e0699a4e4184e"
 UPSTREAM_COMMIT = "3fe81c8"
 
 WORK = Path("/kaggle/working/fold_vs_branch_serve")
