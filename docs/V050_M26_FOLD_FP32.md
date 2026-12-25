@@ -98,15 +98,55 @@ Single-GPU `tela render` (`512×512`, 17f, 1 step, `--audio none`, folds all 200
 
 ---
 
-## 4. Next Step: Physical 2× T4 Multi-Seed 8-Step Verification Protocol
+## 4. Physical 2× Tesla T4 Multi-Seed 8-Step Benchmark Results (`feat/v0.5.0-fold-fp32 @ dae52da`)
 
-Run [`scripts/kaggle_fold_vs_branch_serve.py`](../scripts/kaggle_fold_vs_branch_serve.py) on Kaggle physical 2× Tesla T4 using the standard `minimax_h3_ref2va_pruned_int8_convrot.safetensors` checkpoint and locked `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` LoRA (`0.75`):
+Executed on Kaggle physical 2× Tesla T4 (`sm_75`, 14.56 GiB VRAM each, PHB PCIe topology) with [`scripts/kaggle_fold_vs_branch_serve.py`](../scripts/kaggle_fold_vs_branch_serve.py), unified patch SHA-256 `55c84f52a4f98a647511296f009fb7a1ca063259222cdae856d5f5bf1b902e04` applied cleanly to upstream `3fe81c8`.
 
-- **Stage 0**: Clean `3fe81c8` + verified unified `tela_2gpu_tp_eval.patch` (SHA-256 pinned), SM75 build of `tela-cli` + `p2p-bench`, and live T4 `p2p-bench --test-fold-fp32` self-test.
-- **Stage 3**: 4-group persistent `tela serve` lifecycle (`A: TP2 :branch`, `B: TP2 :fold + FP32`, `C: SP2 :branch`, `D: SP2 :fold + FP32`), 8 steps, `--audio generate`, `--spark-reblock-reuse off`, `first` (seed 42) + `warm1/2/3` (seeds 42/43/44) + `POST /free` + `after_free` (seed 42), with 0.25s job polling and `[lora_fold]` assertion.
-- **Stage 4**: Multi-seed (`42 / 43 / 44`) video PSNR + audio RMS/RMSE/correlation parity + three 4×3 visual contact sheets (`seed42`, `seed43`, `seed44`).
-- **Stage 5**: Separate Profiler-ON diagnostic pass for Step 1 (Dense) & Step 3 (Spark Sparse) operator breakdown.
+- **Fixed controls**: `minimax_h3_ref2va_pruned_int8_convrot.safetensors`, `qwen3vl_32b_minimax_h3_int4.safetensors`, `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors:0.75`, `1184×672`, `73 frames`, `8 steps`, `euler`, `cfg=1.0`, `Spark ON`, `--spark-reblock-reuse off`, `--audio generate`, `--qkv-chunk 4096`, `host_exchange`, `chunk_mb=16`, `ram-budget=24gb`.
+- **Stage 0 T4 CUDA self-test (`p2p-bench --test-fold-fp32`)**: **4/4 PASS** (`legacy chg=0.00%, pre_gain=0.0015, post_gain=-0.0785`; `fp32 chg=99.93%, pre_gain=1.0000, post_gain=1.0129, max_abs=2.24e-08`; odd `row_offset` / DoRA / mixed LoRA+LoHa all PASS).
 
-Only after physical 2× T4 8-step multi-seed visual/audio quality and steady-state speed are validated will we proceed to:
-1. Fixing dual-GPU Branch VRAM budget overestimation (`dit_weights.cpp:909`) and single-pass dual-GPU Fold sharing + pre-folded INT8 cache.
-2. Resuming dual-GPU Video VAE parallelism (`feat/v0.5.0-vae-parallel`).
+### 4.1 Persistent `tela serve` Lifecycle Summary (Profiler OFF, 5 renders per group)
+
+| Group | Mode | LoRA | FP32 | Ready (s) | First Wall / DiT (s) | Warm Med Wall / DiT / VAE (s) | Post-`/free` Wall / Load / DiT (s) | Comm Med (s / %) | Render Residency (R0, R1) | Sampled Peak VRAM G0/G1 (MiB) | `qn` / `sq` |
+|---|---|---|---:|---:|---|---|---|---|---|---|---|
+| **A** | `tp2` | `branch` | `0` | `72.64` | `209.75` / `175.45` | **`212.53`** / **`178.31`** / `28.48` | `301.30` / `83.24` / `183.93` | `42.36s` (`23.8%`) | `50/50`, `50/50` | `14047` / `11313` | `OFF` / `OFF` |
+| **B** | `tp2` | `fold` | `1` | `196.05` | `181.88` / `148.70` | **`184.63`** / **`151.68`** / `28.40` | `276.67` / `86.25` / `156.48` | `40.07s` (`26.4%`) | `50/50`, `50/50` | `14047` / `10167` | **`ON`** / `OFF(cc<80)` |
+| **C** | `sp2` | `branch` | `0` | `79.09` | `242.13` / `172.65` | **`211.00`** / **`175.55`** / `28.59` | `310.63` / `97.57` / `179.18` | `36.98s` (`21.1%`) | `37/50`, `37/50` | `14409` / `14399` | `OFF` / `OFF` |
+| **D** | `sp2` | `fold` | `1` | `208.08` | `182.35` / `145.72` | **`185.88`** / **`149.51`** / `28.49` | `290.21` / `100.10` / `155.16` | `32.58s` (`21.8%`) | **`40/50`, `40/50`** | `14153` / `14149` | **`ON`** / `OFF(cc<80)` |
+
+#### Warm Steady-State Deltas (Median of `warm1 / warm2 / warm3`)
+
+- **B vs A (TP2 FP32 Fold vs TP2 Branch)**: Warm Wall **`-13.13%`** (`-27.90s`), DiT **`-14.93%`** (`-26.63s`); saves `~1.17 GiB` / `~1.10 GiB` startup VRAM per GPU.
+- **D vs C (SP2 FP32 Fold vs SP2 Branch)**: Warm Wall **`-11.91%`** (`-25.12s`), DiT **`-14.83%`** (`-26.04s`); boosts SP2 render residency from `36–37/50` to **`40/50` on both GPUs**.
+- **D vs A (SP2 FP32 Fold vs TP2 Branch baseline)**: Warm Wall **`-12.54%`** (`-26.65s`), DiT **`-16.15%`** (`-28.80s`, `first` DiT `145.72s`).
+- **D vs B (SP2 FP32 Fold vs TP2 FP32 Fold)**: DiT **`-1.43%`** (`149.51s` vs `151.68s`, communication drops `40.07s -> 32.58s`), while end-to-end warm wall is `+0.68%` (`185.88s` vs `184.63s`) due to `1.43s` block-streaming restore overhead on 15 GiB T4 (`40/50` vs `50/50`).
+- **Cold-start trade-off**: Because current dual-GPU `:fold` folds all 200 INT8 matrices independently on both ranks (`dit_weights.cpp`), startup increases from `72.6s / 79.1s` (`branch`) to `196.1s / 208.1s` (`fold`), amortized after ~5 persistent renders (`~124s / 27.9s`). Eliminating duplicate folding + adding a pre-folded INT8 cache is the highest-leverage next optimization.
+
+### 4.2 Profiler-ON Breakdown (Step 3 Spark Sparse & 8-Step Totals)
+
+| Group | Step 3 Wall (ms) | Step 3 Comm (ms) | Step 3 QKV (ms) | Step 3 OutProj (ms) | Step 3 Spark (ms) | Step 3 MLP (ms) | Step 3 LoRA (ms) | 8-Step Sum Wall / Comm / LoRA / MLP (s) | `swiglu` / `qn` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| **A** | `20832.2` | `4665.1` | `2609.8` | `879.2` | `3378.5` | `7872.9` | `2753.5` | `174.61` / `38.32` / `21.69` / `62.17` | `OFF` / `OFF` |
+| **B** | `17423.1` | `4083.0` | `2364.3` | `891.9` | `3654.3` | `6382.2` | **`0.0`** | `148.16` / `35.21` / **`0.00`** / `49.80` | **`ON`** / **`ON`** |
+| **C** | `19630.7` | `3214.9` | `2655.8` | `766.8` | `3389.5` | `8285.1` | `2605.5` | `173.44` / `29.94` / `20.76` / `66.35` | `OFF` / `OFF` |
+| **D** | **`17199.6`** | `3412.7` | `2392.1` | `734.8` | `3642.8` | `6950.3` | **`0.0`** | `153.09` / `28.72` / **`0.00`** / `55.26` | **`ON`** / **`ON`** |
+
+FP32 Fold eliminates `~21s` of per-step LoRA computation AND unlocks both `dual_swiglu` fusion and `quant_norm`, reducing MLP + QKV cost significantly across all 8 steps.
+
+### 4.3 Multi-Seed (`42 / 43 / 44`) Video + Audio Parity & Determinism
+
+- **Within-group determinism**: All 4 groups (`A / B / C / D`) achieved `first == warm1 == after_free` **bit-exact MP4 SHA-256** and identical decoded A/V streams (as well as bit-exact match with Stage 5 `prof` runs).
+- **Cross-mode video PSNR (avg dB) & audio uncentered cosine similarity**:
+
+| Seed | `A(TP2 br)` vs `B(TP2 fold)` | `C(SP2 br)` vs `D(SP2 fold)` | Natural Baseline `A(TP2 br)` vs `C(SP2 br)` | `B(TP2 fold)` vs `D(SP2 fold)` |
+|---|---:|---:|---:|---:|
+| **`42`** | **`21.65 dB`** (cos `0.9753`) | `19.50 dB` (cos `0.9662`) | `20.63 dB` (cos `0.9679`) | `20.06 dB` (cos `0.9935`) |
+| **`43`** | **`20.37 dB`** (cos `0.7698`) | **`20.10 dB`** (cos `0.9744`) | `20.23 dB` (cos `0.7134`) | `19.37 dB` (cos `0.8217`) |
+| **`44`** | `18.91 dB` (cos `0.8221`) | **`19.75 dB`** (cos `0.1810`) | `19.11 dB` (cos `0.2355`) | `20.16 dB` (cos `0.7263`) |
+
+Across all three seeds, `branch` vs `FP32 fold` (`18.91–21.65 dB`) exhibits the **same order of magnitude** of pixel/audio variation as the natural BF16 reduction-order difference between `TP2 :branch` and `SP2 :branch` (`19.11–20.63 dB`), and visual inspection of the 4×3 multi-seed keyframe grids (`frames 0 / 36 / 72`) confirms sharp metallic reflections, coherent anatomy/motion, and zero blur or collapse.
+
+### 4.4 Next Engineering Priorities (Pending User Visual Sign-Off)
+
+1. **Dual-GPU Single-Pass Fold Sharing + Pre-Folded INT8 Cache** (`dit_weights.cpp:172-199`) + **Branch VRAM Budget Fix** (`dit_weights.cpp:909`) to slash Fold startup from `~196–208s` down to near-zero on repeat loads.
+2. **Dual-GPU Video VAE Parallelism** (`feat/v0.5.0-vae-parallel`), targeting the remaining `~28.5s` Video VAE decode (`~15.4%` of Group B/D total wall time).
