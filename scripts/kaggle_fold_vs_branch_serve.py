@@ -47,7 +47,7 @@ from pathlib import Path
 
 RELEASE_BRANCH = os.environ.get("TELA_RELEASE_BRANCH", "feat/v0.5.0-fold-lifecycle")
 RELEASE_REF = os.environ.get("TELA_RELEASE_REF", RELEASE_BRANCH)
-EXPECTED_PATCH_SHA256 = "05d356901af69151607293384944a0d3d2bb5d995dbd2ba8a268458b57c97b64"
+EXPECTED_PATCH_SHA256 = "34fa9db44fabf32449c75f01672659f7f99d2677dd96e9f8280b93500a9a56e9"
 UPSTREAM_COMMIT = "3fe81c8"
 
 WORK = Path("/kaggle/working/fold_vs_branch_serve")

@@ -2056,22 +2056,23 @@ index a275a02..5f7b40f 100644
        "                   [--latent-upscaler <name|path|off>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<1|2>][:size=<WxH>|:x<scale>]]\n"
        "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
 diff --git a/native/apps/tela/serve.h b/native/apps/tela/serve.h
-index e668acc..4b44382 100644
+index e668acc..1144569 100644
 --- a/native/apps/tela/serve.h
 +++ b/native/apps/tela/serve.h
-@@ -66,6 +66,7 @@ using ProgressFn = std::function<void(int)>;
+@@ -66,6 +66,8 @@ using ProgressFn = std::function<void(int)>;
  
  struct RenderBackend {
    std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
 +  std::function<std::vector<std::byte>(std::span<const std::byte>)> eval_step;
++  std::function<std::vector<std::byte>(std::span<const std::byte>)> vae_decode;
    std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
    std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
    std::function<engine::ResidencyStatus()> residency_status;
 diff --git a/native/apps/tela/serve/http.cpp b/native/apps/tela/serve/http.cpp
-index db47265..0359330 100644
+index db47265..89f3a68 100644
 --- a/native/apps/tela/serve/http.cpp
 +++ b/native/apps/tela/serve/http.cpp
-@@ -370,6 +370,11 @@ int serve(const ServeConfig& cfg) {
+@@ -370,6 +370,16 @@ int serve(const ServeConfig& cfg) {
    };
    backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
    backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
@@ -2080,14 +2081,19 @@ index db47265..0359330 100644
 +    if (!st.engine) throw std::runtime_error("engine is not loaded");
 +    return engine::eval_step_safetensors(st.engine, req_bytes);
 +  };
++  backend.vae_decode = [&](std::span<const std::byte> req_bytes) {
++    std::lock_guard<std::mutex> lock(st.render_mu);
++    if (!st.engine) throw std::runtime_error("engine is not loaded");
++    return engine::vae_decode_safetensors(st.engine, req_bytes);
++  };
  
    HttpServer server(std::move(backend), cfg.host, cfg.port);
    server.start();
 diff --git a/native/apps/tela/serve/routes.cpp b/native/apps/tela/serve/routes.cpp
-index bde1fd7..029cd0d 100644
+index bde1fd7..a84bde9 100644
 --- a/native/apps/tela/serve/routes.cpp
 +++ b/native/apps/tela/serve/routes.cpp
-@@ -460,6 +460,10 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
+@@ -460,6 +460,11 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
              {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
               {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
               {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
@@ -2095,22 +2101,24 @@ index bde1fd7..029cd0d 100644
 +             {"parallel_mode", rs.parallel_mode ? rs.parallel_mode : "single"},
 +             {"tp_dev0", rs.tp_dev0}, {"tp_dev1", rs.tp_dev1},
 +             {"resident_blocks", rs.resident_blocks}, {"peer_resident_blocks", rs.peer_resident_blocks},
++             {"has_vae_decode", static_cast<bool>(s.backend.vae_decode)},
               {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
               {"jobs_queued", queued}, {"jobs_in_progress", running},
               {"residency",
-@@ -1073,8 +1077,9 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
+@@ -1073,8 +1078,10 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
        single_segment_between(p, "/v1/videos/", "/content") ||
        single_segment_between(p, "/v1/videos/", "/events"))
      return "GET";
 -  if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
 -      p == "/v1/images/edits" || single_segment_between(p, "/v1/videos/", "/remix"))
-+  if (p == "/free" || p == "/v1/h3/eval" || (p == "/render" && s.backend.allow_legacy_render) ||
++  if (p == "/free" || p == "/v1/h3/eval" || p == "/v1/h3/vae_decode" ||
++      (p == "/render" && s.backend.allow_legacy_render) ||
 +      p == "/v1/images/generations" || p == "/v1/images/edits" ||
 +      single_segment_between(p, "/v1/videos/", "/remix"))
      return "POST";
    if (p == "/v1/videos") return "GET, POST";
    if (single_segment_suffix(p, "/v1/videos/")) return "GET, DELETE";
-@@ -1181,6 +1186,26 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
+@@ -1181,6 +1188,46 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
      send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
      return;
    }
@@ -2130,6 +2138,26 @@ index bde1fd7..029cd0d 100644
 +    const std::span<const std::byte> body_bytes(
 +        reinterpret_cast<const std::byte*>(req.body.data()), req.body.size());
 +    const std::vector<std::byte> out_bytes = s.backend.eval_step(body_bytes);
++    res.status = 200;
++    res.set_content(reinterpret_cast<const char*>(out_bytes.data()), out_bytes.size(), "application/octet-stream");
++    return;
++  }
++  if (p == "/v1/h3/vae_decode") {
++    if (s.draining.load(std::memory_order_acquire)) {
++      send_json(res, 503, openai_error(503, "server is shutting down"));
++      return;
++    }
++    if (!s.ready.load(std::memory_order_acquire)) {
++      send_json(res, 503, openai_error(503, "model is still loading"));
++      return;
++    }
++    if (!s.backend.vae_decode) {
++      send_json(res, 500, openai_error(500, "vae_decode unavailable"));
++      return;
++    }
++    const std::span<const std::byte> body_bytes(
++        reinterpret_cast<const std::byte*>(req.body.data()), req.body.size());
++    const std::vector<std::byte> out_bytes = s.backend.vae_decode(body_bytes);
 +    res.status = 200;
 +    res.set_content(reinterpret_cast<const char*>(out_bytes.data()), out_bytes.size(), "application/octet-stream");
 +    return;
@@ -3061,10 +3089,10 @@ index 6f1676c..4cb3e58 100644
          if (!host_->is_pinned()) {
            for (const Copy& copy : copies) {
 diff --git a/native/src/engine/engine.cpp b/native/src/engine/engine.cpp
-index f6b33ab..fdaea20 100644
+index f6b33ab..6299def 100644
 --- a/native/src/engine/engine.cpp
 +++ b/native/src/engine/engine.cpp
-@@ -381,6 +381,14 @@ ResidencyStatus residency_status(const tela_engine* e) noexcept {
+@@ -381,6 +381,22 @@ ResidencyStatus residency_status(const tela_engine* e) noexcept {
    return e->cached_status;
  }
  
@@ -3076,23 +3104,32 @@ index f6b33ab..fdaea20 100644
 +  return e->pipeline->eval_step_safetensors(req_safetensors, e->stream);
 +}
 +
++std::vector<std::byte> vae_decode_safetensors(tela_engine* e, std::span<const std::byte> req_safetensors) {
++  if (!e || !e->is_ready || !e->pipeline)
++    throw std::runtime_error("vae_decode: engine is not ready");
++  ScopeGuard sync_status([&] { publish_residency_status(*e); });
++  select_device(e->options.device);
++  return e->pipeline->vae_decode_safetensors(req_safetensors, e->stream);
++}
++
  fs::path resolved_checkpoint(const tela_engine* e) {
    return e ? e->options.checkpoint : fs::path{};
  }
 diff --git a/native/src/engine/options.h b/native/src/engine/options.h
-index 1b69337..0ad3bbf 100644
+index 1b69337..f2992fd 100644
 --- a/native/src/engine/options.h
 +++ b/native/src/engine/options.h
-@@ -172,6 +172,7 @@ std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {})
+@@ -172,6 +172,8 @@ std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {})
  gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
  RenderMeta render_meta(const tela_engine* engine);
  ResidencyStatus residency_status(const tela_engine* engine) noexcept;
 +std::vector<std::byte> eval_step_safetensors(tela_engine* engine, std::span<const std::byte> req_safetensors);
++std::vector<std::byte> vae_decode_safetensors(tela_engine* engine, std::span<const std::byte> req_safetensors);
  std::filesystem::path resolved_checkpoint(const tela_engine* engine);
  std::string resolved_preset_label(const tela_engine* engine);
  enum class RefModKind : std::uint8_t { image, video, audio };
 diff --git a/native/src/engine/pipeline.h b/native/src/engine/pipeline.h
-index e2a06b3..c141a36 100644
+index e2a06b3..b54a4e3 100644
 --- a/native/src/engine/pipeline.h
 +++ b/native/src/engine/pipeline.h
 @@ -52,6 +52,13 @@ struct ResidencyStatus {
@@ -3109,7 +3146,7 @@ index e2a06b3..c141a36 100644
  };
  static_assert(std::is_trivially_copyable_v<ResidencyStatus>);
  
-@@ -132,6 +139,12 @@ struct Pipeline {
+@@ -132,6 +139,18 @@ struct Pipeline {
    virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
    virtual ResidencyStatus residency_status() const noexcept { return {}; }
    virtual PreviewFramesView preview_frames() const noexcept { return {}; }
@@ -3118,6 +3155,12 @@ index e2a06b3..c141a36 100644
 +    (void)req_safetensors;
 +    (void)stream;
 +    throw std::runtime_error("eval_step is not supported by this model family");
++  }
++  virtual std::vector<std::byte> vae_decode_safetensors(std::span<const std::byte> req_safetensors,
++                                                        cudaStream_t stream) {
++    (void)req_safetensors;
++    (void)stream;
++    throw std::runtime_error("vae_decode is not supported by this model family");
 +  }
  };
  
@@ -7522,6 +7565,212 @@ index 4af131d..006a3e7 100644
                               std::to_string(gs_u64) + " for cols=" + std::to_string(cols) +
                               " (must be a power of 4 >= 4 dividing cols)");
    return static_cast<int>(gs_u64);
+diff --git a/native/src/models/h3/codecs.cpp b/native/src/models/h3/codecs.cpp
+index cc0a40c..c03b23b 100644
+--- a/native/src/models/h3/codecs.cpp
++++ b/native/src/models/h3/codecs.cpp
+@@ -61,11 +61,9 @@ bool is_tokenizer_dir(const fs::path& dir) {
+   return !dir.empty() && fs::is_directory(dir, ec) && fs::is_regular_file(dir / "vocab.json", ec);
+ }
+ 
+-fs::path find_tokenizer(const CodecPaths& paths) {
++fs::path try_find_tokenizer(const CodecPaths& paths) {
+   if (!paths.tokenizer.empty()) {
+-    if (!is_tokenizer_dir(paths.tokenizer))
+-      throw std::runtime_error("tokenizer not found (missing vocab.json): " + paths.tokenizer.string());
+-    return paths.tokenizer;
++    return is_tokenizer_dir(paths.tokenizer) ? paths.tokenizer : fs::path{};
+   }
+ 
+   std::vector<fs::path> candidates;
+@@ -84,6 +82,17 @@ fs::path find_tokenizer(const CodecPaths& paths) {
+ #endif
+   for (const fs::path& candidate : candidates)
+     if (is_tokenizer_dir(candidate)) return candidate;
++  return {};
++}
++
++fs::path find_tokenizer(const CodecPaths& paths) {
++  if (!paths.tokenizer.empty()) {
++    if (!is_tokenizer_dir(paths.tokenizer))
++      throw std::runtime_error("tokenizer not found (missing vocab.json): " + paths.tokenizer.string());
++    return paths.tokenizer;
++  }
++  const fs::path found = try_find_tokenizer(paths);
++  if (!found.empty()) return found;
+   throw std::runtime_error("tokenizer not found: pass --tokenizer <dir> pointing to qwen2-tokenizer");
+ }
+ 
+@@ -228,7 +237,7 @@ struct Codecs::Impl {
+ 
+   explicit Impl(const CodecPaths& p)
+       : paths(p),
+-        tokenizer_dir(find_tokenizer(p)),
++        tokenizer_dir(try_find_tokenizer(p)),
+         prompt_store(p.prompt_dir, k_prompt_blob_version),
+         device(p.device),
+         vram_budget(p.vram_budget.value_or(parse::default_vram_budget_bytes())),
+@@ -236,17 +245,16 @@ struct Codecs::Impl {
+         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())),
+         is_oneshot(p.is_oneshot) {
+     std::error_code ec;
+-    if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && !paths.text_encoder.empty() &&
+-        std::filesystem::exists(paths.text_encoder, ec) && !ec) {
++    const bool has_text_file = !paths.text_encoder.empty() && std::filesystem::exists(paths.text_encoder, ec) && !ec;
++    if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && has_text_file) {
+       try {
+         if (text_encoder::is_w4a8_checkpoint(Safetensors(paths.text_encoder)))
+           paths.text_precision = text_encoder::WeightPrecision::w4a8;
+       } catch (const std::exception&) {
+       }
+     }
+-    text_est_bytes = paths.text_encoder.empty()
+-                         ? 0
+-                         : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
++    text_est_bytes =
++        has_text_file ? text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision) : 0;
+     if (can_preload()) preload_all();
+   }
+ 
+@@ -412,6 +420,8 @@ struct Codecs::Impl {
+ 
+   std::unique_ptr<text_encoder::Encoder, text_encoder::Close> open_text(std::size_t budget, std::size_t peer,
+                                                                         bool allow_pin) const {
++    check_file(paths.text_encoder, "text encoder");
++    const fs::path tok_dir = !tokenizer_dir.empty() ? tokenizer_dir : find_tokenizer(paths);
+     const text_encoder::OpenOptions opts{
+         .precision = paths.text_precision,
+         .allow_pin = allow_pin,
+@@ -424,7 +434,7 @@ struct Codecs::Impl {
+         .target_hidden = model::text_dim,
+         .peer_host_need_bytes = peer,
+     };
+-    return text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
++    return text_encoder::open(paths.text_encoder, tok_dir, opts);
+   }
+ 
+   std::unique_ptr<vae::Encoder> load_video_enc(std::size_t budget) const {
+@@ -532,7 +542,7 @@ struct Codecs::Impl {
+       return !p.empty() && fs::exists(p, ec) && !ec;
+     };
+     StagedCodecs s;
+-    if (!has_text) s.text = open_text(budget, peer, true);
++    if (!has_text && exists(paths.text_encoder) && !tokenizer_dir.empty()) s.text = open_text(budget, peer, true);
+     if (paths.is_image_model) {
+       if (exists(paths.image_vae)) {
+         if (!has_idec)
+@@ -673,7 +683,7 @@ struct Codecs::Impl {
+   std::optional<Prompt> try_prompt_disk_cache(std::string_view picture_label,
+                                               std::span<const text_encoder::Picture> sheets,
+                                               const text_encoder::Clip& clip, std::string* key_out = nullptr) const {
+-    if (clip.capture_saliency || !prompt_store.enabled()) return std::nullopt;
++    if (clip.capture_saliency || !prompt_store.enabled() || tokenizer_dir.empty()) return std::nullopt;
+     std::string key = prompt_blob_key({
+         .text_encoder = paths.text_encoder,
+         .tokenizer_dir = tokenizer_dir,
+@@ -759,7 +769,6 @@ void Codecs::set_encode_overlap(bool active) noexcept {
+ }
+ 
+ Codecs::Codecs(const CodecPaths& paths) {
+-  if (!paths.text_encoder.empty()) check_file(paths.text_encoder, "text encoder");
+   if (!paths.plato_key.empty()) check_file(paths.plato_key, "PlatoKey");
+   if (!paths.image_vae.empty()) check_file(paths.image_vae, "image VAE");
+   impl_ = std::make_unique<Impl>(paths);
+@@ -777,8 +786,15 @@ void Codecs::set_peer_host_need(std::size_t peer_host_need_bytes) noexcept {
+ }
+ 
+ bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
+-  const std::size_t text_bytes =
+-      paths.text_encoder.empty() ? 0 : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
++  std::size_t text_bytes = 0;
++  std::error_code ec;
++  if (!paths.text_encoder.empty() && std::filesystem::exists(paths.text_encoder, ec) && !ec) {
++    try {
++      text_bytes = text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
++    } catch (...) {
++      text_bytes = 0;
++    }
++  }
+   return os::plan_host_tier(vram::sat_add(text_bytes, paths.peer_host_need_bytes), 0,
+                             vram::probe_host_budget(paths.device)) != os::HostTier::disk;
+ }
+@@ -1415,7 +1431,8 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
+ 
+ Decoded Codecs::decode(const model::Result& result, const model::Request& request, const tela_inputs& in,
+                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
+-                       AudioWindow audio_window, bool lock_video) const {
++                       AudioWindow audio_window, bool lock_video,
++                       const vae::ParallelDecodeTarget* vae_parallel) const {
+   impl_->release_text_scratch();
+   impl_->release_transient_video_enc();
+   impl_->release_video_enc_gpu();
+@@ -1448,14 +1465,22 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
+     vae::Decoder& dec_vid = impl_->ensure_video_dec();
+     const std::string fname = impl_->paths.video_vae_decode.filename().string();
+     const char* prec = vae_dec_label(impl_->paths.vae_decode_precision);
+-    out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
++    const bool use_par = (vae_parallel && vae_parallel->dev1 >= 0 && vae::vae_parallel_enabled(vae_parallel->emulate) &&
++                          request.video_t > 1 && vae::Decoder::temporal_chunk_count(request.video_t) >= 2);
++    out.vae_label = std::format("{} (ViT3DDecoder {}{})", fname, prec,
++                                use_par ? (vae_parallel->emulate ? ", emulate2" : ", 2-GPU parallel") : "");
+     log("decode", "video_vae: " + out.vae_label);
+     ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
+     out.frame_count = vae::Decoder::output_frames(request.video_t);
+     out.width = request.video_w * 16;
+     out.height = request.video_h * 16;
+-    out.frames = dec_vid.decode(result.video.data(), request.video_t, request.video_h, request.video_w,
+-                                arena.at(0), arena.capacity(), stream);
++    if (use_par) {
++      out.frames = dec_vid.decode_parallel(result.video.data(), request.video_t, request.video_h, request.video_w,
++                                           arena.at(0), arena.capacity(), stream, *vae_parallel);
++    } else {
++      out.frames = dec_vid.decode(result.video.data(), request.video_t, request.video_h, request.video_w,
++                                  arena.at(0), arena.capacity(), stream);
++    }
+   }
+   if (audio_mode == AudioMode::none || request.audio_t <= 0) return out;
+   if (needs_audio_decode(audio_mode, audio_window)) {
+@@ -1493,4 +1518,40 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
+   return out;
+ }
+ 
++VideoDecodeResult Codecs::decode_video_latent(const float* latent, int t, int h_lat, int w_lat, bool want_f32,
++                                              Arena& arena, cudaStream_t stream,
++                                              const vae::ParallelDecodeTarget* vae_parallel) const {
++  impl_->release_text_scratch();
++  impl_->release_transient_video_enc();
++  impl_->release_video_enc_gpu();
++  VideoDecodeResult out;
++  vae::Decoder& dec_vid = impl_->ensure_video_dec();
++  const std::string fname = impl_->paths.video_vae_decode.filename().string();
++  const char* prec = vae_dec_label(impl_->paths.vae_decode_precision);
++  const bool use_par = (vae_parallel && vae_parallel->dev1 >= 0 && vae::vae_parallel_enabled(vae_parallel->emulate) &&
++                        t > 1 && vae::Decoder::temporal_chunk_count(t) >= 2);
++  out.parallel_mode = use_par ? (vae_parallel->emulate ? "emulate2" : "2gpu") : "1gpu";
++  out.vae_label = std::format("{} (ViT3DDecoder {}{})", fname, prec,
++                              use_par ? (vae_parallel->emulate ? ", emulate2" : ", 2-GPU parallel") : "");
++  log("decode", "video_vae: " + out.vae_label);
++  const std::size_t f32_extra =
++      want_f32
++          ? (std::size_t(17) * std::size_t(h_lat * 16) * std::size_t(w_lat * 16) * 3 * sizeof(float) +
++             (std::size_t(16) << 20))
++          : 0;
++  const std::size_t need = dec_vid.scratch_bytes(t, h_lat, w_lat) + f32_extra;
++  ensure_arena(arena, need);
++  out.frame_count = vae::Decoder::output_frames(t);
++  out.width = w_lat * 16;
++  out.height = h_lat * 16;
++  std::vector<float>* f32_ptr = want_f32 ? &out.frames_f32 : nullptr;
++  if (use_par) {
++    out.frames_u8 = dec_vid.decode_parallel(latent, t, h_lat, w_lat, arena.at(0), arena.capacity(), stream,
++                                            *vae_parallel, f32_ptr);
++  } else {
++    out.frames_u8 = dec_vid.decode(latent, t, h_lat, w_lat, arena.at(0), arena.capacity(), stream, f32_ptr);
++  }
++  return out;
++}
++
+ }
 diff --git a/native/src/models/h3/dit.cpp b/native/src/models/h3/dit.cpp
 index 40c573f..d1d0cdc 100644
 --- a/native/src/models/h3/dit.cpp
@@ -12804,7 +13053,7 @@ index 0331c3e..b2bc40b 100644
    engine::PackSettings pack;
    engine::CodecOpsdSettings codec_opsd;
 diff --git a/native/src/models/h3/pipeline.cpp b/native/src/models/h3/pipeline.cpp
-index 342b096..8af3c32 100644
+index 342b096..90b7ac7 100644
 --- a/native/src/models/h3/pipeline.cpp
 +++ b/native/src/models/h3/pipeline.cpp
 @@ -1,4 +1,5 @@
@@ -12950,7 +13199,7 @@ index 342b096..8af3c32 100644
      model_.graph_cache.reset();
      park_heaps(model_, stream);
      codecs_.reset();
-@@ -793,6 +849,218 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -793,6 +849,433 @@ class H3Pipeline final : public engine::Pipeline {
      if (stream) gpu::sync_setup(stream);
    }
  
@@ -13166,10 +13415,225 @@ index 342b096..8af3c32 100644
 +    return out_buf;
 +  }
 +
++  std::vector<std::byte> vae_decode_safetensors(std::span<const std::byte> req_bytes, cudaStream_t stream) override {
++    if (!is_ready_)
++      throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
++    if (req_bytes.size() < 8)
++      throw engine::ValidationError("vae_decode: truncated safetensors payload");
++    std::uint64_t hdr_len = 0;
++    std::memcpy(&hdr_len, req_bytes.data(), 8);
++    if (hdr_len == 0 || hdr_len > req_bytes.size() - 8)
++      throw engine::ValidationError("vae_decode: invalid safetensors header length");
++    const std::size_t data_base = 8 + std::size_t(hdr_len);
++    const std::size_t data_size = req_bytes.size() - data_base;
++    nlohmann::json hdr;
++    try {
++      hdr = nlohmann::json::parse(
++          reinterpret_cast<const char*>(req_bytes.data() + 8),
++          reinterpret_cast<const char*>(req_bytes.data() + data_base));
++    } catch (const nlohmann::json::exception& e) {
++      throw engine::ValidationError(std::string("vae_decode: invalid safetensors header JSON: ") + e.what());
++    }
++    if (!hdr.is_object()) throw engine::ValidationError("vae_decode: safetensors header must be a JSON object");
++
++    const auto it = hdr.find("latent");
++    if (it == hdr.end() || !it->is_object())
++      throw engine::ValidationError("vae_decode: missing tensor 'latent'");
++    std::string dtype;
++    std::vector<std::int64_t> shape;
++    std::vector<std::size_t> offs;
++    try {
++      dtype = it->at("dtype").get<std::string>();
++      shape = it->at("shape").get<std::vector<std::int64_t>>();
++      offs = it->at("data_offsets").get<std::vector<std::size_t>>();
++    } catch (const nlohmann::json::exception& e) {
++      throw engine::ValidationError(std::string("vae_decode: malformed 'latent' descriptor: ") + e.what());
++    }
++    if (offs.size() != 2 || offs[0] > offs[1] || offs[1] > data_size)
++      throw engine::ValidationError("vae_decode: invalid data_offsets for 'latent'");
++    const std::byte* lat_ptr = req_bytes.data() + data_base + offs[0];
++    const std::size_t lat_bytes = offs[1] - offs[0];
++
++    int lat_c = 0, lat_t = 0, lat_h = 0, lat_w = 0;
++    if (shape.size() == 5) {
++      if (shape[0] != 1)
++        throw engine::ValidationError("vae_decode: latent batch size must be 1, got " + std::to_string(shape[0]));
++      lat_c = int(shape[1]);
++      lat_t = int(shape[2]);
++      lat_h = int(shape[3]);
++      lat_w = int(shape[4]);
++    } else if (shape.size() == 4) {
++      lat_c = int(shape[0]);
++      lat_t = int(shape[1]);
++      lat_h = int(shape[2]);
++      lat_w = int(shape[3]);
++    } else {
++      throw engine::ValidationError("vae_decode: latent must have shape [1, 24, T, H, W] or [24, T, H, W]");
++    }
++    if (lat_c != model::latent_channels || lat_t <= 0 || lat_h <= 0 || lat_w <= 0)
++      throw engine::ValidationError("vae_decode: invalid latent dimensions (expected C=24 and positive T, H, W)");
++    if (lat_t > 2048 || lat_h > 512 || lat_w > 512)
++      throw engine::ValidationError("vae_decode: latent dimensions exceed supported limits");
++
++    const std::size_t numel =
++        std::size_t(lat_c) * std::size_t(lat_t) * std::size_t(lat_h) * std::size_t(lat_w);
++    std::vector<float> latent_f32(numel);
++    if (dtype == "F32") {
++      if (lat_bytes != numel * sizeof(float))
++        throw engine::ValidationError("vae_decode: latent F32 byte length mismatch");
++      std::memcpy(latent_f32.data(), lat_ptr, lat_bytes);
++    } else if (dtype == "BF16") {
++      if (lat_bytes != numel * sizeof(std::uint16_t))
++        throw engine::ValidationError("vae_decode: latent BF16 byte length mismatch");
++      const auto* src = reinterpret_cast<const std::uint16_t*>(lat_ptr);
++      for (std::size_t i = 0; i < numel; ++i) {
++        const std::uint32_t bits = std::uint32_t(src[i]) << 16;
++        float f = 0.f;
++        std::memcpy(&f, &bits, sizeof(f));
++        latent_f32[i] = f;
++      }
++    } else if (dtype == "F16") {
++      if (lat_bytes != numel * sizeof(std::uint16_t))
++        throw engine::ValidationError("vae_decode: latent F16 byte length mismatch");
++      const auto* src = reinterpret_cast<const std::uint16_t*>(lat_ptr);
++      for (std::size_t i = 0; i < numel; ++i) {
++        const std::uint16_t h = src[i];
++        const std::uint32_t sign = std::uint32_t(h >> 15) << 31;
++        const std::uint32_t exp = (h >> 10) & 0x1Fu;
++        const std::uint32_t mant = h & 0x3FFu;
++        std::uint32_t bits = 0;
++        if (exp == 0) {
++          if (mant == 0) {
++            bits = sign;
++          } else {
++            std::uint32_t m = mant;
++            int e = -14;
++            while ((m & 0x400u) == 0) { m <<= 1; --e; }
++            m &= 0x3FFu;
++            bits = sign | (std::uint32_t(e + 127) << 23) | (m << 13);
++          }
++        } else if (exp == 31) {
++          bits = sign | 0x7F800000u | (mant << 13);
++        } else {
++          bits = sign | ((exp + 112u) << 23) | (mant << 13);
++        }
++        float f = 0.f;
++        std::memcpy(&f, &bits, sizeof(f));
++        latent_f32[i] = f;
++      }
++    } else {
++      throw engine::ValidationError("vae_decode: unsupported latent dtype '" + dtype + "' (expected F32, BF16, or F16)");
++    }
++
++    bool want_f32 = false;
++    if (hdr.contains("__metadata__") && hdr.at("__metadata__").is_object()) {
++      const nlohmann::json& meta = hdr.at("__metadata__");
++      if (const auto rdt = meta.find("return_dtype"); rdt != meta.end() && rdt->is_string()) {
++        const std::string rd = parse::ascii_lower(rdt->get<std::string>());
++        if (rd == "f32" || rd == "float32") want_f32 = true;
++        else if (rd != "u8" && rd != "uint8" && !rd.empty())
++          throw engine::ValidationError("vae_decode: unsupported return_dtype '" + rd + "' (expected u8 or f32)");
++      }
++    }
++
++    const bool dit_was_parked = (model_.heap.mapped() == 0 && model_.branch_heap.mapped() == 0);
++    const std::size_t prev_arena0_cap = model_.arena.capacity();
++    const bool has_tp = (model_.tp_rt != nullptr);
++    const int dev0 = has_tp ? model_.tp_rt->dev0 : options_.device;
++    const int dev1 = has_tp ? model_.tp_rt->dev1 : -1;
++    const bool emul = has_tp ? model_.tp_rt->emulate : false;
++    const std::size_t prev_peer_arena_cap =
++        (has_tp && model_.tp_rt->peer && !emul) ? model_.tp_rt->peer->arena.capacity() : 0;
++
++    engine::Codecs& codecs = ensure_codecs();
++    ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
++    ScopeGuard arena_cleanup{[&] {
++      if (dit_was_parked || model_.arena.capacity() > prev_arena0_cap) {
++        gpu::NothrowDeviceGuard dg0(dev0);
++        if (stream) gpu::drain_teardown(stream);
++        model_.arena.release();
++      }
++      if (model_.tp_rt && model_.tp_rt->peer && !emul) {
++        if (dit_was_parked || model_.tp_rt->peer->arena.capacity() > prev_peer_arena_cap) {
++          gpu::NothrowDeviceGuard dg1(dev1);
++          if (model_.tp_rt->peer_stream) gpu::drain_teardown(model_.tp_rt->peer_stream);
++          model_.tp_rt->peer->arena.release();
++        }
++      }
++    }};
++
++    const std::size_t f32_extra =
++        want_f32
++            ? (std::size_t(17) * std::size_t(lat_h * 16) * std::size_t(lat_w * 16) * 3 * sizeof(float) +
++               (std::size_t(16) << 20))
++            : 0;
++    const std::size_t decode_scratch =
++        codecs.decode_scratch_bytes(lat_t, lat_h, lat_w, 0, engine::AudioMode::none, {}, false) + f32_extra;
++    const bool tp_emul = has_tp && emul && model_.tp_rt->peer;
++    if (decode_scratch > model_.arena.capacity() || tp_emul) {
++      models::h3::ensure_vram(model_, dev0, options_.vram_budget_bytes, stream, decode_scratch,
++                              std::size_t(256) << 20, "vae_decode_vram");
++    }
++
++    const bool want_par =
++        (dev1 >= 0 && vae::vae_parallel_enabled(emul) && lat_t > 1 && vae::Decoder::temporal_chunk_count(lat_t) >= 2);
++    vae::ParallelDecodeTarget vtarget{};
++    if (want_par) {
++      vtarget.dev0 = dev0;
++      vtarget.dev1 = dev1;
++      vtarget.emulate = emul;
++      vtarget.peer_vram_budget = options_.vram_budget_bytes;
++      if (!emul && model_.tp_rt && model_.tp_rt->peer) {
++        {
++          gpu::DeviceGuard dg1(dev1);
++          models::h3::ensure_vram(*model_.tp_rt->peer, dev1, options_.vram_budget_bytes, model_.tp_rt->peer_stream,
++                                  decode_scratch, std::size_t(256) << 20, "vae_decode_vram_peer");
++        }
++        vtarget.peer_arena = &model_.tp_rt->peer->arena;
++        vtarget.peer_stream = model_.tp_rt->peer_stream;
++      }
++    }
++
++    const auto mark = Clock::now();
++    const engine::VideoDecodeResult res =
++        codecs.decode_video_latent(latent_f32.data(), lat_t, lat_h, lat_w, want_f32, model_.arena, stream,
++                                   want_par ? &vtarget : nullptr);
++    const double elapsed_ms = since_ms(mark);
++
++    const std::size_t out_bytes =
++        want_f32 ? (res.frames_f32.size() * sizeof(float)) : res.frames_u8.size();
++    nlohmann::json out_hdr = nlohmann::json::object();
++    out_hdr["__metadata__"] = {
++        {"elapsed_ms", std::format("{:.2f}", elapsed_ms)},
++        {"vae_label", res.vae_label},
++        {"parallel", res.parallel_mode},
++        {"frames", std::to_string(res.frame_count)},
++        {"height", std::to_string(res.height)},
++        {"width", std::to_string(res.width)},
++        {"dtype", want_f32 ? "F32" : "U8"},
++    };
++    out_hdr["frames"] = {
++        {"dtype", want_f32 ? "F32" : "U8"},
++        {"shape", {res.frame_count, res.height, res.width, 3}},
++        {"data_offsets", {std::size_t(0), out_bytes}},
++    };
++    const std::string hdr_str = out_hdr.dump();
++    const std::uint64_t out_hdr_len = hdr_str.size();
++    std::vector<std::byte> out_buf(8 + hdr_str.size() + out_bytes);
++    std::memcpy(out_buf.data(), &out_hdr_len, 8);
++    std::memcpy(out_buf.data() + 8, hdr_str.data(), hdr_str.size());
++    if (out_bytes > 0) {
++      const void* src_ptr = want_f32 ? static_cast<const void*>(res.frames_f32.data())
++                                     : static_cast<const void*>(res.frames_u8.data());
++      std::memcpy(out_buf.data() + 8 + hdr_str.size(), src_ptr, out_bytes);
++    }
++    return out_buf;
++  }
++
    engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
  
    void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
-@@ -818,6 +1086,33 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -818,6 +1301,33 @@ class H3Pipeline final : public engine::Pipeline {
      st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
                        (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
      st.heap_parks = model_.heap_parks.load(std::memory_order_relaxed);
@@ -13203,7 +13667,7 @@ index 342b096..8af3c32 100644
      return st;
    }
  
-@@ -842,6 +1137,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -842,6 +1352,7 @@ class H3Pipeline final : public engine::Pipeline {
      preview_tae_view_ = {};
      preview_tae_.reset();
      preview_tae_failed_ = false;
@@ -13211,12 +13675,17 @@ index 342b096..8af3c32 100644
      clear_model_state(model_, true);
      dit_load_pending_ = false;
      banner_pending_ = false;
-@@ -1196,11 +1492,23 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1196,11 +1707,28 @@ class H3Pipeline final : public engine::Pipeline {
                                            s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
              : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
      if (options_.is_oneshot) model_.liteca_cache.reset();
 -    if (decode_scratch > model_.arena.capacity()) {
 +    const bool tp_emul = model_.tp_rt && model_.tp_rt->emulate && model_.tp_rt->peer;
++    const int saved_dev0 = model_.tp_rt ? model_.tp_rt->dev0 : options_.device;
++    const int saved_dev1 = model_.tp_rt ? model_.tp_rt->dev1 : -1;
++    const bool saved_emulate = model_.tp_rt ? model_.tp_rt->emulate : false;
++    const std::size_t prev_peer_arena_cap =
++        (model_.tp_rt && model_.tp_rt->peer && !saved_emulate) ? model_.tp_rt->peer->arena.capacity() : 0;
 +    if (decode_scratch > model_.arena.capacity() || tp_emul) {
        const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
 -      const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
@@ -13237,7 +13706,53 @@ index 342b096..8af3c32 100644
          model_.graph_cache.reset();
          plan::release_caches(model_.plan);
          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-@@ -1311,6 +1619,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1211,6 +1739,35 @@ class H3Pipeline final : public engine::Pipeline {
+                                 std::size_t(256) << 20, "decode_vram");
+       }
+     }
++    const bool want_vae_par =
++        !s.eff_pack.is_lock_video && dit_res.dwd_frames.empty() && saved_dev1 >= 0 &&
++        vae::vae_parallel_enabled(saved_emulate) && s.request.video_t > 1 &&
++        vae::Decoder::temporal_chunk_count(s.request.video_t) >= 2;
++    vae::ParallelDecodeTarget vtarget{};
++    if (want_vae_par) {
++      vtarget.dev0 = saved_dev0;
++      vtarget.dev1 = saved_dev1;
++      vtarget.emulate = saved_emulate;
++      vtarget.peer_vram_budget = options_.vram_budget_bytes;
++      if (!saved_emulate && model_.tp_rt && model_.tp_rt->peer) {
++        {
++          gpu::DeviceGuard dg1(saved_dev1);
++          models::h3::ensure_vram(*model_.tp_rt->peer, saved_dev1, options_.vram_budget_bytes,
++                                  model_.tp_rt->peer_stream, decode_scratch, std::size_t(256) << 20,
++                                  "decode_vram_peer");
++        }
++        vtarget.peer_arena = &model_.tp_rt->peer->arena;
++        vtarget.peer_stream = model_.tp_rt->peer_stream;
++      }
++    }
++    ScopeGuard peer_arena_trim{[&] {
++      if (want_vae_par && !saved_emulate && model_.tp_rt && model_.tp_rt->peer &&
++          model_.tp_rt->peer->arena.capacity() > prev_peer_arena_cap) {
++        gpu::NothrowDeviceGuard dg1(saved_dev1);
++        if (model_.tp_rt->peer_stream) gpu::drain_teardown(model_.tp_rt->peer_stream);
++        model_.tp_rt->peer->arena.release();
++      }
++    }};
+     models::h3::release_dit_host_pins(model_, stream);
+     if (s.relay.fn) {
+       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
+@@ -1221,7 +1778,8 @@ class H3Pipeline final : public engine::Pipeline {
+     {
+       perf::Range nvtx_vae("vae_decode");
+       decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
+-                              s.eff_pack.audio_window, s.eff_pack.is_lock_video);
++                              s.eff_pack.audio_window, s.eff_pack.is_lock_video,
++                              want_vae_par ? &vtarget : nullptr);
+     }
+     s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
+     if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);
+@@ -1311,6 +1869,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    model::Options options_;
    model::Model model_;
@@ -13245,7 +13760,7 @@ index 342b096..8af3c32 100644
    std::unique_ptr<engine::Codecs> codecs_;
    std::unique_ptr<tae::Decoder> preview_tae_;
    engine::PreviewFramesView preview_tae_view_{};
-@@ -1416,8 +1725,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
+@@ -1416,8 +1975,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
  
  void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                   std::size_t need_bytes, std::size_t headroom_bytes, const char* reason) {
@@ -13260,7 +13775,7 @@ index 342b096..8af3c32 100644
    if (mapped + need_bytes + headroom_bytes <= budget) {
      if (model.arena.capacity() > need_bytes) model.arena.release();
      if (model.liteca_cache &&
-@@ -1429,7 +1743,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
+@@ -1429,7 +1993,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
    model.arena.release();
    const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
    bool evicted = false;
@@ -13275,7 +13790,7 @@ index 342b096..8af3c32 100644
      model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
    const std::size_t branch_mapped = model.branch_heap.mapped();
    const std::size_t heap_budget_bytes = keep_budget_bytes > branch_mapped ? keep_budget_bytes - branch_mapped : 0;
-@@ -1536,6 +1856,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
+@@ -1536,6 +2106,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
           next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
           next.av_lambda != cur.av_lambda || next.keep_int8_blocks_mask != cur.keep_int8_blocks_mask ||
           next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||
@@ -13328,6 +13843,542 @@ index f9fb425..3baf92f 100644
      }
      return out;
    }
+diff --git a/native/src/models/h3/stages.h b/native/src/models/h3/stages.h
+index 3473de2..8c2abbf 100644
+--- a/native/src/models/h3/stages.h
++++ b/native/src/models/h3/stages.h
+@@ -311,6 +311,16 @@ struct Decoded {
+   std::string vae_label;
+ };
+ 
++struct VideoDecodeResult {
++  std::vector<std::uint8_t> frames_u8;
++  std::vector<float> frames_f32;
++  int frame_count = 0;
++  int width = 0;
++  int height = 0;
++  std::string vae_label;
++  std::string parallel_mode;
++};
++
+ struct CodecPaths {
+   std::filesystem::path text_encoder;
+   std::filesystem::path plato_key;
+@@ -411,7 +421,11 @@ class Codecs {
+   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
+                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
+                  AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},
+-                 bool lock_video = false) const;
++                 bool lock_video = false, const vae::ParallelDecodeTarget* vae_parallel = nullptr) const;
++
++  VideoDecodeResult decode_video_latent(const float* latent, int t, int h_lat, int w_lat, bool want_f32,
++                                        Arena& arena, cudaStream_t stream,
++                                        const vae::ParallelDecodeTarget* vae_parallel = nullptr) const;
+ 
+  private:
+   friend class PrefetchGuard;
+diff --git a/native/src/models/h3/video_vae.cpp b/native/src/models/h3/video_vae.cpp
+index 1007b07..960df84 100644
+--- a/native/src/models/h3/video_vae.cpp
++++ b/native/src/models/h3/video_vae.cpp
+@@ -8,8 +8,10 @@
+ #include "core/check.h"
+ #include "core/cuda_raii.h"
+ #include "core/duty.h"
++#include "core/log.h"
+ #include "core/math.h"
+ #include "core/os.h"
++#include "core/parse.h"
+ #include "core/pinned_uploader.h"
+ #include "core/ring.h"
+ #include "core/safetensors.h"
+@@ -29,12 +31,16 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstring>
++#include <exception>
++#include <format>
+ #include <initializer_list>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -770,6 +776,11 @@ struct DecodeChunkState {
+   std::vector<float> lat_stage{};
+   bool has_prev_overlap = false;
+   int pass_idx = 0, write_pos = 0, prev_overlap_frames = 0;
++  PinnedUploader* active_uploader = nullptr;
++  int ch_begin = 0, ch_end = 0;
++  int capture_head_frames = 0;
++  std::vector<__half>* host_seam_head = nullptr;
++  bool suppress_final_overlap_emit = false;
+ 
+   void ensure_out_u8() {
+     if (!out_u8.empty()) return;
+@@ -851,8 +862,9 @@ struct Decoder::Impl {
+ 
+   void upload_decode_inputs(const DecodePlan& p, const PersistentDecode& pers, bool resident, gpu::Stream& copy_stream,
+                             gpu::Event& start_ev, std::array<gpu::Event, k_dec_layers>& layer_ready,
+-                            cudaStream_t stream) const {
+-    uploader.upload(pers.dev_static, static_buf->data(), static_bytes, stream);
++                            cudaStream_t stream, PinnedUploader* up_override = nullptr) const {
++    PinnedUploader& up = up_override ? *up_override : uploader;
++    up.upload(pers.dev_static, static_buf->data(), static_bytes, stream);
+     CUDA_CHECK(cudaMemcpyAsync(pers.dev_mean, latents_mean.data(), k_latent_channels * sizeof(float),
+                                cudaMemcpyHostToDevice, stream));
+     CUDA_CHECK(cudaMemcpyAsync(pers.dev_std, latents_std.data(), k_latent_channels * sizeof(float),
+@@ -872,7 +884,7 @@ struct Decoder::Impl {
+     start_ev.wait_on(copy_stream);
+     for (int l = 0; l < k_dec_layers; ++l) {
+       layer_ready[l] = gpu::Event::create();
+-      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
++      up.upload(pers.dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
+       layer_ready[l].record(copy_stream);
+     }
+   }
+@@ -884,13 +896,24 @@ struct Decoder::Impl {
+     const std::size_t frame_elems = std::size_t(k_rgb_channels) * p.H * p.W;
+     if (p.still) { emit_decode_frames(c, st, canvas, 1); return; }
+     if (part0_len > 0) {
+-      if (st.has_prev_overlap) {
+-        launch_blend_temporal(pers.dev_prev_overlap, const_cast<__half*>(canvas),
+-                              std::min({st.prev_overlap_frames, part0_len, k_frame_overlap}), int(frame_elems),
+-                              c.stream);
+-        st.has_prev_overlap = false;
++      if (ch == st.ch_begin && st.capture_head_frames > 0 && st.host_seam_head != nullptr) {
++        const int cap = std::min(st.capture_head_frames, part0_len);
++        st.host_seam_head->resize(std::size_t(cap) * frame_elems);
++        CUDA_CHECK(cudaMemcpyAsync(st.host_seam_head->data(), canvas,
++                                   std::size_t(cap) * frame_elems * sizeof(__half), cudaMemcpyDeviceToHost, c.stream));
++        st.write_pos += cap;
++        if (part0_len > cap) {
++          emit_decode_frames(c, st, canvas + std::size_t(cap) * frame_elems, part0_len - cap);
++        }
++      } else {
++        if (st.has_prev_overlap) {
++          launch_blend_temporal(pers.dev_prev_overlap, const_cast<__half*>(canvas),
++                                std::min({st.prev_overlap_frames, part0_len, k_frame_overlap}), int(frame_elems),
++                                c.stream);
++          st.has_prev_overlap = false;
++        }
++        emit_decode_frames(c, st, canvas, part0_len);
+       }
+-      emit_decode_frames(c, st, canvas, part0_len);
+     }
+     if (part1_len > 0) {
+       CUDA_CHECK(cudaMemcpyAsync(pers.dev_prev_overlap, canvas + std::size_t(part0_len) * frame_elems,
+@@ -899,7 +922,7 @@ struct Decoder::Impl {
+       st.has_prev_overlap = true;
+       st.prev_overlap_frames = part1_len;
+     }
+-    if (ch == p.num_chunks - 1 && st.has_prev_overlap) {
++    if (!st.suppress_final_overlap_emit && ch == p.num_chunks - 1 && st.has_prev_overlap) {
+       emit_decode_frames(c, st, pers.dev_prev_overlap, st.prev_overlap_frames);
+       st.has_prev_overlap = false;
+     }
+@@ -909,6 +932,7 @@ struct Decoder::Impl {
+                         int w_lat) const {
+     const DecodePlan& p = st.p;
+     const PersistentDecode& pers = st.pers;
++    PinnedUploader& up = st.active_uploader ? *st.active_uploader : uploader;
+     int kept_host[32], kept_count = 0, t0_lat = 0, ct = p.T_chunk, part0_len = 1, part1_len = 0;
+     if (p.still) {
+       kept_host[kept_count++] = k_frame_pre_padding;
+@@ -932,7 +956,7 @@ struct Decoder::Impl {
+       std::memcpy(st.lat_stage.data() + std::size_t(ch_c) * slice_elems,
+                   latent + (std::size_t(ch_c) * t + t_start) * lat_hw, slice_elems * sizeof(float));
+     }
+-    uploader.upload(pers.dev_latent, st.lat_stage.data(), st.lat_stage.size() * sizeof(float), c.stream);
++    up.upload(pers.dev_latent, st.lat_stage.data(), st.lat_stage.size() * sizeof(float), c.stream);
+ 
+     const std::size_t tile_px_elems = std::size_t(kept_count) * k_rgb_channels * p.th * p.tw;
+     auto blend_scope = c.scope();
+@@ -950,7 +974,7 @@ struct Decoder::Impl {
+         blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
+                        strip, new_strip, out_y, out_x, tile_out, tg, B, c.stream);
+     }
+-    if (ch == 0) st.ensure_out_u8();
++    if (ch == st.ch_begin) st.ensure_out_u8();
+     if (!p.blend_per_batch) {
+       bb = carve_blend_buffers(c, p);
+       strip = bb.strip_a.data;
+@@ -1163,6 +1187,18 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
+   return tap;
+ }
+ 
++bool vae_parallel_enabled(bool emulate) noexcept {
++  const std::string env = parse::ascii_lower(std::string(parse::trim(os::env_var("TELA_VAE_PARALLEL"))));
++  if (env == "0" || env == "off" || env == "false") return false;
++  if (env == "1" || env == "on" || env == "true") return true;
++  return !emulate;
++}
++
++int Decoder::temporal_chunk_count(int latent_t) {
++  if (latent_t <= 1) return 1;
++  return decode_temporal_chunks(latent_t).second;
++}
++
+ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat, int w_lat, void* scratch,
+                                           std::size_t scratch_bytes, cudaStream_t stream,
+                                           std::vector<float>* frames_f32) const {
+@@ -1200,7 +1236,8 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
+   DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),
+                          .layer_ready = resident ? layer_ready.data() : nullptr,
+                          .stager = stager, .out_u8 = out_u8, .frames_f32 = frames_f32,
+-                         .out_f = output_frames(t)};
++                         .out_f = output_frames(t), .active_uploader = &impl_->uploader,
++                         .ch_begin = 0, .ch_end = p.num_chunks};
+   for (int ch = 0; ch < p.num_chunks; ++ch) impl_->run_decode_chunk(c, state, ch, latent, t, h_lat, w_lat);
+ 
+   stager.flush_all();
+@@ -1211,4 +1248,297 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
+   return out_u8;
+ }
+ 
++std::vector<std::uint8_t> Decoder::decode_parallel(const float* latent, int t, int h_lat, int w_lat,
++                                                   void* scratch0, std::size_t scratch0_bytes, cudaStream_t stream0,
++                                                   const ParallelDecodeTarget& target,
++                                                   std::vector<float>* frames_f32) const {
++  if (target.dev1 < 0 || !vae_parallel_enabled(target.emulate) || t <= 1 || temporal_chunk_count(t) < 2) {
++    return decode(latent, t, h_lat, w_lat, scratch0, scratch0_bytes, stream0, frames_f32);
++  }
++
++  const auto t_total0 = std::chrono::steady_clock::now();
++  const bool need_f32 = (frames_f32 != nullptr);
++  const bool run_emulate = target.emulate || (target.dev1 == target.dev0);
++
++  const std::size_t limit0 = std::min(scratch0_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch0_bytes));
++  DecodeChoice choice0 = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
++                                              limit0, need_f32);
++  const DecodePlan& p0 = choice0.plan;
++  if (p0.still || p0.num_chunks < 2) {
++    return decode(latent, t, h_lat, w_lat, scratch0, scratch0_bytes, stream0, frames_f32);
++  }
++
++  const int num_chunks = p0.num_chunks;
++  const int split = num_chunks / 2;
++  const int out_f = output_frames(t);
++  std::vector<int> chunk_out_start(std::size_t(num_chunks), 0);
++  for (int ch = 1; ch < num_chunks; ++ch) {
++    chunk_out_start[std::size_t(ch)] =
++        chunk_out_start[std::size_t(ch - 1)] + chunk_frames(ch - 1, p0.z_t).part0;
++  }
++  const ChunkFrames cf_prev = chunk_frames(split - 1, p0.z_t);
++  const ChunkFrames cf_next = chunk_frames(split, p0.z_t);
++  const int seam_frames = std::min({cf_prev.part1, cf_next.part0, k_frame_overlap});
++  const int seam_out_frame = chunk_out_start[std::size_t(split)];
++  const std::size_t frame_elems = std::size_t(k_rgb_channels) * p0.H * p0.W;
++
++  std::vector<std::uint8_t> out_u8(std::size_t(out_f) * frame_elems);
++  if (frames_f32) frames_f32->resize(out_u8.size());
++
++  const std::size_t chunk_u8_bytes = std::size_t(k_chunk_dec) * frame_elems;
++
++  if (run_emulate) {
++    // Single-GPU sequential split emulation: executes the exact dual-GPU temporal split + seam blend on dev0.
++    std::vector<__half> host_seam_prev(std::size_t(seam_frames) * frame_elems);
++    std::vector<__half> host_seam_next;
++
++    impl_->ensure_gpu_ready(choice0.resident, chunk_u8_bytes * 2);
++    Pinned::UnpinGuard unpin_guard(!choice0.resident ? impl_->layers.ram() : nullptr);
++
++    auto run_emulate_half = [&](int ch_lo, int ch_hi, int init_write_pos, int cap_head,
++                                std::vector<__half>* seam_head_dst, bool save_prev_tail) {
++      nn::Ctx c = nn::Ctx::over(scratch0, scratch0_bytes, stream0);
++      const PersistentDecode pers = carve_persistent(c, p0, impl_->static_bytes, impl_->slot_bytes, choice0.resident,
++                                                     uses_flash_attn(impl_->precision));
++      gpu::Event start_ev;
++      std::array<gpu::Event, k_dec_layers> layer_ready;
++      gpu::Stream copy_stream;
++      gpu::StreamSyncGuard stream_guard{stream0};
++      PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
++      Pieces ring_pieces;
++      std::unique_ptr<Ring> ring;
++      impl_->upload_decode_inputs(p0, pers, choice0.resident, copy_stream, start_ev, layer_ready, stream0,
++                                  &impl_->uploader);
++      if (!choice0.resident) {
++        ring_pieces = impl_->layers.pieces((ch_hi - ch_lo) * p0.tile_groups);
++        ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream0, &impl_->uploader);
++      }
++      D2hStager stager(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
++                       impl_->pinned_io ? impl_->pinned_io->size() : 0,
++                       impl_->pinned_io && impl_->pinned_io->is_pinned());
++      DecodeChunkState st{.p = p0, .pers = pers, .ring = ring.get(),
++                          .layer_ready = choice0.resident ? layer_ready.data() : nullptr,
++                          .stager = stager, .out_u8 = out_u8, .frames_f32 = frames_f32, .out_f = out_f,
++                          .write_pos = init_write_pos, .active_uploader = &impl_->uploader,
++                          .ch_begin = ch_lo, .ch_end = ch_hi, .capture_head_frames = cap_head,
++                          .host_seam_head = seam_head_dst, .suppress_final_overlap_emit = save_prev_tail};
++      for (int ch = ch_lo; ch < ch_hi; ++ch) impl_->run_decode_chunk(c, st, ch, latent, t, h_lat, w_lat);
++      if (save_prev_tail && seam_frames > 0) {
++        CUDA_CHECK(cudaMemcpyAsync(host_seam_prev.data(), pers.dev_prev_overlap,
++                                   host_seam_prev.size() * sizeof(__half), cudaMemcpyDeviceToHost, stream0));
++      }
++      stager.flush_all();
++      gpu::sync_download(stream0);
++      impl_->uploader.drain();
++      stream_guard.dismiss();
++      if (copy_stream) gpu::sync_download(copy_stream);
++    };
++
++    const auto tg0 = std::chrono::steady_clock::now();
++    run_emulate_half(0, split, 0, 0, nullptr, true);
++    const double g0_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
++
++    const auto tg1 = std::chrono::steady_clock::now();
++    run_emulate_half(split, num_chunks, seam_out_frame, seam_frames, &host_seam_next, false);
++    const double g1_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
++
++    const auto t_seam0 = std::chrono::steady_clock::now();
++    if (seam_frames > 0) {
++      nn::Ctx cs = nn::Ctx::over(scratch0, scratch0_bytes, stream0);
++      auto dev_prev = cs.alloc<__half>(seam_frames * p0.H, p0.W * k_rgb_channels);
++      auto dev_next = cs.alloc<__half>(seam_frames * p0.H, p0.W * k_rgb_channels);
++      CUDA_CHECK(cudaMemcpyAsync(dev_prev.data, host_seam_prev.data(), host_seam_prev.size() * sizeof(__half),
++                                 cudaMemcpyHostToDevice, stream0));
++      CUDA_CHECK(cudaMemcpyAsync(dev_next.data, host_seam_next.data(), host_seam_next.size() * sizeof(__half),
++                                 cudaMemcpyHostToDevice, stream0));
++      launch_blend_temporal(dev_prev.data, dev_next.data, seam_frames, int(frame_elems), stream0);
++      D2hStager stager(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
++                       impl_->pinned_io ? impl_->pinned_io->size() : 0,
++                       impl_->pinned_io && impl_->pinned_io->is_pinned());
++      PersistentDecode dummy_pers{};
++      DecodeChunkState st{.p = p0, .pers = dummy_pers, .stager = stager, .out_u8 = out_u8,
++                          .frames_f32 = frames_f32, .out_f = out_f, .write_pos = seam_out_frame};
++      emit_decode_frames(cs, st, dev_next.data, seam_frames);
++      stager.flush_all();
++      gpu::sync_download(stream0);
++    }
++    const double seam_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_seam0).count();
++    const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_total0).count();
++    log("[tela:vae]",
++        std::format("parallel=emulate2 devs={},{} chunks=0..{}|{}..{} seam_frames={} total_ms={:.1f} "
++                    "gpu0_ms={:.1f} gpu1_ms={:.1f} seam_ms={:.1f}",
++                    target.dev0, target.dev1, split - 1, split, num_chunks - 1, seam_frames, tot_ms, g0_ms, g1_ms,
++                    seam_ms));
++    return out_u8;
++  }
++
++  // Physical dual-GPU parallel temporal decode: GPU 0 decodes [0, split) concurrently with GPU 1 [split, num_chunks).
++  DecodeChoice choice1{};
++  std::unique_ptr<Arena> local_peer_arena;
++  struct PeerArenaGuard {
++    int dev;
++    std::unique_ptr<Arena>& arena;
++    ~PeerArenaGuard() {
++      if (arena) {
++        gpu::NothrowDeviceGuard dg(dev);
++        arena.reset();
++      }
++    }
++  } peer_arena_guard{target.dev1, local_peer_arena};
++  Arena* peer_arena = target.peer_arena;
++  {
++    gpu::DeviceGuard dg(target.dev1);
++    const std::size_t peer_budget =
++        target.peer_vram_budget > 0
++            ? vram::usable_bytes_or_fallback(target.dev1, peer_arena ? peer_arena->capacity() : 0, target.peer_vram_budget)
++            : vram::usable_bytes_or_fallback(target.dev1, peer_arena ? peer_arena->capacity() : 0, 0);
++    choice1 = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
++                                   peer_budget, need_f32);
++    if (!peer_arena) {
++      local_peer_arena = std::make_unique<Arena>();
++      peer_arena = local_peer_arena.get();
++    }
++    if (peer_arena->capacity() < choice1.bytes) peer_arena->resize(choice1.bytes);
++  }
++  const DecodePlan& p1 = choice1.plan;
++
++  // Prepare shared host state ONCE on main thread before spawning worker (zero races on impl_->layers / pinned_io).
++  const bool any_streamed = (!choice0.resident || !choice1.resident);
++  impl_->ensure_gpu_ready(!any_streamed, chunk_u8_bytes * 2);
++  Pinned::UnpinGuard unpin_guard(any_streamed ? impl_->layers.ram() : nullptr);
++
++  std::vector<__half> host_seam_next;
++  std::exception_ptr peer_err;
++  double g1_ms = 0.0;
++
++  std::thread peer_thread([&] {
++    try {
++      const auto tg1 = std::chrono::steady_clock::now();
++      gpu::DeviceGuard dg(target.dev1);
++      gpu::Stream local_stream;
++      cudaStream_t stream1 = target.peer_stream;
++      if (!stream1) {
++        local_stream = gpu::Stream::create(true);
++        stream1 = local_stream;
++      }
++      PinnedUploader peer_uploader("vae_dec_peer_uploader", k_upload_slot_bytes);
++      const std::size_t headroom = os::host_pin_headroom_bytes();
++      std::unique_ptr<Pinned> peer_io = try_pin(std::min(chunk_u8_bytes * 2, k_pinned_io_bytes), headroom);
++      if (peer_io && !peer_io->is_pinned()) peer_io.reset();
++
++      nn::Ctx c1 = nn::Ctx::over(peer_arena->at(0), peer_arena->capacity(), stream1);
++      const PersistentDecode pers1 = carve_persistent(c1, p1, impl_->static_bytes, impl_->slot_bytes, choice1.resident,
++                                                      uses_flash_attn(impl_->precision));
++      gpu::Event start_ev1;
++      std::array<gpu::Event, k_dec_layers> layer_ready1;
++      gpu::Stream copy_stream1;
++      gpu::StreamSyncGuard stream_guard1{stream1};
++      PinnedUploader::DrainGuard drain_guard1(peer_uploader, &copy_stream1);
++      Pieces ring_pieces1;
++      std::unique_ptr<Ring> ring1;
++      impl_->upload_decode_inputs(p1, pers1, choice1.resident, copy_stream1, start_ev1, layer_ready1, stream1,
++                                  &peer_uploader);
++      if (!choice1.resident) {
++        ring_pieces1 = impl_->layers.pieces((num_chunks - split) * p1.tile_groups);
++        ring1 = std::make_unique<Ring>(ring_pieces1, k_ring_slots, pers1.dev_ring, stream1, &peer_uploader);
++      }
++      D2hStager stager1(peer_io ? peer_io->data() : nullptr, peer_io ? peer_io->size() : 0,
++                        peer_io && peer_io->is_pinned());
++      DecodeChunkState st1{.p = p1, .pers = pers1, .ring = ring1.get(),
++                           .layer_ready = choice1.resident ? layer_ready1.data() : nullptr,
++                           .stager = stager1, .out_u8 = out_u8, .frames_f32 = frames_f32, .out_f = out_f,
++                           .write_pos = seam_out_frame, .active_uploader = &peer_uploader,
++                           .ch_begin = split, .ch_end = num_chunks, .capture_head_frames = seam_frames,
++                           .host_seam_head = &host_seam_next, .suppress_final_overlap_emit = false};
++      for (int ch = split; ch < num_chunks; ++ch) impl_->run_decode_chunk(c1, st1, ch, latent, t, h_lat, w_lat);
++      stager1.flush_all();
++      gpu::sync_download(stream1);
++      peer_uploader.drain();
++      stream_guard1.dismiss();
++      if (copy_stream1) gpu::sync_download(copy_stream1);
++      g1_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
++    } catch (...) {
++      peer_err = std::current_exception();
++    }
++  });
++
++  double g0_ms = 0.0, seam_ms = 0.0;
++  std::exception_ptr main_err;
++  {
++    gpu::DeviceGuard dg0(target.dev0);
++    try {
++      const auto tg0 = std::chrono::steady_clock::now();
++      nn::Ctx c0 = nn::Ctx::over(scratch0, scratch0_bytes, stream0);
++      const PersistentDecode pers0 = carve_persistent(c0, p0, impl_->static_bytes, impl_->slot_bytes, choice0.resident,
++                                                      uses_flash_attn(impl_->precision));
++      gpu::Event start_ev0;
++      std::array<gpu::Event, k_dec_layers> layer_ready0;
++      gpu::Stream copy_stream0;
++      gpu::StreamSyncGuard stream_guard0{stream0};
++      PinnedUploader::DrainGuard drain_guard0(impl_->uploader, &copy_stream0);
++      Pieces ring_pieces0;
++      std::unique_ptr<Ring> ring0;
++      impl_->upload_decode_inputs(p0, pers0, choice0.resident, copy_stream0, start_ev0, layer_ready0, stream0,
++                                  &impl_->uploader);
++      if (!choice0.resident) {
++        ring_pieces0 = impl_->layers.pieces(split * p0.tile_groups);
++        ring0 = std::make_unique<Ring>(ring_pieces0, k_ring_slots, pers0.dev_ring, stream0, &impl_->uploader);
++      }
++      D2hStager stager0(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
++                        impl_->pinned_io ? impl_->pinned_io->size() : 0,
++                        impl_->pinned_io && impl_->pinned_io->is_pinned());
++      DecodeChunkState st0{.p = p0, .pers = pers0, .ring = ring0.get(),
++                           .layer_ready = choice0.resident ? layer_ready0.data() : nullptr,
++                           .stager = stager0, .out_u8 = out_u8, .frames_f32 = frames_f32, .out_f = out_f,
++                           .write_pos = 0, .active_uploader = &impl_->uploader,
++                           .ch_begin = 0, .ch_end = split, .capture_head_frames = 0,
++                           .host_seam_head = nullptr, .suppress_final_overlap_emit = true};
++      for (int ch = 0; ch < split; ++ch) impl_->run_decode_chunk(c0, st0, ch, latent, t, h_lat, w_lat);
++      stager0.flush_all();
++      gpu::sync_download(stream0);
++      g0_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
++
++      peer_thread.join();
++      if (peer_err) {
++        impl_->uploader.drain();
++        stream_guard0.dismiss();
++        if (copy_stream0) gpu::sync_download(copy_stream0);
++        std::rethrow_exception(peer_err);
++      }
++
++      const auto t_seam0 = std::chrono::steady_clock::now();
++      if (seam_frames > 0) {
++        auto seam_scope = c0.scope();
++        auto dev_seam_next = c0.alloc<__half>(seam_frames * p0.H, p0.W * k_rgb_channels);
++        CUDA_CHECK(cudaMemcpyAsync(dev_seam_next.data, host_seam_next.data(), host_seam_next.size() * sizeof(__half),
++                                   cudaMemcpyHostToDevice, stream0));
++        launch_blend_temporal(pers0.dev_prev_overlap, dev_seam_next.data, seam_frames, int(frame_elems), stream0);
++        st0.write_pos = seam_out_frame;
++        emit_decode_frames(c0, st0, dev_seam_next.data, seam_frames);
++        stager0.flush_all();
++        gpu::sync_download(stream0);
++      }
++      seam_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_seam0).count();
++
++      impl_->uploader.drain();
++      stream_guard0.dismiss();
++      if (copy_stream0) gpu::sync_download(copy_stream0);
++    } catch (...) {
++      main_err = std::current_exception();
++    }
++  }
++  if (peer_thread.joinable()) peer_thread.join();
++  if (main_err) std::rethrow_exception(main_err);
++  if (peer_err) std::rethrow_exception(peer_err);
++
++  const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_total0).count();
++  log("[tela:vae]",
++      std::format("parallel=2gpu devs={},{} chunks=0..{}|{}..{} seam_frames={} res=({},{}) "
++                  "total_ms={:.1f} gpu0_ms={:.1f} gpu1_ms={:.1f} seam_ms={:.1f}",
++                  target.dev0, target.dev1, split - 1, split, num_chunks - 1, seam_frames,
++                  choice0.resident ? "res" : "strm", choice1.resident ? "res" : "strm",
++                  tot_ms, g0_ms, g1_ms, seam_ms));
++  return out_u8;
++}
++
+ }
+diff --git a/native/src/models/h3/video_vae.h b/native/src/models/h3/video_vae.h
+index ea25736..c9a7af7 100644
+--- a/native/src/models/h3/video_vae.h
++++ b/native/src/models/h3/video_vae.h
+@@ -14,6 +14,7 @@
+ #include <vector>
+ 
+ namespace tela {
++class Arena;
+ class Safetensors;
+ }
+ 
+@@ -70,6 +71,17 @@ enum class DecodePrecision : std::uint8_t {
+   fp16,
+ };
+ 
++struct ParallelDecodeTarget {
++  int dev0 = 0;
++  int dev1 = -1;
++  bool emulate = false;
++  Arena* peer_arena = nullptr;
++  cudaStream_t peer_stream = nullptr;
++  std::size_t peer_vram_budget = 0;
++};
++
++bool vae_parallel_enabled(bool emulate) noexcept;
++
+ class Decoder {
+  public:
+   static std::unique_ptr<Decoder> load(const std::filesystem::path& checkpoint,
+@@ -93,6 +105,13 @@ class Decoder {
+                                    void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
+                                    std::vector<float>* frames_f32 = nullptr) const;
+ 
++  std::vector<std::uint8_t> decode_parallel(const float* latent, int t, int h, int w,
++                                            void* scratch0, std::size_t scratch0_bytes, cudaStream_t stream0,
++                                            const ParallelDecodeTarget& target,
++                                            std::vector<float>* frames_f32 = nullptr) const;
++
++  static int temporal_chunk_count(int latent_t);
++
+   DecodeTap decode_tile(const float* post_quant_z, int t, int h, int w,
+                         void* scratch, std::size_t scratch_bytes, cudaStream_t stream) const;
+ 
 diff --git a/native/src/models/qwen3vl/qwen3vl.cpp b/native/src/models/qwen3vl/qwen3vl.cpp
 index 0fc997d..270afe2 100644
 --- a/native/src/models/qwen3vl/qwen3vl.cpp

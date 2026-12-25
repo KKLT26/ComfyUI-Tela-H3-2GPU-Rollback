@@ -181,6 +181,20 @@ class TelaClient:
             self.is_resident = True
             return data
 
+    def vae_decode(self, req_bytes: bytes, timeout_s: float | None = None) -> bytes:
+        with self._lock:
+            status, data = self._request(
+                "POST",
+                "/v1/h3/vae_decode",
+                body=req_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout_s=timeout_s,
+            )
+            if status != 200:
+                msg = data.decode("utf-8", errors="replace")[:512]
+                raise RuntimeError(f"tela serve /v1/h3/vae_decode HTTP {status}: {msg}")
+            return data
+
 
 def _register_client(client: TelaClient) -> Any:
     """Share HTTP transport & server residency by URL while isolating per-loader policies.
@@ -247,6 +261,12 @@ def _register_client(client: TelaClient) -> Any:
                 )
             except TypeError:
                 return self._shared.eval_step(req_bytes)
+
+        def vae_decode(self, req_bytes: bytes) -> bytes:
+            try:
+                return self._shared.vae_decode(req_bytes, timeout_s=self.timeout_s)
+            except TypeError:
+                return self._shared.vae_decode(req_bytes)
 
     return _PerLoaderTelaClient(
         shared,
@@ -2199,3 +2219,189 @@ class TelaBridgeFreeVRAM:
         cli = _register_client(TelaClient(tela_url))
         cli.free_vram()
         return (passthrough,)
+
+
+def _parse_safetensors_meta(data: bytes) -> dict[str, Any]:
+    if len(data) < 8:
+        return {}
+    try:
+        hdr_len = struct.unpack_from("<Q", data, 0)[0]
+        if hdr_len == 0 or 8 + hdr_len > len(data):
+            return {}
+        hdr = json.loads(data[8 : 8 + hdr_len].decode("utf-8"))
+        meta = hdr.get("__metadata__")
+        return meta if isinstance(meta, dict) else {}
+    except Exception:
+        return {}
+
+
+class _TelaRemoteVAEProxy:
+    """Drop-in ComfyUI VAE wrapper that routes 5D H3 video latents to `tela serve` `/v1/h3/vae_decode`.
+
+    Delegates `.encode()`, non-video latents, still (`T == 1`), and all other attributes transparently
+    to the wrapped native ComfyUI `VAE`, with optional automatic fallback on remote errors.
+    """
+
+    def __init__(
+        self,
+        native_vae: Any,
+        client: Any,
+        *,
+        enabled: bool = True,
+        return_dtype: str = "u8",
+        fallback_to_native: bool = True,
+    ):
+        self._native_vae = native_vae
+        self._client = client
+        self._enabled = bool(enabled)
+        self._return_dtype = "f32" if str(return_dtype).strip().lower() in ("f32", "float32") else "u8"
+        self._fallback_to_native = bool(fallback_to_native)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._native_vae, name)
+
+    def _can_remote_decode(self, samples_in: Any, vae_options: Any) -> bool:
+        if not self._enabled:
+            return False
+        if vae_options:
+            return False
+        if not isinstance(samples_in, torch.Tensor):
+            return False
+        if getattr(samples_in, "is_nested", False):
+            return False
+        if samples_in.ndim != 5:
+            return False
+        b, c, t, h, w = (int(x) for x in samples_in.shape)
+        return b >= 1 and c == 24 and t >= 2 and h >= 1 and w >= 1
+
+    def _call_native_decode(self, samples_in: Any, vae_options: dict[str, Any]) -> Any:
+        if vae_options:
+            return self._native_vae.decode(samples_in, vae_options=vae_options)
+        return self._native_vae.decode(samples_in)
+
+    def decode(self, samples_in: Any, vae_options: dict[str, Any] = {}) -> Any:
+        if not self._can_remote_decode(samples_in, vae_options):
+            return self._call_native_decode(samples_in, vae_options)
+
+        b = int(samples_in.shape[0])
+        t0 = time.perf_counter()
+        try:
+            batch_frames: list[torch.Tensor] = []
+            last_meta: dict[str, Any] = {}
+            for bi in range(b):
+                lat_cpu = samples_in[bi : bi + 1].detach().to(device="cpu", dtype=torch.float32).contiguous()
+                req_bytes = st_save_bytes(
+                    {"latent": lat_cpu},
+                    metadata={"return_dtype": self._return_dtype},
+                )
+                resp_bytes = self._client.vae_decode(req_bytes)
+                last_meta = _parse_safetensors_meta(resp_bytes)
+                tensors = st_load_bytes(resp_bytes)
+                frames = tensors.get("frames")
+                if frames is None or frames.ndim != 4 or int(frames.shape[-1]) != 3:
+                    raise RuntimeError(
+                        f"unexpected /v1/h3/vae_decode frames shape={None if frames is None else tuple(frames.shape)}"
+                    )
+                if frames.dtype == torch.uint8:
+                    frames_f32 = frames.to(dtype=torch.float32).div_(255.0)
+                else:
+                    frames_f32 = frames.to(dtype=torch.float32)
+                batch_frames.append(frames_f32.unsqueeze(0))
+
+            out = torch.cat(batch_frames, dim=0)
+            out_dev = getattr(self._native_vae, "output_device", None)
+            if out_dev is not None and out.device != out_dev:
+                out = out.to(device=out_dev)
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            logger.info(
+                "[TelaBridge] Remote VAE decode OK: shape=%s -> %s parallel=%s server_ms=%s wall_ms=%.1f dtype=%s",
+                tuple(int(x) for x in samples_in.shape),
+                tuple(int(x) for x in out.shape),
+                last_meta.get("parallel", "?"),
+                last_meta.get("elapsed_ms", "?"),
+                wall_ms,
+                self._return_dtype,
+            )
+            return out
+        except Exception as exc:
+            if not self._fallback_to_native:
+                raise
+            logger.warning(
+                "[TelaBridge] Remote /v1/h3/vae_decode failed (%s); falling back to native ComfyUI VAE",
+                exc,
+            )
+            return self._call_native_decode(samples_in, vae_options)
+
+
+class TelaH3RemoteVAEProxy:
+    """Wrap ComfyUI's native H3 Video VAE to accelerate `vae.decode()` via `tela serve` `/v1/h3/vae_decode`.
+
+    Drop-in compatible with both standard `VAEDecode` and `TimelineDirector`'s `MiniMaxH3SegmentVideoArchive`.
+    Automatically executes 2-GPU temporal parallel INT8 Video VAE decode when `tela serve` runs on 2 physical GPUs.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae": ("VAE",),
+                "tela_url": ("STRING", {"default": "http://127.0.0.1:8765"}),
+            },
+            "optional": {
+                "device_plan": ("TELA_DEVICE_PLAN",),
+                "enabled": ("BOOLEAN", {"default": True}),
+                "return_dtype": (["u8", "f32"], {"default": "u8"}),
+                "fallback_to_native": ("BOOLEAN", {"default": True}),
+                "timeout_s": ("FLOAT", {"default": 600.0, "min": 10.0, "max": 3600.0, "step": 10.0}),
+            },
+        }
+
+    RETURN_TYPES = ("VAE",)
+    RETURN_NAMES = ("vae",)
+    FUNCTION = "wrap"
+    CATEGORY = "MiniMax H3 / Tela Bridge"
+
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        vae,
+        tela_url: str,
+        device_plan=None,
+        enabled: bool = True,
+        return_dtype: str = "u8",
+        fallback_to_native: bool = True,
+        timeout_s: float = 600.0,
+    ):
+        plan_mode = device_plan.get("mode") if isinstance(device_plan, dict) else None
+        plan_srv = device_plan.get("server") if isinstance(device_plan, dict) else None
+        return (str(tela_url).strip(), plan_mode, plan_srv, bool(enabled), str(return_dtype), bool(fallback_to_native), float(timeout_s))
+
+    def wrap(
+        self,
+        vae,
+        tela_url: str,
+        device_plan=None,
+        enabled: bool = True,
+        return_dtype: str = "u8",
+        fallback_to_native: bool = True,
+        timeout_s: float = 600.0,
+    ):
+        if not enabled:
+            return (vae,)
+        if isinstance(device_plan, dict) and device_plan.get("mode") == "native":
+            logger.info("[TelaBridge] Remote VAE proxy bypassed (device_plan mode=native)")
+            return (vae,)
+        eff_url = (
+            str(device_plan["server"]).strip()
+            if isinstance(device_plan, dict) and device_plan.get("server")
+            else str(tela_url).strip()
+        )
+        client = _register_client(TelaClient(eff_url, timeout_s=float(timeout_s)))
+        proxy = _TelaRemoteVAEProxy(
+            vae,
+            client,
+            enabled=True,
+            return_dtype=return_dtype,
+            fallback_to_native=fallback_to_native,
+        )
+        return (proxy,)

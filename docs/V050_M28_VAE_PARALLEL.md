@@ -1,0 +1,99 @@
+# Milestone M2.8: Native Dual-GPU Video VAE Temporal Parallel Decode & Standalone `/v1/h3/vae_decode` ComfyUI Proxy (`feat/v0.5.0-vae-parallel`)
+
+> **Scope & Verification Boundary**
+> - All measurements in Section 3 are local **Windows 11 + single NVIDIA GeForce RTX 2080 Ti (21.78 GiB usable WDDM, SM75)** single-GPU & 2-rank emulation tests (`--tp-emulate 2`, `TELA_VAE_PARALLEL=0` vs `1`), standalone CUDA regressions (`p2p-bench.exe`), ComfyUI Bridge unit tests, and live `TelaH3RemoteVAEProxy <-> tela.exe serve` tests.
+> - **Physical dual-GPU (`2× Tesla T4`) wall-clock speedup has NOT been measured yet**; `scripts/kaggle_vae_parallel_bench.py` is ready for the next Kaggle physical 2× T4 run after review.
+> - Default behavior: `TELA_VAE_PARALLEL=auto` enables 2-GPU parallel Video VAE decode **only on physical 2-GPU runs** (`!emulate`, `dev1 != dev0`) with `num_chunks >= 2`, and stays single-GPU on 1-GPU / `--tp-emulate 2` unless explicitly set to `TELA_VAE_PARALLEL=1`.
+
+---
+
+## 1. Motivation & Design
+
+After M2.7 (`feat/v0.5.0-fold-lifecycle @ 3ab1fd6`) cut 2× T4 8-step 73-frame `1184×672` warm DiT down to `147.26s` (SP2 FP32 Fold) / `150.80s` (TP2 FP32 Fold) and eliminated `/free` spill (`0.77–1.34s`, `0.0 MiB` spill), **Video VAE decode (`~30.8s` single-GPU on T4, ~17% of end-to-end time)** became the next largest sequential bottleneck — with GPU 1 sitting 100% idle during decode. Moreover, ComfyUI workflows (including `TimelineDirector`'s `MiniMaxH3SegmentVideoArchive`) still decoded Video VAE inside PyTorch on a single GPU.
+
+M2.8 addresses both in two layers:
+
+| Sub-Milestone | Scope | Key Mechanism |
+|---|---|---|
+| **M2.8-A** | Tela C++ native dual-GPU `ViT3DDecoder` temporal parallel decode (`video_vae.{h,cpp}`, `stages.h`, `codecs.cpp`, `pipeline.cpp`) | Contiguous temporal chunk split (`GPU 0: [0, split)`, `GPU 1: [split, num_chunks)`), independent per-rank `PinnedUploader` + `D2hStager` + CUDA stream, read-only shared host weights pinned once on main thread, single 5-frame FP16 seam transfer (`22.8 MiB` at `1184×672`) blended on GPU 0 via the exact `launch_blend_temporal` + `launch_finalize_frames` kernels for **100% bit-exact parity (`max_abs = 0`, `PSNR = ∞`)**. |
+| **M2.8-B** | Standalone `POST /v1/h3/vae_decode` HTTP endpoint + ComfyUI `TelaH3RemoteVAEProxy` node (`engine/`, `serve/`, `comfyui-bridge/`) | Safetensors binary transport (`latent` `[1,24,T,H,W]` or `[24,T,H,W]` in `F32`/`BF16`/`F16` -> `frames` `[F,H,W,3]` in `U8` default or `F32`); lazy text-encoder/tokenizer checks in `Codecs` so standalone ComfyUI VAE decode works with zero text encoder or tokenizer on disk; drop-in ComfyUI `VAE` proxy compatible with both `VAEDecode` and `TimelineDirector` with automatic native fallback. |
+
+---
+
+## 2. Implementation Details
+
+### 2.1 M2.8-A: Dual-GPU Temporal Split & Bit-Exact Seam Merge (`video_vae.{h,cpp}`)
+- **Environment Control**: `TELA_VAE_PARALLEL=auto|1|0` (`auto` = enabled on physical 2-GPU `!emulate`, disabled on `emulate`; `1/on/true` forces parallel including `emulate2` validation; `0/off/false` forces 1-GPU).
+- **Contiguous Chunk Split**:
+  - H3 `ViT3DDecoder` splits video latents into `num_chunks` overlapping temporal windows (`k_tokens_chunk_size = 5`, `k_token_overlap = 2`, `k_frame_overlap = 5`, `k_clip_length = 17`).
+  - When `num_chunks >= 2`, `split = num_chunks / 2`: GPU 0 executes chunks `[0, split)` writing frames `[0, seam_out_frame)` and retaining its final `part1` overlap in `pers0.dev_prev_overlap`; GPU 1 executes chunks `[split, num_chunks)` capturing the leading `seam_frames <= 5` FP16 frames of chunk `split` to `host_seam_next` and writing disjoint frames `[seam_out_frame + seam_frames, out_f)`.
+  - After `peer_thread.join()`, GPU 0 uploads `host_seam_next` (`<= 22.8 MiB` at 672p), runs `launch_blend_temporal(pers0.dev_prev_overlap, dev_seam_next, seam_frames, ...)` and `emit_decode_frames(...)` into `[seam_out_frame, seam_out_frame + seam_frames)`.
+  - Both output buffers (`out_u8` and optional `frames_f32`) are pre-sized before thread spawn and written at strictly disjoint frame ranges -> zero host race and **exact floating-point equivalence** to sequential decode.
+- **Oneshot & Peer VRAM Safety (`pipeline.cpp`)**:
+  - `decode_outputs()` snapshots `(saved_dev0, saved_dev1, saved_emulate)` **before** `--oneshot` tears down `model_.tp_rt` on tight VRAM, so `tela render` CLI still activates physical 2-GPU VAE decode with a temporary `local_peer_arena` (protected by `PeerArenaGuard` using `gpu::NothrowDeviceGuard(dev1)`).
+  - Persistent `tela serve` calls `ensure_vram` on GPU 1 (`"decode_vram_peer"` / `"vae_decode_vram_peer"`) when physical 2-GPU decode runs with resident DiT, and trims/releases expanded arenas cleanly on exit (`dit_was_parked` restores ~0 MiB mapped VRAM).
+
+### 2.2 M2.8-B: `/v1/h3/vae_decode` Endpoint & ComfyUI `TelaH3RemoteVAEProxy`
+- **HTTP Route**: `POST /v1/h3/vae_decode` (`Content-Type: application/octet-stream`), advertised via `/health` `"has_vae_decode": true`.
+  - Request safetensors: tensor `"latent"` (`[1, 24, T, H_lat, W_lat]` or `[24, T, H_lat, W_lat]`; `F32`, `BF16`, or `F16`) + optional `__metadata__["return_dtype"]` (`"u8"` default, ~174 MiB for 73f 672p, or `"f32"`).
+  - Response safetensors: tensor `"frames"` (`[F, H, W, 3]`, `U8` or `F32` in `[0, 1]`) + `__metadata__` (`elapsed_ms`, `vae_label`, `parallel`, `frames`, `height`, `width`, `dtype`).
+  - Malformed requests (truncated payload, invalid JSON, missing `"latent"`, `C != 24`, `B != 1`, unsupported `return_dtype`) return HTTP 400 (`engine::ValidationError`).
+- **Lazy Text-Codec Checks (`codecs.cpp`)**: Moved `check_file(paths.text_encoder)` and `find_tokenizer()` out of eager `Codecs::Codecs` / `Codecs::Impl` construction into `open_text()`, and guarded `host_fits_codecs` (`noexcept`) so ComfyUI deployments running `/v1/h3/vae_decode` without Tela's text encoder or `qwen2-tokenizer` work seamlessly, while `tela render` still reports the exact original errors when text encoding is invoked.
+- **ComfyUI Node (`TelaH3RemoteVAEProxy`)**:
+  - `RETURN_TYPES = ("VAE",)`; wraps ComfyUI's native `VAE` (accepts optional `device_plan` from `TelaH3RemoteModelLoader` to inherit server URL or auto-bypass when `mode == "native"`).
+  - Routes 5D 24-channel video latents (`T >= 2`, empty `vae_options`, non-nested, supporting `B >= 1`) to `POST /v1/h3/vae_decode` and returns `[B, F, H, W, 3]` `float32` on `native_vae.output_device` matching `comfy/sd.py:VAE.decode`.
+  - Delegates `.encode()`, `T == 1` stills, 4D image latents, `NestedTensor`, custom `vae_options`, and all attributes transparently to `native_vae`, with automatic fallback on remote errors when `fallback_to_native=True`.
+
+---
+
+## 3. Local RTX 2080 Ti Verification Results
+
+### 3.1 Suite 1: `/v1/h3/vae_decode` Bit-Exact Parity Across All Chunk Boundaries (`TELA_VAE_PARALLEL=0` vs `1` emulate2)
+
+Persistent `tela.exe serve --tp-emulate 2 --preload-codecs off --vram-budget 19gb` (without text encoder or tokenizer), parked via `POST /free` (`vram_free = 21237 MiB`):
+
+| Case | Latent Shape | Output Shape | Chunks (`split`) | `1gpu` U8 / F32 (ms) | `emulate2` U8 / F32 (ms) | `emulate2` `gpu0 \| gpu1 \| seam` (U8 ms) | U8 `max_abs` | F32 `max_abs` |
+|---|---|---|---|---:|---:|---|---:|---:|
+| `t1_still` (cold VAE load) | `[1,24,1,12,20]` | `[1,192,320,3]` | still (`1gpu`) | `3183.4 / 423.0` | `3123.0 / 421.5` | `1gpu` fallback | **`0`** | **`0.0`** |
+| `t6_1chunk` | `[1,24,6,12,20]` | `[18,192,320,3]` | 1 (`1gpu`) | `472.5 / 473.9` | `472.0 / 461.2` | `1gpu` fallback | **`0`** | **`0.0`** |
+| `t12_2chunks_even` | `[1,24,12,12,20]` | `[39,192,320,3]` | `0 \| 1` | `610.7 / 616.3` | `881.8 / 901.0` | `460.0 \| 414.1 \| 1.6` | **`0`** | **`0.0`** |
+| `t14_3chunks_pad3` | `[1,24,14,12,20]` | `[47,192,320,3]` | `0 \| 1..2` (pad=3) | `799.0 / 798.5` | `1021.7 / 1043.6` | `458.6 \| 556.1 \| 0.9` | **`0`** | **`0.0`** |
+| `t17_3chunks_odd` | `[1,24,17,12,20]` | `[56,192,320,3]` | `0 \| 1..2` | `764.6 / 779.1` | `1043.6 / 1020.7` | `466.5 \| 570.0 \| 0.8` | **`0`** | **`0.0`** |
+| **`t22_4chunks_672p`** | **`[1,24,22,42,74]`** | **`[73,672,1184,3]`** | **`0..1 \| 2..3`** | **`7555.7 / 7678.2`** | **`7848.0 / 8087.4`** | **`3938.6 \| 3857.2 \| 6.2`** | **`0`** | **`0.0`** |
+| `t27_5chunks_odd` | `[1,24,27,12,20]` | `[90,192,320,3]` | `0..1 \| 2..4` | `1093.1 / 1095.9` | `1340.3 / 1384.5` | `616.2 \| 714.2 \| 0.8` | **`0`** | **`0.0`** |
+
+Additional Suite 1 checks (all **PASS**):
+- **Post-VAE VRAM cleanup**: `/free` free VRAM `21237 MiB` -> after 14 decodes `21233 MiB` (0 arena leak).
+- **Input format parity**: 4D `[24,12,12,20]` == 5D `[1,24,12,12,20]` (`exact`), `BF16` == `BF16->F32` (`exact`), `F16` == `F16->F32` (`exact`).
+- **Validation**: All 6 malformed requests (`truncated`, `bad_json`, `missing_latent`, `bad_channels`, `bad_batch`, `bad_return_dtype`) returned **HTTP 400**.
+- **672p 73-frame load balance**: GPU 0 (`3938.6 ms`) vs GPU 1 (`3857.2 ms`) = 98% symmetric split with **`6.2 ms` seam blend (`0.08%`)** -> projects ~`1.7–1.9×` speedup on 2 physical GPUs (to be verified on Kaggle 2× T4).
+
+### 3.2 Suite 2: End-to-End `tela.exe render --tp-emulate 2` (73f `1184×672`, `audio=generate`, 2 steps)
+
+Both warm (`prompt_cache=hit`) runs on identical checkpoint, seed `42`, `--vram-budget 19gb`:
+
+| Mode | `TELA_VAE_PARALLEL` | `decode_ms` | `[tela:vae]` Log | MP4 SHA-256 |
+|---|---:|---:|---|---|
+| Sequential baseline | `0` | `9806.9 ms` | — (`1gpu`) | `567b43f1a50868a0427b7e77d6cb244aca92b52835e8c8f7dda597cd7174b8f0` |
+| Parallel emulate2 | `1` | `8796.3 ms` | `parallel=emulate2 devs=0,0 chunks=0..1\|2..3 seam_frames=5 total_ms=8634.8 gpu0_ms=4801.5 gpu1_ms=3709.7 seam_ms=5.9` | **`567b43f1a50868a0427b7e77d6cb244aca92b52835e8c8f7dda597cd7174b8f0` (EXACT)** |
+
+> Note: First cold `prompt_cache=miss` run vs subsequent `prompt_cache=hit` runs differ in upstream Tela before VAE (including audio stream SHA); matched `prompt_cache=hit` runs are 100% byte-identical across video + audio.
+
+### 3.3 Suite 3: Live `TelaH3RemoteVAEProxy <-> tela.exe serve` + Unit Tests + CUDA Regressions
+
+- **Live Proxy (`1×73×672×1184×3`, `BF16` input, `return_dtype="u8"`)**:
+  - DiT-resident (`17.5 GiB` mapped -> auto-parked rank 1 in `526.3 ms`, `spill_added=0.0 MiB`): server `7949.4 ms` (`3965.7 | 3906.9 | 7.5 ms`), total Python wall `11.80s` (includes cold VAE load + 174 MiB HTTP + float32 conversion).
+  - Post-`/free`: server `7915.6 ms` (`3985.8 | 3892.0 | 6.1 ms`), total Python wall `11.09s`.
+  - **DiT-resident output == Post-`/free` output (`torch.equal == True`, bit-exact)**.
+- **Bridge Unit Tests (`9/9 PASS`)**: `py_compile`, `__init__.py` export, U8 decode, F32 + batch `B=2`, non-video / `T=1` / nested / `vae_options` / `.encode()` / attribute delegation, HTTP 500 auto-fallback, `fallback_to_native=False` error propagation, `device_plan` native bypass & URL override, `IS_CHANGED` cache invalidation.
+- **CUDA Regressions (`17/17 PASS`)**: `p2p-bench.exe --test-fold-fp32` (4/4), `--test-sp2-comm` (6/6), `--test-int8-swiglu-branch` (7/7).
+
+---
+
+## 4. Patch & Integrity Summary
+
+- **Unified Patch**: [`tela-patch/tela_2gpu_tp_eval.patch`](../tela-patch/tela_2gpu_tp_eval.patch)
+  - **Upstream Base**: `strayly/tela @ 3fe81c8` (`git apply --check` & `git apply`: **68 files changed, +12413 / -471 lines**, 8 new files verified)
+  - **SHA-256**: `34fa9db44fabf32449c75f01672659f7f99d2677dd96e9f8280b93500a9a56e9`
+  - **Privacy Audit**: 0 leaks across `tela.exe`, `p2p-bench.exe`, `tela.dll`, patch, Bridge, scripts, and docs.
+- **Next Validation Step**: Run [`scripts/kaggle_vae_parallel_bench.py`](../scripts/kaggle_vae_parallel_bench.py) on physical `2× Tesla T4` (Stage 0 CUDA self-tests + Stage 1 `/v1/h3/vae_decode` 1-GPU vs 2-GPU across `t=12/17/22/27` + Stage 2 end-to-end 8-step 73f 672p `TP2 :fold` & `SP2 :fold` A/B with bit-exact MP4 SHA-256 check).
