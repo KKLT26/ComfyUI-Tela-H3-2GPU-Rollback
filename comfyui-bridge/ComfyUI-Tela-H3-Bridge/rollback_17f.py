@@ -170,8 +170,8 @@ def save_full_archive(video: Any, latent: dict[str, Any]) -> tuple[str | None, i
         return None, n
     v, a, low, t, frames = unpacked
 
-    # 2. Standard single-segment archive format
-    if (frames - n) in (0, 22) and n >= 39:
+    # 2. Standard single-segment archive format (supports fresh 0f + 5f/22f/39f continuation overlaps)
+    if (frames - n) in (0, 5, 22, 39) and n >= 22:
         if not dst.exists():
             data = {
                 "video": _to_cpu_fp16(v),
@@ -220,14 +220,28 @@ def save_full_archive(video: Any, latent: dict[str, Any]) -> tuple[str | None, i
     return None, n
 
 
-def slice_rollback_window(data: dict[str, Any], steps: int) -> dict[str, Any]:
-    """Slice exact 7-token (22f) continuation guide window at `keep = count - steps * 17` (1-seg & multi-seg)."""
+def _anchor_tokens_to_frames(anchor_tokens: int) -> int:
+    t = int(anchor_tokens)
+    if t < 2 or (t - 2) % 5 != 0:
+        raise ValueError(f"anchor_tokens must satisfy (t - 2) % 5 == 0 and >= 2 (got {t})")
+    return 5 + ((t - 2) // 5) * 17
+
+
+def slice_rollback_window(data: dict[str, Any], steps: int, anchor_tokens: int = 7) -> dict[str, Any]:
+    """Slice exact `anchor_tokens` (2=5f, 7=22f, 12=39f) continuation guide window at `keep = count - steps * 17`."""
     if not isinstance(steps, int) or steps < 0:
         raise ValueError("rollback_steps must be an integer >= 0")
+    anchor_t = int(anchor_tokens)
+    anchor_frames = _anchor_tokens_to_frames(anchor_t)
+    audio_anchor_t = round(anchor_frames * 40 / H3_FPS)
+
     total_count = int(data["count"])
     keep = total_count - steps * 17
-    if keep < 22:
-        raise ValueError(f"Rollback leaves {keep} frames (< 22 minimum); max steps={(total_count - 22) // 17}")
+    if keep < anchor_frames:
+        raise ValueError(
+            f"Rollback leaves {keep} frames (< {anchor_frames}f anchor minimum); "
+            f"max steps={max(0, (total_count - anchor_frames) // 17)}"
+        )
 
     # Multi-segment full archive (`h3_multi_seg_v1`)
     if data.get("format") == "h3_multi_seg_v1" or isinstance(data.get("segments"), list):
@@ -239,7 +253,7 @@ def slice_rollback_window(data: dict[str, Any], steps: int) -> dict[str, Any]:
                 break
         if chosen is None:
             min_start = min((int(s["out_start"]) for s in segs), default=total_count)
-            max_tail_steps = max(0, (total_count - max(22, min_start + 1)) // 17)
+            max_tail_steps = max(0, (total_count - max(anchor_frames, min_start + 1)) // 17)
             raise ValueError(
                 f"Cut point {keep}f is outside archived segment range ({min_start}f..{total_count}f); "
                 f"try rollback_steps <= {max_tail_steps}."
@@ -253,10 +267,10 @@ def slice_rollback_window(data: dict[str, Any], steps: int) -> dict[str, Any]:
         trim_head = int(chosen.get("trim_head") or 0)
         local_keep = trim_head + (keep - int(chosen["out_start"]))
         delta = sampled_frames - local_keep
-        if local_keep < 22:
+        if local_keep < anchor_frames:
             raise ValueError(
-                f"Cut point {keep}f lands only {local_keep}f (< 22f) after an independent segment boundary; "
-                "pick a different rollback_steps."
+                f"Cut point {keep}f lands only {local_keep}f (< {anchor_frames}f) after an independent segment boundary; "
+                "pick a different rollback_steps or shorter anchor_length."
             )
         if delta < 0 or delta % 17 != 0:
             raise ValueError(
@@ -265,31 +279,37 @@ def slice_rollback_window(data: dict[str, Any], steps: int) -> dict[str, Any]:
             )
         local_steps = delta // 17
         end = t - 5 * local_steps
-        if end < 7 or (end - 2) % 5:
-            raise ValueError(f"Unaligned multi-segment latent cut index: end={end}")
+        if end < anchor_t or (end - 2) % 5:
+            raise ValueError(f"Unaligned multi-segment latent cut index: end={end}, anchor_t={anchor_t}")
         ae = round(local_keep * 40 / H3_FPS)
+        a_start = max(0, ae - audio_anchor_t)
         return {
-            "video_latent": v[:, :, end - 7 : end].clone(),
-            "audio_latent": a[..., ae - 37 : ae].clone() if a is not None else None,
-            "selflift_low_resolution_carry": low[:, :, end - 7 : end].clone() if low is not None else None,
+            "video_latent": v[:, :, end - anchor_t : end].clone(),
+            "audio_latent": a[..., a_start:ae].clone() if a is not None else None,
+            "selflift_low_resolution_carry": low[:, :, end - anchor_t : end].clone() if low is not None else None,
             "width": int(data["width"]),
             "height": int(data["height"]),
             "keep_frames": keep,
+            "anchor_tokens": anchor_t,
+            "anchor_frames": anchor_frames,
         }
 
     # Legacy single-segment format
     end = int(data["video"].shape[2]) - 5 * steps
-    if end < 7 or (end - 2) % 5:
-        raise ValueError(f"Unaligned latent cut index: end={end}")
+    if end < anchor_t or (end - 2) % 5:
+        raise ValueError(f"Unaligned latent cut index: end={end}, anchor_t={anchor_t}")
     ae = round((5 + (end - 2) // 5 * 17) * 40 / H3_FPS)
+    a_start = max(0, ae - audio_anchor_t)
     low, a = data.get("low"), data.get("audio")
     return {
-        "video_latent": data["video"][:, :, end - 7 : end].clone(),
-        "audio_latent": a[..., ae - 37 : ae].clone() if a is not None else None,
-        "selflift_low_resolution_carry": low[:, :, end - 7 : end].clone() if low is not None else None,
+        "video_latent": data["video"][:, :, end - anchor_t : end].clone(),
+        "audio_latent": a[..., a_start:ae].clone() if a is not None else None,
+        "selflift_low_resolution_carry": low[:, :, end - anchor_t : end].clone() if low is not None else None,
         "width": int(data["width"]),
         "height": int(data["height"]),
         "keep_frames": keep,
+        "anchor_tokens": anchor_t,
+        "anchor_frames": anchor_frames,
     }
 
 
@@ -316,12 +336,13 @@ def render_rollback_cut(
     n_frames: int,
     steps: int,
     out_mp4: Path,
+    anchor_tokens: int = 7,
 ) -> tuple[Path, Path, dict[str, Any]]:
     """Trim viewing MP4 by `steps * 17` frames, tag with `h3-cut-v1:`, and write lossless `cut_<sha>.pt`."""
     data = torch.load(cache_path, map_location="cpu", weights_only=True)
     if int(data["count"]) != int(n_frames):
         raise ValueError(f"Frame count mismatch: video={n_frames} vs archive={data['count']}")
-    payload = slice_rollback_window(data, steps)
+    payload = slice_rollback_window(data, steps, anchor_tokens=anchor_tokens)
     keep = int(payload["keep_frames"])
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -379,6 +400,27 @@ def _cached_stream_identity(path: Path) -> tuple[str, int, int, int] | None:
             _STREAM_INDEX_CACHE.clear()
         _STREAM_INDEX_CACHE[cache_key] = ident
     return ident
+
+
+def resolve_archive_for_video(video_path: str | Path) -> Path | None:
+    """Locate the full archive (`<stream_sha>.pt`) or cut cache (`cut_stream_*.pt` / `cut_*.pt`) for an MP4."""
+    p = Path(video_path)
+    if not p.is_file():
+        return None
+    root = archive_root()
+    ident = _cached_stream_identity(p)
+    if ident is not None:
+        skey = ident[0]
+        full_pt = root / f"{skey}.pt"
+        if full_pt.is_file():
+            return full_pt
+        cut_stream_pt = root / f"cut_stream_{skey}.pt"
+        if cut_stream_pt.is_file():
+            return cut_stream_pt
+    file_cut = root / f"cut_{sha256_file(p)}.pt"
+    if file_cut.is_file():
+        return file_cut
+    return None
 
 
 def _find_cut_payload(src_path: str | Path, stream_key: str | None = None) -> tuple[dict[str, Any] | None, Path | None]:
@@ -534,6 +576,49 @@ def _trim_audio_head_dict(audio: dict[str, Any] | None, trim_frames: int) -> dic
     return out
 
 
+def _trim_mp4_head_tail(mp4_path: str | Path, trim_head: int, trim_tail: int, total_frames: int) -> None:
+    src = Path(mp4_path)
+    end_frame = int(total_frames) - int(trim_tail)
+    if end_frame <= int(trim_head):
+        raise ValueError(
+            f"Cannot trim head={trim_head} + tail={trim_tail} from {total_frames}-frame clip"
+        )
+    tmp = src.with_name(f"{src.stem}_trimht{src.suffix}")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-v", "error", "-i", str(src),
+            "-vf", f"trim=start_frame={int(trim_head)}:end_frame={end_frame},setpts=PTS-STARTPTS",
+            "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-threads", "4",
+            "-pix_fmt", "yuv420p", "-an", str(tmp),
+        ],
+        check=True,
+        timeout=120,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    os.replace(tmp, src)
+
+
+def _trim_audio_head_tail_dict(
+    audio: dict[str, Any] | None,
+    trim_head: int,
+    trim_tail: int,
+) -> dict[str, Any] | None:
+    if audio is None or (trim_head <= 0 and trim_tail <= 0):
+        return audio
+    wf = audio.get("waveform")
+    sr = int(audio.get("sample_rate") or 0)
+    if wf is None or sr <= 0:
+        return audio
+    head_s = max(0, round(trim_head / H3_FPS * sr))
+    tail_s = max(0, round(trim_tail / H3_FPS * sr))
+    end_s = int(wf.shape[-1]) - tail_s
+    if end_s <= head_s:
+        return audio
+    out = dict(audio)
+    out["waveform"] = wf[..., head_s:end_s].clone()
+    return out
+
+
 def _get_node_output_args(res: Any) -> tuple[Any, ...]:
     if hasattr(res, "args"):
         return tuple(res.args)
@@ -582,13 +667,27 @@ def _install_timeline_director_hooks(node_registry: dict[str, Any] | None = None
                 src_fp = fp if isinstance(fp, dict) else {}
                 prev_lat = src_fp.get("_h3_rollback_prev_latent")
                 ov_frames = src_fp.get("_h3_rollback_overlap")
+                bidir_spec = src_fp.get("_h3_bidir_bridge_spec")
                 if prev_lat is None and isinstance(src_fp.get("source_plan"), dict):
                     prev_lat = src_fp["source_plan"].get("_h3_rollback_prev_latent")
                     ov_frames = src_fp["source_plan"].get("_h3_rollback_overlap")
-                if prev_lat is not None:
-                    out_args = _get_node_output_args(res)
-                    if out_args and isinstance(out_args[0], dict):
-                        st = out_args[0]
+                if bidir_spec is None and isinstance(src_fp.get("source_plan"), dict):
+                    bidir_spec = src_fp["source_plan"].get("_h3_bidir_bridge_spec")
+                out_args = _get_node_output_args(res)
+                if out_args and isinstance(out_args[0], dict):
+                    st = out_args[0]
+                    if isinstance(bidir_spec, dict):
+                        st["_h3_bidir_bridge_spec"] = bidir_spec
+                        st["previous_latent"] = None
+                        st["external_overlap"] = 0
+                        st["_h3_ext_overlap"] = 0
+                        logger.info(
+                            "[H3 BidirBridge] Armed dual-end pure-latent bridge (%df anchor/side, output=%s) in %s",
+                            int(bidir_spec.get("anchor_frames") or 22),
+                            bidir_spec.get("output_mode", "full_spliced"),
+                            cls.__name__,
+                        )
+                    elif prev_lat is not None:
                         st["previous_latent"] = prev_lat
                         st["_h3_ext_overlap"] = int(ov_frames or 22)
                         logger.info(
@@ -609,10 +708,36 @@ def _install_timeline_director_hooks(node_registry: dict[str, Any] | None = None
 
         @classmethod
         def _wrapped_prep(cls, *args, **kwargs):
-            res = orig_prep(*args, **kwargs)
-            # Detect segment 0 with external rollback latent carry
             loop_state = kwargs.get("loop_state") if "loop_state" in kwargs else (args[1] if len(args) > 1 else None)
             iter_idx = kwargs.get("iteration_index") if "iteration_index" in kwargs else (args[9] if len(args) > 9 else 0)
+            bidir_spec = (
+                loop_state.get("_h3_bidir_bridge_spec")
+                if (int(iter_idx) == 0 and isinstance(loop_state, dict))
+                else None
+            )
+
+            # Bidirectional pure-latent bridge: apply dual-end locked anchors + noise_mask directly onto
+            # target_latent BEFORE orig_prep (keep overlap=0 so single-end Drift-Control is NOT installed).
+            if isinstance(bidir_spec, dict):
+                from .bidirectional_bridge import build_bridge_latent_on_target
+
+                mod_args = list(args)
+                mod_kwargs = dict(kwargs)
+                if "target_latent" in mod_kwargs:
+                    mod_kwargs["target_latent"] = build_bridge_latent_on_target(
+                        mod_kwargs["target_latent"], bidir_spec
+                    )
+                elif len(mod_args) > 4:
+                    mod_args[4] = build_bridge_latent_on_target(mod_args[4], bidir_spec)
+                logger.info(
+                    "[H3 BidirBridge] Injected dual-end locked bridge latent (%df head + middle + %df tail)",
+                    int(bidir_spec.get("anchor_frames") or 22),
+                    int(bidir_spec.get("anchor_frames") or 22),
+                )
+                return orig_prep(*mod_args, **mod_kwargs)
+
+            res = orig_prep(*args, **kwargs)
+            # Detect segment 0 with external rollback latent carry
             if (
                 int(iter_idx) == 0
                 and isinstance(loop_state, dict)
@@ -649,6 +774,73 @@ def _install_timeline_director_hooks(node_registry: dict[str, Any] | None = None
                 idx = int(iter_idx)
                 written_before = int(state_in.get("written_frames") or 0) if isinstance(state_in, dict) else 0
                 prev_segs = list(state_in.get("_h3_multi_seg_latents") or []) if isinstance(state_in, dict) else []
+
+                # Bidirectional pure-latent bridge post-sampling splice & one-shot decode
+                bidir_spec = (
+                    state_in.get("_h3_bidir_bridge_spec")
+                    if (idx == 0 and isinstance(state_in, dict))
+                    else None
+                )
+                if isinstance(bidir_spec, dict) and isinstance(sampled_in, dict):
+                    from .bidirectional_bridge import splice_bidirectional_bridge_latent
+
+                    output_mode = str(bidir_spec.get("output_mode") or "full_spliced")
+                    full_lat, bridge_only_lat, splice_meta = splice_bidirectional_bridge_latent(
+                        bidir_spec["bridge_plan"],
+                        sampled_in,
+                        enforce_locked_anchors=bool(bidir_spec.get("enforce_locked_anchors", True)),
+                        audio_crossfade_tokens=int(bidir_spec.get("audio_crossfade_tokens", 4)),
+                    )
+                    mod_args = list(args)
+                    mod_kwargs = dict(kwargs)
+                    chosen_lat = full_lat if output_mode == "full_spliced" else bridge_only_lat
+                    target_frames = (
+                        int(splice_meta["full_frames"])
+                        if output_mode == "full_spliced"
+                        else int(splice_meta["bridge_frames"])
+                    )
+                    if isinstance(fp_in, dict):
+                        patched_fp = dict(fp_in)
+                        patched_fp["target_output_frames"] = target_frames
+                        if "finite_plan" in mod_kwargs:
+                            mod_kwargs["finite_plan"] = patched_fp
+                        elif len(mod_args) > 0:
+                            mod_args[0] = patched_fp
+                    if "sampled_latent" in mod_kwargs:
+                        mod_kwargs["sampled_latent"] = chosen_lat
+                    elif len(mod_args) > 2:
+                        mod_args[2] = chosen_lat
+
+                    res = orig_arch(*mod_args, **mod_kwargs)
+                    out_args = _get_node_output_args(res)
+                    st = out_args[0] if (out_args and isinstance(out_args[0], dict)) else None
+                    if st is not None:
+                        if output_mode == "bridge_trimmed":
+                            anc_f = int(splice_meta["anchor_frames"])
+                            br_f = int(splice_meta["bridge_frames"])
+                            vfiles = st.get("video_files") or []
+                            if vfiles and os.path.isfile(vfiles[0]):
+                                _trim_mp4_head_tail(vfiles[0], anc_f, anc_f, br_f)
+                            if st.get("merged_audio") is not None:
+                                st["merged_audio"] = _trim_audio_head_tail_dict(st["merged_audio"], anc_f, anc_f)
+                            net_f = max(0, br_f - 2 * anc_f)
+                            st["written_frames"] = net_f
+                            if isinstance(st.get("finite_plan"), dict):
+                                st["finite_plan"] = dict(st["finite_plan"], target_output_frames=net_f)
+                            logger.info(
+                                "[H3 BidirBridge] Trimmed dual %df anchors -> pure middle transition %df",
+                                anc_f,
+                                net_f,
+                            )
+                        else:
+                            if isinstance(st.get("finite_plan"), dict):
+                                st["finite_plan"] = dict(st["finite_plan"], target_output_frames=target_frames)
+                            logger.info(
+                                "[H3 BidirBridge] Decoded %s (%df, zero VAE round-trip on A/B)",
+                                output_mode,
+                                target_frames,
+                            )
+                    return res
 
                 res = orig_arch(*args, **kwargs)
                 out_args = _get_node_output_args(res)

@@ -3,7 +3,25 @@ import { api } from "/scripts/api.js";
 
 const STYLE_ID = "tela-h3-rollback-picker-style";
 const TARGET_NODE = "MiniMaxH3Rollback17F";
+const UNIFIED_NODE = "MiniMaxH3LatentContinueBridge";
+const CLIP_B_NONE = "(none - only for A->B bridge)";
+const MODE_OFF = "off (正常生成新镜头)";
+const MODE_CONTINUE = "continue_17f (直接续接 / 17帧回退)";
+const MODE_BRIDGE = "bidirectional_bridge (前后纯潜空间拼接 A→B)";
 const H3_FPS = 24;
+
+function parseAnchorInfo(val) {
+  const s = String(val || "");
+  if (s.startsWith("39f")) return { frames: 39, tokens: 12 };
+  if (s.startsWith("5f")) return { frames: 5, tokens: 2 };
+  return { frames: 22, tokens: 7 };
+}
+
+function parseBridgeDurationFrames(val) {
+  const s = String(val || "");
+  const m = s.match(/^(\d+)f\b/);
+  return m ? parseInt(m[1], 10) : null;
+}
 
 function ensureStyles() {
   if (document.getElementById(STYLE_ID)) return;
@@ -156,6 +174,88 @@ function ensureStyles() {
     .h3rb-pill-on { background: #123b5e; color: #7dd3fc; border: 1px solid #2874b5; }
     .h3rb-pill-off { background: #262b36; color: #9ca7ba; border: 1px solid #3c4456; }
     .h3rb-pill-err { background: #4a1a1f; color: #fca5a5; border: 1px solid #9b2c37; }
+    .h3rb-pill-bridge { background: #2a1f52; color: #c4b5fd; border: 1px solid #6d4cd1; }
+
+    /* Unified Continue + Bridge Mode Tabs & Dual Preview */
+    .h3rb-mode-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .h3rb-tab {
+      border: 1px solid #2f3b52;
+      background: #171e2c;
+      color: #a4b3cd;
+      border-radius: 5px;
+      padding: 4px 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .h3rb-tab:hover { background: #212c40; color: #e2ebfa; }
+    .h3rb-tab.active-off { background: #1e293b; border-color: #64748b; color: #f1f5f9; }
+    .h3rb-tab.active-cont { background: #133e63; border-color: #38bdf8; color: #e0f2fe; }
+    .h3rb-tab.active-bridge { background: #2f1f60; border-color: #8b5cf6; color: #ede9fe; }
+    .h3rb-dual-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .h3rb-slot-card {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      background: #10141d;
+      border: 1px solid #263147;
+      border-radius: 6px;
+      padding: 5px;
+      min-width: 0;
+    }
+    .h3rb-slot-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #d8e5fb;
+    }
+    .h3rb-slot-video {
+      position: relative;
+      width: 100%;
+      height: 110px;
+      background: #090c12;
+      border: 1px solid #202939;
+      border-radius: 5px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .h3rb-slot-video video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #090c12;
+    }
+    .h3rb-formula {
+      padding: 5px 7px;
+      border-radius: 5px;
+      background: #0f1a28;
+      border: 1px solid #25405f;
+      color: #bae6fd;
+      font-size: 10.5px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .h3rb-formula.ok { background: #0d241c; border-color: #216148; color: #a7f3d0; }
+    .h3rb-formula.warn { background: #361419; border-color: #852b36; color: #fecaca; }
+    .h3rb-formula.off { background: #121722; border-color: #263044; color: #94a3b8; }
 
     /* Modal Gallery */
     .h3rb-backdrop {
@@ -362,6 +462,9 @@ function resolveDisplayedClip(catalog, historyVal, overrideVal) {
     const chosen = latestFull || clips[0] || null;
     return { clip: chosen, modeNote: "自动最新" };
   }
+  if (historyVal === CLIP_B_NONE) {
+    return { clip: null, modeNote: "未选择镜头 B" };
+  }
   if (historyVal === catalog.wired_option) {
     return { clip: null, modeNote: "使用连线输入" };
   }
@@ -369,7 +472,7 @@ function resolveDisplayedClip(catalog, historyVal, overrideVal) {
   return { clip: exact, modeNote: exact ? "历史选中" : "未找到对应归档" };
 }
 
-function openGalleryModal({ catalog, currentLabel, onSelect, onRefresh }) {
+function openGalleryModal({ catalog, currentLabel, onSelect, onRefresh, modalTitle }) {
   ensureStyles();
   const backdrop = document.createElement("div");
   backdrop.className = "h3rb-backdrop";
@@ -388,7 +491,7 @@ function openGalleryModal({ catalog, currentLabel, onSelect, onRefresh }) {
 
   const title = document.createElement("div");
   title.className = "h3rb-modal-title";
-  title.textContent = "🎬 历史归档视频库（17 帧无损回退 / 续接）";
+  title.textContent = modalTitle || "🎬 历史归档视频库（17 帧无损回退 / 续接 / 前后拼接）";
 
   const search = document.createElement("input");
   search.className = "h3rb-search";
@@ -590,7 +693,10 @@ const activeInstances = new Set();
 function autoRepairH3Loaders(graph) {
   const nodes = graph?._nodes || [];
   const isBridgeGraph = nodes.some(
-    (n) => n?.comfyClass === "TelaH3RemoteModelLoader" || n?.comfyClass === TARGET_NODE
+    (n) =>
+      n?.comfyClass === "TelaH3RemoteModelLoader" ||
+      n?.comfyClass === TARGET_NODE ||
+      n?.comfyClass === UNIFIED_NODE
   );
   if (!isBridgeGraph) return;
 
@@ -665,6 +771,10 @@ app.registerExtension({
     autoRepairH3Loaders(app.graph);
   },
   nodeCreated(node) {
+    if (node.comfyClass === UNIFIED_NODE) {
+      attachUnifiedContinueBridgeUI(node);
+      return;
+    }
     if (node.comfyClass !== TARGET_NODE) return;
     ensureStyles();
 
@@ -985,3 +1095,596 @@ app.registerExtension({
     refreshNow();
   },
 });
+
+function attachUnifiedContinueBridgeUI(node) {
+  ensureStyles();
+  const getWidget = (name) => (node.widgets || []).find((w) => w.name === name);
+
+  const container = document.createElement("div");
+  container.className = "h3rb-box";
+  container.addEventListener("mousedown", (e) => e.stopPropagation());
+  container.addEventListener("wheel", (e) => e.stopPropagation());
+
+  // 1. Quick Mode Switch Tabs (synced bidirectionally with `mode` widget)
+  const tabsBar = document.createElement("div");
+  tabsBar.className = "h3rb-mode-tabs";
+  const tabDefs = [
+    [MODE_OFF, "🟢 新镜头 OFF", "active-off"],
+    [MODE_CONTINUE, "➡ 直接续接/回退", "active-cont"],
+    [MODE_BRIDGE, "🌉 前后拼接 A→B", "active-bridge"],
+  ];
+  const tabBtns = {};
+  for (const [mVal, mLabel] of tabDefs) {
+    const btn = document.createElement("button");
+    btn.className = "h3rb-tab";
+    btn.textContent = mLabel;
+    btn.addEventListener("click", () => {
+      const mw = getWidget("mode");
+      if (mw) {
+        mw.value = mVal;
+        if (typeof mw.callback === "function") mw.callback(mVal);
+      }
+      updateAll(false);
+      app.graph.setDirtyCanvas(true, true);
+    });
+    tabBtns[mVal] = btn;
+    tabsBar.appendChild(btn);
+  }
+
+  // 2. Context Toolbar (adapts to mode)
+  const toolbar = document.createElement("div");
+  toolbar.className = "h3rb-toolbar";
+
+  const pickABtn = document.createElement("button");
+  pickABtn.className = "h3rb-btn h3rb-btn-primary";
+  pickABtn.textContent = "🎬 选镜头 A";
+
+  const pickBBtn = document.createElement("button");
+  pickBBtn.className = "h3rb-btn h3rb-btn-primary";
+  pickBBtn.textContent = "🎬 选镜头 B";
+
+  const swapBtn = document.createElement("button");
+  swapBtn.className = "h3rb-btn";
+  swapBtn.title = "互换镜头 A 与镜头 B（含各自回退/跳过步数）";
+  swapBtn.textContent = "⇄";
+
+  const cutFrameBtn = document.createElement("button");
+  cutFrameBtn.className = "h3rb-btn";
+  cutFrameBtn.title = "定位到当前回退步数对应的裁剪末帧（续接起点）";
+  cutFrameBtn.textContent = "⏮ 末帧";
+
+  const exportBtn = document.createElement("button");
+  exportBtn.className = "h3rb-btn h3rb-btn-export";
+  exportBtn.title = "无需重跑采样，直接按镜头 A 的回退步数导出裁剪后的 MP4";
+  exportBtn.textContent = "✂ 导出裁剪";
+
+  const reloadBtn = document.createElement("button");
+  reloadBtn.className = "h3rb-btn";
+  reloadBtn.title = "刷新归档视频库";
+  reloadBtn.textContent = "🔄";
+
+  toolbar.append(pickABtn, pickBBtn, swapBtn, cutFrameBtn, exportBtn, reloadBtn);
+
+  // 3A. Single preview panel (for continue_17f)
+  const singleWrap = document.createElement("div");
+  singleWrap.className = "h3rb-video-wrap";
+  const singleVideo = document.createElement("video");
+  singleVideo.controls = true;
+  singleVideo.muted = true;
+  singleVideo.playsInline = true;
+  singleVideo.preload = "metadata";
+  singleVideo.style.display = "none";
+  const singleEmpty = document.createElement("div");
+  singleEmpty.className = "h3rb-empty";
+  singleWrap.append(singleVideo, singleEmpty);
+
+  // 3B. Dual A/B preview panel (for bidirectional_bridge)
+  const dualGrid = document.createElement("div");
+  dualGrid.className = "h3rb-dual-grid";
+
+  function makeSlotCard(tagText, role) {
+    const card = document.createElement("div");
+    card.className = "h3rb-slot-card";
+    const head = document.createElement("div");
+    head.className = "h3rb-slot-head";
+    const tag = document.createElement("span");
+    tag.textContent = tagText;
+    const pill = document.createElement("span");
+    pill.className = "h3rb-pill h3rb-pill-off";
+    head.append(tag, pill);
+
+    const vwrap = document.createElement("div");
+    vwrap.className = "h3rb-slot-video";
+    const vid = document.createElement("video");
+    vid.controls = true;
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = "metadata";
+    vid.style.display = "none";
+    const emp = document.createElement("div");
+    emp.className = "h3rb-empty";
+    emp.style.padding = "8px";
+    emp.style.fontSize = "10px";
+    emp.textContent = role === "A" ? "未选前段镜头 A" : "点上方「选后段 B」";
+    vwrap.append(vid, emp);
+
+    const fname = document.createElement("div");
+    fname.className = "h3rb-title";
+    fname.style.fontSize = "10.5px";
+    const sub = document.createElement("div");
+    sub.className = "h3rb-sub";
+    sub.style.fontSize = "10px";
+
+    card.append(head, vwrap, fname, sub);
+    return { card, pill, vid, emp, fname, sub, url: "" };
+  }
+
+  const slotA = makeSlotCard("🅰 前段 A (尾锚)", "A");
+  const slotB = makeSlotCard("🅱 后段 B (头锚)", "B");
+  dualGrid.append(slotA.card, slotB.card);
+
+  // 4. Formula / Status Readout
+  const formulaEl = document.createElement("div");
+  formulaEl.className = "h3rb-formula off";
+
+  // 5. Export status note
+  const exportNote = document.createElement("div");
+  exportNote.className = "h3rb-export-note";
+  const exportText = document.createElement("span");
+  exportText.style.overflow = "hidden";
+  exportText.style.textOverflow = "ellipsis";
+  exportText.style.whiteSpace = "nowrap";
+  const exportLink = document.createElement("a");
+  exportLink.className = "h3rb-export-link";
+  exportLink.textContent = "⬇ 下载";
+  exportNote.append(exportText, exportLink);
+
+  container.append(tabsBar, toolbar, singleWrap, dualGrid, formulaEl, exportNote);
+
+  const domWidget = node.addDOMWidget("h3_continue_bridge_ui", "div", container, {
+    serialize: false,
+    hideOnZoom: false,
+  });
+  domWidget.computeSize = (w) => {
+    const modeVal = getWidget("mode")?.value || MODE_OFF;
+    const width = Math.max(460, w || 520);
+    if (modeVal === MODE_OFF) return [width, 114];
+    if (modeVal === MODE_BRIDGE) return [width, 320];
+    return [width, 286];
+  };
+
+  let curClipA = null;
+  let curClipB = null;
+  let singleUrl = "";
+
+  function seekVideoToFrame(vidEl, frameIdx) {
+    if (!vidEl.src || frameIdx < 0) return;
+    const targetSec = Math.max(0, frameIdx / H3_FPS);
+    const doSeek = () => {
+      try {
+        vidEl.pause();
+        vidEl.currentTime = Math.min(targetSec, Math.max(0, (vidEl.duration || targetSec) - 0.02));
+      } catch (_) {}
+    };
+    if (vidEl.readyState >= 1) doSeek();
+    else vidEl.addEventListener("loadedmetadata", doSeek, { once: true });
+  }
+
+  function bindSlotVideo(slot, clip, modeNote, role, trimSteps, anchorFrames, seekFlag) {
+    if (!clip) {
+      slot.url = "";
+      slot.vid.removeAttribute("src");
+      slot.vid.style.display = "none";
+      slot.emp.style.display = "block";
+      slot.emp.textContent = role === "B" ? "请点击上方「🎬 选后段 B」" : `暂无预览 (${modeNote})`;
+      slot.pill.className = "h3rb-pill h3rb-pill-off";
+      slot.pill.textContent = "未就绪";
+      slot.fname.textContent = modeNote;
+      slot.sub.textContent = role === "B" ? "需与镜头 A 同分辨率" : "需 MiniMaxH3Archive17F 归档";
+      return;
+    }
+    slot.emp.style.display = "none";
+    slot.vid.style.display = "block";
+    const nextUrl = `${clip.media_url}&v=${Math.round(clip.mtime)}`;
+    if (slot.url !== nextUrl) {
+      slot.url = nextUrl;
+      slot.vid.src = nextUrl;
+    }
+    slot.fname.textContent = clip.filename;
+    slot.fname.title = `${clip.rel_path} (${clip.width}×${clip.height})`;
+    slot.pill.className = "h3rb-pill " + (clip.kind === "full" ? "h3rb-pill-full" : "h3rb-pill-cut");
+    slot.pill.textContent = `${clip.width}×${clip.height}`;
+
+    if (role === "A") {
+      const keepA = clip.frames - trimSteps * 17;
+      slot.sub.textContent =
+        trimSteps === 0
+          ? `${clip.frames}f · 锁尾 ${anchorFrames}f`
+          : `${clip.frames}f 退${trimSteps}步→${keepA}f · 锁尾 ${anchorFrames}f`;
+      if (seekFlag && keepA >= 1) seekVideoToFrame(slot.vid, keepA - 1);
+    } else {
+      const skipB = trimSteps * 17;
+      const remB = clip.frames - skipB;
+      slot.sub.textContent =
+        trimSteps === 0
+          ? `${clip.frames}f · 锁头 ${anchorFrames}f`
+          : `跳${trimSteps}步(${skipB}f)→余${remB}f · 锁头 ${anchorFrames}f`;
+      if (seekFlag && remB >= 1) seekVideoToFrame(slot.vid, skipB);
+    }
+  }
+
+  function updateAll(seekFlag = false) {
+    const modeVal = getWidget("mode")?.value || MODE_OFF;
+    const clipAVal = getWidget("clip_a")?.value ?? cachedCatalog.latest_option;
+    const clipBVal = getWidget("clip_b")?.value ?? CLIP_B_NONE;
+    const ovAVal = getWidget("path_a_override")?.value ?? "";
+    const ovBVal = getWidget("path_b_override")?.value ?? "";
+    const trimA = Math.max(0, parseInt(getWidget("trim_a_steps_17f")?.value ?? 0, 10) || 0);
+    const trimB = Math.max(0, parseInt(getWidget("trim_b_steps_17f")?.value ?? 0, 10) || 0);
+    const anchor = parseAnchorInfo(getWidget("anchor_length")?.value);
+    const bridgeDurFrames = parseBridgeDurationFrames(getWidget("bridge_duration")?.value);
+    const bridgeOut = String(getWidget("bridge_output")?.value || "");
+
+    for (const [mVal, _, clsName] of tabDefs) {
+      const b = tabBtns[mVal];
+      b.className = "h3rb-tab" + (modeVal === mVal ? ` ${clsName}` : "");
+    }
+
+    const resA = resolveDisplayedClip(cachedCatalog, clipAVal, ovAVal);
+    const resB = resolveDisplayedClip(cachedCatalog, clipBVal, ovBVal);
+    curClipA = resA.clip;
+    curClipB = resB.clip;
+
+    if (typeof node.computeSize === "function" && Array.isArray(node.size)) {
+      const minSz = node.computeSize();
+      const targetH = Math.max(540, (minSz?.[1] || 660) + 22);
+      if (node.size[1] < targetH) {
+        node.setSize([Math.max(520, node.size[0] || 520), targetH]);
+      }
+    }
+
+    const totalClips = (cachedCatalog.clips || []).length;
+
+    if (modeVal === MODE_OFF) {
+      toolbar.style.display = "none";
+      singleWrap.style.display = "none";
+      dualGrid.style.display = "none";
+      exportNote.style.display = "none";
+      formulaEl.className = "h3rb-formula off";
+      formulaEl.textContent =
+        `🟢 正常生成新镜头（透传不干预） · 已发现 ${totalClips} 条潜空间归档镜头。` +
+        `点上方「➡ 直接续接/回退」或「🌉 前后拼接 A→B」即可一键切换，无需重连任何线。`;
+      return;
+    }
+
+    toolbar.style.display = "flex";
+
+    if (modeVal === MODE_CONTINUE) {
+      pickABtn.style.display = "inline-block";
+      pickABtn.textContent = "🎬 选镜头 A";
+      pickBBtn.style.display = "none";
+      swapBtn.style.display = "none";
+      cutFrameBtn.style.display = "inline-block";
+      exportBtn.style.display = "inline-block";
+      singleWrap.style.display = "flex";
+      dualGrid.style.display = "none";
+
+      if (!curClipA) {
+        singleUrl = "";
+        singleVideo.removeAttribute("src");
+        singleVideo.style.display = "none";
+        singleEmpty.style.display = "block";
+        singleEmpty.textContent =
+          resA.modeNote === "使用连线输入"
+            ? "当前使用外部 video_a / latent_a 连线输入（可点上方按钮改选归档视频）"
+            : `暂无可预览镜头 A（${resA.modeNote}）`;
+        formulaEl.className = "h3rb-formula warn";
+        formulaEl.textContent = "请先在 OFF 模式生成并归档一段视频，或点「🎬 选镜头 A」指定历史视频。";
+        return;
+      }
+
+      singleEmpty.style.display = "none";
+      singleVideo.style.display = "block";
+      const nextUrl = `${curClipA.media_url}&v=${Math.round(curClipA.mtime)}`;
+      if (singleUrl !== nextUrl) {
+        singleUrl = nextUrl;
+        singleVideo.src = nextUrl;
+      }
+      const keepA = curClipA.frames - trimA * 17;
+      if (keepA < anchor.frames) {
+        formulaEl.className = "h3rb-formula warn";
+        formulaEl.textContent =
+          `⚠ ${curClipA.filename} (${curClipA.frames}f) 退 ${trimA} 步后仅剩 ${keepA}f (< ${anchor.frames}f 锚点下限)，请减小 trim_a_steps_17f。`;
+      } else {
+        formulaEl.className = "h3rb-formula ok";
+        const keepSec = (keepA / H3_FPS).toFixed(2);
+        formulaEl.textContent =
+          trimA === 0
+            ? `➡ 直接无损续接：${curClipA.filename} (${curClipA.frames}f, ${curClipA.width}×${curClipA.height}) · 锁定尾部 ${anchor.frames}f (${anchor.tokens} tok) 原生潜变量`
+            : `✂ 17帧回退续接：${curClipA.filename} ${curClipA.frames}f → 退 ${trimA} 步 (-${trimA * 17}f) → 留 ${keepA}f (${keepSec}s) · 尾部 ${anchor.frames}f 锚点无损续接`;
+        if (seekFlag) seekVideoToFrame(singleVideo, keepA - 1);
+      }
+      return;
+    }
+
+    // MODE_BRIDGE
+    pickABtn.style.display = "inline-block";
+    pickABtn.textContent = "🎬 选前段 A";
+    pickBBtn.style.display = "inline-block";
+    pickBBtn.textContent = "🎬 选后段 B";
+    swapBtn.style.display = "inline-block";
+    cutFrameBtn.style.display = "none";
+    exportBtn.style.display = "none";
+    exportNote.style.display = "none";
+    singleWrap.style.display = "none";
+    dualGrid.style.display = "grid";
+
+    bindSlotVideo(slotA, curClipA, resA.modeNote, "A", trimA, anchor.frames, seekFlag);
+    bindSlotVideo(slotB, curClipB, resB.modeNote, "B", trimB, anchor.frames, seekFlag);
+
+    if (!curClipA || !curClipB) {
+      formulaEl.className = "h3rb-formula warn";
+      formulaEl.textContent = !curClipA
+        ? "⚠ 请点击「🎬 选前段 A」选择带潜空间归档的前段镜头。"
+        : "⚠ 请点击「🎬 选后段 B」选择与镜头 A 同分辨率的后段镜头。";
+      return;
+    }
+
+    if (curClipA.width !== curClipB.width || curClipA.height !== curClipB.height) {
+      formulaEl.className = "h3rb-formula warn";
+      formulaEl.textContent = `⚠ 分辨率不一致：镜头 A (${curClipA.width}×${curClipA.height}) ≠ 镜头 B (${curClipB.width}×${curClipB.height})，纯潜空间拼接要求同分辨率。`;
+      return;
+    }
+
+    const keepA = curClipA.frames - trimA * 17;
+    const remB = curClipB.frames - trimB * 17;
+    if (keepA < anchor.frames) {
+      formulaEl.className = "h3rb-formula warn";
+      formulaEl.textContent = `⚠ 镜头 A 回退后仅剩 ${keepA}f (< ${anchor.frames}f 锚点)，请减小 trim_a_steps_17f。`;
+      return;
+    }
+    if (remB < anchor.frames) {
+      formulaEl.className = "h3rb-formula warn";
+      formulaEl.textContent = `⚠ 镜头 B 跳过后仅剩 ${remB}f (< ${anchor.frames}f 锚点)，请减小 trim_b_steps_17f。`;
+      return;
+    }
+
+    const minBridgeF = anchor.frames === 39 ? 90 : anchor.frames === 22 ? 56 : 22;
+    if (bridgeDurFrames !== null && bridgeDurFrames < minBridgeF) {
+      formulaEl.className = "h3rb-formula warn";
+      formulaEl.textContent = `⚠ 双端 ${anchor.frames}f 锚点至少需要 ${minBridgeF}f 桥接时长（当前选了 ${bridgeDurFrames}f），请调大 bridge_duration 或改用 22f 锚点。`;
+      return;
+    }
+
+    const aPrefix = Math.max(0, keepA - anchor.frames);
+    const bSuffix = Math.max(0, remB - anchor.frames);
+    const durLabel = bridgeDurFrames !== null ? `${bridgeDurFrames}f` : "导演台时长";
+    const midNote =
+      bridgeDurFrames !== null
+        ? `(${anchor.frames}锁A + ${bridgeDurFrames - 2 * anchor.frames}生成 + ${anchor.frames}锁B)`
+        : `(两端各锁 ${anchor.frames}f)`;
+    formulaEl.className = "h3rb-formula ok";
+    if (bridgeOut.startsWith("full_spliced") && bridgeDurFrames !== null) {
+      const fullF = aPrefix + bridgeDurFrames + bSuffix;
+      formulaEl.textContent =
+        `🌉 纯潜空间一步出全片：A前 ${aPrefix}f + 桥接 ${durLabel} ${midNote} + B后 ${bSuffix}f = ${fullF}f (${(fullF / H3_FPS).toFixed(1)}s) · A/B 零VAE二次编码`;
+    } else if (bridgeOut.startsWith("full_spliced")) {
+      formulaEl.textContent =
+        `🌉 纯潜空间一步出全片：A前 ${aPrefix}f + 桥接(${durLabel} ${midNote}) + B后 ${bSuffix}f · A/B 零VAE二次编码`;
+    } else if (bridgeOut.startsWith("bridge_trimmed")) {
+      formulaEl.textContent = `🌉 仅输出纯中间过渡段（自动裁掉前后各 ${anchor.frames}f 锚点） · 同分辨率 ${curClipA.width}×${curClipA.height}`;
+    } else {
+      formulaEl.textContent = `🌉 仅输出过渡段 ${durLabel} ${midNote} · 同分辨率 ${curClipA.width}×${curClipA.height}`;
+    }
+  }
+
+  function syncCatalog(cat) {
+    const clipAW = getWidget("clip_a");
+    if (clipAW && clipAW.options) {
+      clipAW.options.values = [
+        cat.latest_option,
+        cat.wired_option,
+        ...(cat.clips || []).map((c) => c.label),
+      ];
+    }
+    const clipBW = getWidget("clip_b");
+    if (clipBW && clipBW.options) {
+      clipBW.options.values = [
+        CLIP_B_NONE,
+        cat.latest_option,
+        cat.wired_option,
+        ...(cat.clips || []).map((c) => c.label),
+      ];
+    }
+    updateAll(false);
+  }
+
+  async function refreshNow() {
+    reloadBtn.disabled = true;
+    try {
+      const cat = await fetchClipsCatalog();
+      syncCatalog(cat);
+      return cat;
+    } catch (err) {
+      formulaEl.className = "h3rb-formula warn";
+      formulaEl.textContent = `加载历史视频库失败: ${err.message}`;
+      return cachedCatalog;
+    } finally {
+      reloadBtn.disabled = false;
+    }
+  }
+
+  for (const [wName, seekFlag] of [
+    ["mode", false],
+    ["clip_a", true],
+    ["trim_a_steps_17f", true],
+    ["clip_b", true],
+    ["trim_b_steps_17f", true],
+    ["anchor_length", false],
+    ["bridge_output", false],
+    ["bridge_duration", false],
+    ["path_a_override", false],
+    ["path_b_override", false],
+  ]) {
+    const w = getWidget(wName);
+    if (!w) continue;
+    const origCb = w.callback;
+    w.callback = function (...args) {
+      const r = origCb ? origCb.apply(this, args) : undefined;
+      updateAll(seekFlag);
+      return r;
+    };
+  }
+
+  pickABtn.addEventListener("click", async () => {
+    const cat = await refreshNow();
+    const w = getWidget("clip_a");
+    const ov = getWidget("path_a_override");
+    openGalleryModal({
+      catalog: cat,
+      currentLabel: w?.value,
+      modalTitle: "🎬 选择前段镜头 A（历史潜空间归档）",
+      onRefresh: refreshNow,
+      onSelect: (chosenLabel, freshCat) => {
+        syncCatalog(freshCat);
+        if (w) w.value = chosenLabel;
+        if (ov) ov.value = "";
+        updateAll(true);
+        app.graph.setDirtyCanvas(true, true);
+      },
+    });
+  });
+
+  pickBBtn.addEventListener("click", async () => {
+    const cat = await refreshNow();
+    const w = getWidget("clip_b");
+    const ov = getWidget("path_b_override");
+    openGalleryModal({
+      catalog: cat,
+      currentLabel: w?.value,
+      modalTitle: "🎬 选择后段镜头 B（前后纯潜空间拼接）",
+      onRefresh: refreshNow,
+      onSelect: (chosenLabel, freshCat) => {
+        syncCatalog(freshCat);
+        if (w) w.value = chosenLabel;
+        if (ov) ov.value = "";
+        updateAll(true);
+        app.graph.setDirtyCanvas(true, true);
+      },
+    });
+  });
+
+  swapBtn.addEventListener("click", () => {
+    const wA = getWidget("clip_a");
+    const wB = getWidget("clip_b");
+    const tA = getWidget("trim_a_steps_17f");
+    const tB = getWidget("trim_b_steps_17f");
+    const oA = getWidget("path_a_override");
+    const oB = getWidget("path_b_override");
+    if (wA && wB && wB.value !== CLIP_B_NONE) {
+      const tmp = wA.value;
+      wA.value = wB.value;
+      wB.value = tmp;
+    }
+    if (tA && tB) {
+      const tmp = tA.value;
+      tA.value = tB.value;
+      tB.value = tmp;
+    }
+    if (oA && oB) {
+      const tmp = oA.value;
+      oA.value = oB.value;
+      oB.value = tmp;
+    }
+    updateAll(true);
+    app.graph.setDirtyCanvas(true, true);
+  });
+
+  cutFrameBtn.addEventListener("click", () => {
+    if (!curClipA) return;
+    const trimA = Math.max(0, parseInt(getWidget("trim_a_steps_17f")?.value ?? 0, 10) || 0);
+    const keep = curClipA.frames - trimA * 17;
+    if (keep >= 1) seekVideoToFrame(singleVideo, keep - 1);
+  });
+
+  reloadBtn.addEventListener("click", refreshNow);
+
+  exportBtn.addEventListener("click", async () => {
+    if (!curClipA) {
+      exportNote.className = "h3rb-export-note err";
+      exportNote.style.display = "flex";
+      exportText.textContent = "请先选择一段带潜空间存档的镜头 A";
+      exportLink.style.display = "none";
+      return;
+    }
+    const steps = Math.max(0, parseInt(getWidget("trim_a_steps_17f")?.value ?? 0, 10) || 0);
+    const anchor = parseAnchorInfo(getWidget("anchor_length")?.value);
+    const keep = curClipA.frames - steps * 17;
+    if (steps < 1) {
+      exportNote.className = "h3rb-export-note err";
+      exportNote.style.display = "flex";
+      exportText.textContent = "trim_a_steps_17f=0 无需裁剪，请设为 ≥ 1 后再导出";
+      exportLink.style.display = "none";
+      return;
+    }
+    if (keep < anchor.frames) {
+      exportNote.className = "h3rb-export-note err";
+      exportNote.style.display = "flex";
+      exportText.textContent = `退 ${steps} 步后仅剩 ${keep}f (<${anchor.frames}f)，请减小步数`;
+      exportLink.style.display = "none";
+      return;
+    }
+    exportBtn.disabled = true;
+    exportBtn.textContent = "⏳ 导出中...";
+    try {
+      const resp = await api.fetchApi("/h3-rollback/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          root: curClipA.root,
+          subpath: curClipA.subpath,
+          steps,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      exportNote.className = "h3rb-export-note";
+      exportNote.style.display = "flex";
+      exportText.textContent = `✅ 已导出 ${data.rel_path} (${data.keep_frames}f)`;
+      exportText.title = data.rel_path;
+      exportLink.href = data.download_url;
+      exportLink.download = data.filename;
+      exportLink.style.display = "inline";
+      await refreshNow();
+    } catch (err) {
+      exportNote.className = "h3rb-export-note err";
+      exportNote.style.display = "flex";
+      exportText.textContent = `导出失败: ${err.message}`;
+      exportLink.style.display = "none";
+    } finally {
+      exportBtn.disabled = false;
+      exportBtn.textContent = "✂ 导出裁剪";
+    }
+  });
+
+  const instance = { syncCatalog };
+  activeInstances.add(instance);
+  const origRemoved = node.onRemoved;
+  node.onRemoved = function (...args) {
+    activeInstances.delete(instance);
+    return origRemoved ? origRemoved.apply(this, args) : undefined;
+  };
+
+  const origConfigure = node.onConfigure;
+  node.onConfigure = function (...args) {
+    const r = origConfigure ? origConfigure.apply(this, args) : undefined;
+    updateAll(false);
+    return r;
+  };
+
+  if (!node.size || node.size[0] < 500 || node.size[1] < 600) {
+    node.setSize([Math.max(540, node.size?.[0] || 540), Math.max(660, node.size?.[1] || 660)]);
+  }
+
+  refreshNow();
+}

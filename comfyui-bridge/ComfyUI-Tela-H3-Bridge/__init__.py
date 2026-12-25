@@ -7,6 +7,7 @@ and standard ComfyUI MiniMax H3 workflows.
 from .bidirectional_bridge import (
     MiniMaxH3BidirectionalBridgePrepare,
     MiniMaxH3BidirectionalBridgeSplice,
+    MiniMaxH3LatentContinueBridge,
 )
 from .canvas_bridge import MiniMaxH3CanvasBridge, MiniMaxH3TailLatentCache
 from .rollback_17f import (
@@ -28,6 +29,7 @@ NODE_CLASS_MAPPINGS = {
     "MiniMaxH3Archive17F": MiniMaxH3Archive17F,
     "MiniMaxH3Rollback17F": MiniMaxH3Rollback17F,
     "MiniMaxH3RollbackContinuePlan": MiniMaxH3RollbackContinuePlan,
+    "MiniMaxH3LatentContinueBridge": MiniMaxH3LatentContinueBridge,
     "MiniMaxH3BidirectionalBridgePrepare": MiniMaxH3BidirectionalBridgePrepare,
     "MiniMaxH3BidirectionalBridgeSplice": MiniMaxH3BidirectionalBridgeSplice,
     "MiniMaxH3CanvasBridge": MiniMaxH3CanvasBridge,
@@ -42,6 +44,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MiniMaxH3Archive17F": "MiniMax H3 Full-Latent Archive (17f Rollback)",
     "MiniMaxH3Rollback17F": "MiniMax H3 17-Frame Latent Rollback",
     "MiniMaxH3RollbackContinuePlan": "MiniMax H3 Inject Rollback Latent -> Director Plan",
+    "MiniMaxH3LatentContinueBridge": "MiniMax H3 续接与前后拼接 (17帧回退 / 双向纯潜空间)",
     "MiniMaxH3BidirectionalBridgePrepare": "MiniMax H3 Bidirectional Pure-Latent Bridge (Prepare)",
     "MiniMaxH3BidirectionalBridgeSplice": "MiniMax H3 Bidirectional Pure-Latent Bridge (Splice)",
     "MiniMaxH3CanvasBridge": "MiniMax H3 Canvas Bridge (2-Pass)",
