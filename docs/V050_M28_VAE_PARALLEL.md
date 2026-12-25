@@ -38,11 +38,12 @@ M2.8 addresses both in two layers:
   - Request safetensors: tensor `"latent"` (`[1, 24, T, H_lat, W_lat]` or `[24, T, H_lat, W_lat]`; `F32`, `BF16`, or `F16`) + optional `__metadata__["return_dtype"]` (`"u8"` default, ~174 MiB for 73f 672p, or `"f32"`).
   - Response safetensors: tensor `"frames"` (`[F, H, W, 3]`, `U8` or `F32` in `[0, 1]`) + `__metadata__` (`elapsed_ms`, `vae_label`, `parallel`, `frames`, `height`, `width`, `dtype`).
   - Malformed requests (truncated payload, invalid JSON, missing `"latent"`, `C != 24`, `B != 1`, unsupported `return_dtype`) return HTTP 400 (`engine::ValidationError`).
-- **Lazy Text-Codec Checks (`codecs.cpp`)**: Moved `check_file(paths.text_encoder)` and `find_tokenizer()` out of eager `Codecs::Codecs` / `Codecs::Impl` construction into `open_text()`, and guarded `host_fits_codecs` (`noexcept`) so ComfyUI deployments running `/v1/h3/vae_decode` without Tela's text encoder or `qwen2-tokenizer` work seamlessly, while `tela render` still reports the exact original errors when text encoding is invoked.
-- **ComfyUI Node (`TelaH3RemoteVAEProxy`)**:
-  - `RETURN_TYPES = ("VAE",)`; wraps ComfyUI's native `VAE` (accepts optional `device_plan` from `TelaH3RemoteModelLoader` to inherit server URL or auto-bypass when `mode == "native"`).
-  - Routes 5D 24-channel video latents (`T >= 2`, empty `vae_options`, non-nested, supporting `B >= 1`) to `POST /v1/h3/vae_decode` and returns `[B, F, H, W, 3]` `float32` on `native_vae.output_device` matching `comfy/sd.py:VAE.decode`.
-  - Delegates `.encode()`, `T == 1` stills, 4D image latents, `NestedTensor`, custom `vae_options`, and all attributes transparently to `native_vae`, with automatic fallback on remote errors when `fallback_to_native=True`.
+- **Lazy Text-Codec Checks & Float VAE Fallback (`codecs.cpp`, `options.cpp`)**: Moved `check_file(paths.text_encoder)` and `find_tokenizer()` out of eager `Codecs::Codecs` / `Codecs::Impl` construction into `open_text()`, guarded `host_fits_codecs` (`noexcept`), and added automatic `k_vae_fp16_file` (`minimax_h3_video_vae_fp16.safetensors` -> `DecodePrecision::fp16`) fallback when neither `--video-vae-decode` nor `--quant vae-video-dec` is explicitly specified and `minimax_h3_video_vae_int8_convrot.safetensors` is absent. `BF16`/`F16` tensor reads in `vae_decode_safetensors` use aligned 2-byte `std::memcpy` (UBSan-safe even on odd-length safetensors headers).
+- **ComfyUI Node (`TelaH3RemoteVAEProxy`) & Managed Server Discovery**:
+  - `_ensure_managed_tela_serve()` resolves `--video-vae-decode` via `TELA_VIDEO_VAE_DECODE` -> `folder_paths.get_full_path("vae", ...)` / nested `vae/` scan (`int8_convrot` preferred, `fp16` fallback) -> upstream `VAELoader` connected to `TelaH3RemoteVAEProxy` (wired into `_make_cfg` and `IS_CHANGED`).
+  - `RETURN_TYPES = ("VAE",)`; wraps ComfyUI's native `VAE`, supports `device_plan` server inheritance, `mode == "native"` bypass, and `bypass_in_split_mode=True` (default) bypass on isolated Split Mode so Aux GPU native VAE and Main GPU hot DiT stay undisturbed.
+  - Registers a dormant client (`is_resident=False, auto_free_vram=False, update_policy=False`) so executing `TelaH3RemoteVAEProxy` before `TelaH3RemoteModelLoader` never triggers premature `POST /free` or clobbers Loader policies; implements `.clone()` and `__setattr__` forwarding for seamless `TelaH3SplitDeviceBind` chaining.
+  - Routes 5D 24-channel video latents (`T >= 2`, empty `vae_options`, non-nested, supporting `B >= 1`) to `POST /v1/h3/vae_decode` and returns `[B, F, H, W, 3]` `float32` on `native_vae.output_device` matching `comfy/sd.py:VAE.decode`, with automatic fallback on remote errors when `fallback_to_native=True`.
 
 ---
 
@@ -85,7 +86,8 @@ Both warm (`prompt_cache=hit`) runs on identical checkpoint, seed `42`, `--vram-
   - DiT-resident (`17.5 GiB` mapped -> auto-parked rank 1 in `526.3 ms`, `spill_added=0.0 MiB`): server `7949.4 ms` (`3965.7 | 3906.9 | 7.5 ms`), total Python wall `11.80s` (includes cold VAE load + 174 MiB HTTP + float32 conversion).
   - Post-`/free`: server `7915.6 ms` (`3985.8 | 3892.0 | 6.1 ms`), total Python wall `11.09s`.
   - **DiT-resident output == Post-`/free` output (`torch.equal == True`, bit-exact)**.
-- **Bridge Unit Tests (`9/9 PASS`)**: `py_compile`, `__init__.py` export, U8 decode, F32 + batch `B=2`, non-video / `T=1` / nested / `vae_options` / `.encode()` / attribute delegation, HTTP 500 auto-fallback, `fallback_to_native=False` error propagation, `device_plan` native bypass & URL override, `IS_CHANGED` cache invalidation.
+- **Bridge Unit Tests (`12/12 PASS`)**: `py_compile`, `__init__.py` export, `_resolve_managed_video_vae_decode` priority chain (`int8`/`fp16`/subfolder/graph/env), dormant client registration & Loader policy isolation, `.clone()` & `__setattr__` forwarding, Split Mode isolated bypass + override, U8 decode, F32 + batch `B=2`, non-video / `T=1` / nested / `vae_options` / `.encode()` / attribute delegation, HTTP 500 auto-fallback, `fallback_to_native=False` error propagation, and `IS_CHANGED` cache invalidation.
+- **P1-2 / P2-2 GPU Checks (`PASS`)**: Verified C++ `minimax_h3_video_vae_fp16.safetensors` (`prec=fp16`) auto-fallback when `int8_convrot` is absent, plus strictly odd-length (1-byte misaligned) safetensors headers for both `BF16` and `F16` inputs matching aligned `F32` bit-for-bit under `emulate2`.
 - **CUDA Regressions (`17/17 PASS`)**: `p2p-bench.exe --test-fold-fp32` (4/4), `--test-sp2-comm` (6/6), `--test-int8-swiglu-branch` (7/7).
 
 ---
@@ -93,7 +95,7 @@ Both warm (`prompt_cache=hit`) runs on identical checkpoint, seed `42`, `--vram-
 ## 4. Patch & Integrity Summary
 
 - **Unified Patch**: [`tela-patch/tela_2gpu_tp_eval.patch`](../tela-patch/tela_2gpu_tp_eval.patch)
-  - **Upstream Base**: `strayly/tela @ 3fe81c8` (`git apply --check` & `git apply`: **68 files changed, +12413 / -471 lines**, 8 new files verified)
-  - **SHA-256**: `34fa9db44fabf32449c75f01672659f7f99d2677dd96e9f8280b93500a9a56e9`
+  - **Upstream Base**: `sfumato-ai/tela @ 3fe81c8` (`git apply --check` & `git apply`: **68 files changed, +12426 / -471 lines**, 8 new files verified)
+  - **SHA-256**: `09358df0513de59533438f1c7c4ce45d2a1922d317cd22b53038f16d78f17d5a`
   - **Privacy Audit**: 0 leaks across `tela.exe`, `p2p-bench.exe`, `tela.dll`, patch, Bridge, scripts, and docs.
-- **Next Validation Step**: Run [`scripts/kaggle_vae_parallel_bench.py`](../scripts/kaggle_vae_parallel_bench.py) on physical `2× Tesla T4` (Stage 0 CUDA self-tests + Stage 1 `/v1/h3/vae_decode` 1-GPU vs 2-GPU across `t=12/17/22/27` + Stage 2 end-to-end 8-step 73f 672p `TP2 :fold` & `SP2 :fold` A/B with bit-exact MP4 SHA-256 check).
+- **Next Validation Step**: Run [`scripts/kaggle_vae_parallel_bench.py`](../scripts/kaggle_vae_parallel_bench.py) on physical `2× Tesla T4` (Stage 0 Kaggle bootstrap + SM75 build + CUDA self-tests + Stage 1 `/v1/h3/vae_decode` 1-GPU vs 2-GPU across `t=12/14/17/22/27` + Stage 2 end-to-end 8-step 73f 672p `TP2 :fold` & `SP2 :fold` A/B with `.telafold` disk purge between TP2/SP2 and bit-exact warm MP4 SHA-256 check).

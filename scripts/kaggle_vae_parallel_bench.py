@@ -6,20 +6,26 @@ Kaggle Physical 2x T4 M2.8 Benchmark:
 
 Fixed controls:
   - Branch: feat/v0.5.0-vae-parallel (unified tela_2gpu_tp_eval.patch verified by SHA-256)
-  - Base checkpoint: minimax_h3_ref2va_pruned_int8_convrot.safetensors
-  - Text encoder: qwen3vl_32b_minimax_h3_int4.safetensors
-  - Video VAE: minimax_h3_video_vae_int8_convrot.safetensors (INT8 ConvRot)
-  - LoRA: minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors (0.75:fold, TELA_H3_INT8_FOLD_FP32=1)
+  - Upstream base: https://github.com/sfumato-ai/tela.git @ 3fe81c8
+  - Base checkpoint: Comfy-Org/MiniMax-H3 -> minimax_h3_ref2va_pruned_int8_convrot.safetensors
+  - Text encoder: sfumato-ai/MiniMax-H3-INT4 -> qwen3vl_32b_minimax_h3_int4.safetensors (offloaded to /kaggle/working/_te_tmp)
+  - Video VAE: Comfy-Org/MiniMax-H3 -> minimax_h3_video_vae_int8_convrot.safetensors (INT8 ConvRot)
+  - Audio VAE: Comfy-Org/MiniMax-H3 -> minimax_h3_audio_vae_fp32.safetensors
+  - LoRA: Comfy-Org/MiniMax-H3 -> minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors (0.75:fold, TELA_H3_INT8_FOLD_FP32=1)
   - 1184x672, 73 frames, 8 steps, euler, cfg=1.0, audio=generate, qkv-chunk=4096
   - Spark ON, spark-reblock-reuse=off, host_exchange 16 MiB, ram-budget=24gb
 
 Stages:
-  Stage 0: CUDA self-tests (`p2p-bench --test-fold-fp32 / --test-sp2-comm / --test-int8-swiglu-branch`)
+  Stage 0: Kaggle build bootstrap (g++-13, cmake>=3.28, ninja, ffmpeg), SM75 build, & CUDA self-tests
+           (`p2p-bench --test-fold-fp32 / --test-sp2-comm / --test-int8-swiglu-branch`)
   Stage 1: Direct `/v1/h3/vae_decode` 1-GPU vs physical 2-GPU bit-exact parity & speedup across
-           t=12 (41f, 2 chunks), t=17 (57f, 3 chunks odd), t=22 (73f, 4 chunks 672p x3 warm),
-           t=27 (89f, 5 chunks odd 672p), both U8 and F32, both after /free and DiT-resident.
+           t=12 (39f, 2 chunks), t=14 (47f, 3 chunks pad=3), t=17 (56f, 3 chunks odd),
+           t=22 (73f, 4 chunks 672p x3 warm), t=27 (90f, 5 chunks odd 672p),
+           both U8 and F32, both DiT-resident and after /free.
   Stage 2: End-to-end 8-step 73f 1184x672 audio=generate persistent `tela serve` A/B:
-           TP2 :fold (VAE 1gpu vs 2gpu) and SP2 :fold (VAE 1gpu vs 2gpu), asserting bit-exact MP4 SHA-256!
+           TP2 :fold (reuses Stage 1 TP2 .telafold, VAE 1gpu vs 2gpu), then purge TP2 .telafold
+           before SP2 :fold (VAE 1gpu vs 2gpu) so /tmp stays comfortably under Kaggle's 57.6 GiB cap.
+           Asserts bit-exact warm MP4 SHA-256 and logs `[tela:vae]` GPU0/GPU1/seam timings.
 """
 
 from __future__ import annotations
@@ -36,26 +42,25 @@ import statistics
 import struct
 import subprocess
 import sys
-import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 RELEASE_BRANCH = os.environ.get("TELA_RELEASE_BRANCH", "feat/v0.5.0-vae-parallel")
 RELEASE_REF = os.environ.get("TELA_RELEASE_REF", RELEASE_BRANCH)
-EXPECTED_PATCH_SHA256 = "34fa9db44fabf32449c75f01672659f7f99d2677dd96e9f8280b93500a9a56e9"
+EXPECTED_PATCH_SHA256 = "09358df0513de59533438f1c7c4ce45d2a1922d317cd22b53038f16d78f17d5a"
 UPSTREAM_COMMIT = "3fe81c8"
 
 WORK = Path("/kaggle/working/vae_parallel_bench")
 LOGS = WORK / "logs"
 OUT_MP4_DIR = WORK / "mp4"
+TE_OFFLOAD_DIR = Path("/kaggle/working/_te_tmp")
 CSV_PATH = WORK / "vae_parallel_results.csv"
 JSON_PATH = WORK / "vae_parallel_results.json"
 SUMMARY_MD = WORK / "vae_parallel_summary.md"
 
 MODELS_DIR = Path("/tmp/tela_models")
 CACHE_DIR = Path("/tmp/tela_cache")
+FOLD_CACHE_DIR = CACHE_DIR / "fold_cache"
 TELA_DIR = Path("/tmp/tela")
 RELEASE_DIR = Path("/tmp/tela_release")
 BUILD_DIR = TELA_DIR / "build_sm75"
@@ -82,13 +87,51 @@ def run_cmd(cmd: list[str], *, cwd: Path | None = None, env: dict | None = None,
     return r
 
 
+def log_disk_headroom(tag: str) -> None:
+    tmp_free = shutil.disk_usage("/tmp").free / (1024**3)
+    work_free = shutil.disk_usage("/kaggle/working").free / (1024**3) if Path("/kaggle/working").exists() else 0.0
+    log(f"[DISK:{tag}] /tmp free={tmp_free:.2f} GiB | /kaggle/working free={work_free:.2f} GiB")
+
+
+def purge_fold_cache_blobs() -> None:
+    """Remove .telafold payloads before switching TP2 -> SP2 while keeping .ckpt_digests for instant hashing."""
+    if not FOLD_CACHE_DIR.exists():
+        return
+    removed = 0
+    freed_gb = 0.0
+    for p in list(FOLD_CACHE_DIR.glob("*.telafold*")):
+        if p.is_file():
+            sz = p.stat().st_size
+            try:
+                p.unlink()
+                removed += 1
+                freed_gb += sz / (1024**3)
+            except OSError:
+                pass
+    log(f"[DISK] Purged {removed} .telafold cache file(s), freed {freed_gb:.2f} GiB")
+    log_disk_headroom("post_purge")
+
+
+def cleanup_te_offload() -> None:
+    if TE_OFFLOAD_DIR.exists():
+        shutil.rmtree(TE_OFFLOAD_DIR, ignore_errors=True)
+        log(f"[CLEAN] Removed temporary TE offload dir {TE_OFFLOAD_DIR}")
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
 
 
-def http_req(port: int, method: str, path: str, body: bytes | None = None, content_type: str | None = None, timeout: float = 900.0) -> tuple[int, bytes]:
+def http_req(
+    port: int,
+    method: str,
+    path: str,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float = 900.0,
+) -> tuple[int, bytes]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         hdrs = {}
@@ -107,81 +150,150 @@ def parse_st_meta(data: bytes) -> dict:
     return hdr.get("__metadata__", {})
 
 
-def prepare_repo_and_build() -> None:
+def parse_last_vae_log(log_path: Path) -> str:
+    if not log_path.exists():
+        return ""
+    lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if "[tela:vae]" in ln]
+    return lines[-1] if lines else ""
+
+
+def prepare_repo_and_build() -> str:
     WORK.mkdir(parents=True, exist_ok=True)
     LOGS.mkdir(parents=True, exist_ok=True)
     OUT_MP4_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    FOLD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-    if not RELEASE_DIR.exists():
-        run_cmd(["git", "clone", "--depth", "1", "--branch", RELEASE_BRANCH,
-                 "https://github.com/KKLT26/ComfyUI-Tela-H3-2GPU-Rollback.git", str(RELEASE_DIR)])
+    run_cmd(["nvidia-smi", "-L"])
+    run_cmd(["nvidia-smi", "topo", "-m"])
+    log_disk_headroom("start")
+
+    if not (RELEASE_DIR / ".git").exists():
+        run_cmd([
+            "git", "clone", "--branch", RELEASE_BRANCH,
+            "https://github.com/KKLT26/ComfyUI-Tela-H3-2GPU-Rollback.git",
+            str(RELEASE_DIR),
+        ])
     else:
         run_cmd(["git", "-C", str(RELEASE_DIR), "fetch", "origin", RELEASE_BRANCH])
-        run_cmd(["git", "-C", str(RELEASE_DIR), "checkout", "-B", RELEASE_BRANCH, f"origin/{RELEASE_BRANCH}"])
-    if RELEASE_REF != RELEASE_BRANCH:
-        run_cmd(["git", "-C", str(RELEASE_DIR), "checkout", RELEASE_REF])
+    run_cmd([
+        "git", "-C", str(RELEASE_DIR), "checkout", "--force",
+        f"origin/{RELEASE_REF}" if RELEASE_REF == RELEASE_BRANCH else RELEASE_REF,
+    ])
 
     patch_path = RELEASE_DIR / "tela-patch" / "tela_2gpu_tp_eval.patch"
     patch_sha = hashlib.sha256(patch_path.read_bytes()).hexdigest()
-    log(f"Patch SHA-256: {patch_sha}")
+    log(f"[PATCH] ref={RELEASE_REF} sha256={patch_sha}")
     if EXPECTED_PATCH_SHA256 != "PENDING_M28_PATCH_SHA256" and patch_sha != EXPECTED_PATCH_SHA256:
         raise RuntimeError(f"Patch SHA mismatch! got={patch_sha} expected={EXPECTED_PATCH_SHA256}")
 
-    if not TELA_DIR.exists():
-        run_cmd(["git", "clone", "https://github.com/strayly/tela.git", str(TELA_DIR)])
-    run_cmd(["git", "-C", str(TELA_DIR), "fetch", "--all"])
-    run_cmd(["git", "-C", str(TELA_DIR), "reset", "--hard", UPSTREAM_COMMIT])
-    run_cmd(["git", "-C", str(TELA_DIR), "clean", "-fd", "-e", "build_sm75"])
-    run_cmd(["git", "-C", str(TELA_DIR), "apply", str(patch_path)])
+    build_id = f"{UPSTREAM_COMMIT}:{patch_sha}"
+    stamp_file = BUILD_DIR / ".m28_vae_patch_stamp"
+    if not (TELA_BIN.exists() and P2P_BENCH_BIN.exists() and stamp_file.exists() and stamp_file.read_text().strip() == build_id):
+        deps_sh = (
+            "set -euo pipefail; "
+            "apt-get update -qq; "
+            "apt-get install -y -qq software-properties-common ninja-build ffmpeg > /dev/null; "
+            "if ! command -v g++-13 > /dev/null 2>&1; then "
+            "  add-apt-repository -y ppa:ubuntu-toolchain-r/test > /dev/null 2>&1; "
+            "  apt-get update -qq; "
+            "  apt-get install -y -qq g++-13 > /dev/null; "
+            "fi; "
+            "pip install -q 'cmake>=3.28' 'huggingface_hub[hf_transfer]'"
+        )
+        log("[DEPS] Ensuring g++-13, cmake>=3.28, ninja, ffmpeg, huggingface_hub[hf_transfer]...")
+        run_cmd(["bash", "-lc", deps_sh])
 
-    BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    run_cmd([
-        "cmake", "-S", str(TELA_DIR / "native"), "-B", str(BUILD_DIR), "-G", "Ninja",
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_CUDA_ARCHITECTURES=75",
-        "-DTELA_BUILD_BENCH=ON",
-    ])
-    run_cmd(["cmake", "--build", str(BUILD_DIR), "--parallel", "--target", "tela-cli", "p2p-bench"])
-    assert TELA_BIN.is_file() and P2P_BENCH_BIN.is_file()
+        if not (TELA_DIR / ".git").exists():
+            run_cmd(["git", "clone", "https://github.com/sfumato-ai/tela.git", str(TELA_DIR)])
+        run_cmd(["git", "-C", str(TELA_DIR), "fetch", "--all"])
+        run_cmd(["git", "-C", str(TELA_DIR), "reset", "--hard", UPSTREAM_COMMIT])
+        run_cmd(["git", "-C", str(TELA_DIR), "clean", "-fd", "-e", "build_sm75"])
+        run_cmd(["git", "-C", str(TELA_DIR), "apply", str(patch_path)])
+        log("[PATCH] Applied cleanly to upstream 3fe81c8!")
+
+        BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        run_cmd([
+            "cmake", "-S", str(TELA_DIR / "native"), "-B", str(BUILD_DIR), "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_CUDA_ARCHITECTURES=75",
+            "-DCMAKE_CXX_COMPILER=g++-13",
+            "-DCMAKE_CUDA_HOST_COMPILER=g++-13",
+            "-DTELA_TESTS=OFF",
+            "-DTELA_ROOFLINE_BENCH=OFF",
+        ])
+        t0 = time.time()
+        run_cmd(["cmake", "--build", str(BUILD_DIR), "--parallel", "--target", "tela-cli", "p2p-bench"])
+        stamp_file.write_text(build_id)
+        log(f"[BUILD] SM75 build complete in {time.time() - t0:.1f}s")
+    else:
+        log(f"[BUILD] Reusing cached SM75 binaries for patch {patch_sha[:12]}")
+
+    assert TELA_BIN.is_file() and P2P_BENCH_BIN.is_file() and TOKENIZER_DIR.is_dir()
+    return patch_sha
 
 
 def ensure_models() -> tuple[str, str]:
+    try:
+        import hf_transfer  # noqa: F401
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    except ImportError:
+        os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
     from huggingface_hub import hf_hub_download, list_repo_files
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     for sub in ("diffusion_models", "text_encoders", "vae", "loras"):
         (MODELS_DIR / sub).mkdir(parents=True, exist_ok=True)
 
-    # Match existing Kaggle model cache or download from Comfy-Org/MiniMax-H3
-    repo = "Comfy-Org/MiniMax-H3"
-    files = sorted(list_repo_files(repo))
-    wanted = {
-        "ckpt": ("diffusion_models", next(f for f in files if "ref2va" in f.lower() and "int8_convrot" in f.lower() and f.endswith(".safetensors"))),
-        "te": ("text_encoders", next(f for f in files if "qwen3vl_32b" in f.lower() and "int4" in f.lower() and f.endswith(".safetensors"))),
-        "vvae": ("vae", next(f for f in files if "video_vae" in f.lower() and "int8_convrot" in f.lower() and f.endswith(".safetensors"))),
-        "avae": ("vae", next(f for f in files if "audio_vae" in f.lower() and f.endswith(".safetensors"))),
-        "lora": ("loras", next(f for f in files if "turbo" in f.lower() and "8step" in f.lower() and f.endswith(".safetensors"))),
-    }
-    resolved = {}
-    for k, (sub, rel) in wanted.items():
-        dst_dir = MODELS_DIR / sub
-        local_name = os.path.basename(rel)
-        target = dst_dir / local_name
-        if not target.exists():
-            dl = hf_hub_download(repo, rel, local_dir=str(MODELS_DIR))
-            if os.path.abspath(dl) != os.path.abspath(str(target)):
-                os.symlink(dl, target)
-        resolved[k] = local_name
-        log(f"[model:{k}] {target} ({target.stat().st_size / (1024**3):.2f} GiB)")
-    return resolved["ckpt"], resolved["lora"]
+    files = [
+        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+        ("sfumato-ai/MiniMax-H3-INT4", "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors"),
+    ]
+    for repo, fn in files:
+        t0 = time.time()
+        dl = Path(hf_hub_download(repo_id=repo, filename=fn, local_dir=str(MODELS_DIR)))
+        log(f"[MODEL] {fn} ready ({time.time() - t0:.1f}s)")
+        # Offload ~17 GiB text encoder to /kaggle/working/_te_tmp so /tmp keeps ample headroom for .telafold.
+        if fn.startswith("text_encoders/") and not dl.is_symlink() and dl.exists():
+            sz = dl.stat().st_size
+            TE_OFFLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            free_b = shutil.disk_usage(TE_OFFLOAD_DIR).free
+            if free_b > sz + (1 << 30):
+                dst = TE_OFFLOAD_DIR / dl.name
+                shutil.move(str(dl), str(dst))
+                os.symlink(dst, dl)
+                log(f"[DISK ] Offloaded {dl.name} ({sz / (1024**3):.2f} GiB) -> {dst}")
+
+    repo_files = sorted(list_repo_files("Comfy-Org/MiniMax-H3"))
+    lora_files = [f for f in repo_files if "lora" in f.lower() and f.endswith(".safetensors")]
+    target_name = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
+    candidates = [f for f in lora_files if Path(f).name == target_name]
+    if len(candidates) != 1:
+        raise ValueError(f"Expected exactly one {target_name}, found {candidates}")
+    dl_path = Path(hf_hub_download("Comfy-Org/MiniMax-H3", candidates[0], local_dir=str(MODELS_DIR)))
+    dst_lora = MODELS_DIR / "loras" / dl_path.name
+    if dst_lora.exists() and dst_lora.resolve() != dl_path.resolve():
+        raise RuntimeError(f"Conflicting LoRA file at {dst_lora}")
+    if dl_path.resolve() != dst_lora.resolve() and not dst_lora.exists():
+        os.symlink(dl_path, dst_lora)
+    log(f"[LORA ] {dl_path.name} ({dst_lora.stat().st_size / (1024**3):.2f} GiB)")
+    log_disk_headroom("models_ready")
+    return "minimax_h3_ref2va_pruned_int8_convrot.safetensors", dl_path.name
 
 
-def start_serve(port: int, parallel_mode: str, ckpt: str, lora_name: str, vae_parallel: str, log_path: Path) -> tuple[subprocess.Popen, object, float]:
-    fold_cache_dir = CACHE_DIR / "fold_cache"
+def start_serve(
+    port: int,
+    parallel_mode: str,
+    ckpt: str,
+    lora_name: str,
+    vae_parallel: str,
+    log_path: Path,
+) -> tuple[subprocess.Popen, object, float]:
     spill_dir = CACHE_DIR / "spill"
     work_dir = WORK / f"serve_work_{log_path.stem}"
-    fold_cache_dir.mkdir(parents=True, exist_ok=True)
+    FOLD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     spill_dir.mkdir(parents=True, exist_ok=True)
     if work_dir.exists():
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -193,7 +305,7 @@ def start_serve(port: int, parallel_mode: str, ckpt: str, lora_name: str, vae_pa
     env["TELA_OVERWRITE"] = "1"
     env["TELA_H3_INT8_FOLD_FP32"] = "1"
     env["TELA_FOLD_CACHE"] = "1"
-    env["TELA_FOLD_CACHE_DIR"] = str(fold_cache_dir)
+    env["TELA_FOLD_CACHE_DIR"] = str(FOLD_CACHE_DIR)
     env["TELA_VAE_PARALLEL"] = vae_parallel
     cmd = [
         str(TELA_BIN), "serve",
@@ -228,10 +340,12 @@ def start_serve(port: int, parallel_mode: str, ckpt: str, lora_name: str, vae_pa
     lf = open(log_path, "wb")
     t0 = time.time()
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=lf)
-    while time.time() - t0 < 600.0:
+    while time.time() - t0 < 900.0:
         if proc.poll() is not None:
             lf.close()
-            raise RuntimeError(f"tela serve exited early rc={proc.returncode}:\n{log_path.read_text(errors='replace')[-2500:]}")
+            raise RuntimeError(
+                f"tela serve exited early rc={proc.returncode}:\n{log_path.read_text(errors='replace')[-2500:]}"
+            )
         try:
             st, body = http_req(port, "GET", "/health", timeout=3.0)
             if st == 200:
@@ -274,16 +388,18 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
 
     log("=== STAGE 1: Direct /v1/h3/vae_decode 1-GPU vs Physical 2-GPU ===")
     g = torch.Generator().manual_seed(20260401)
+    # Exact H3 frame counts: 17 frames per 5 latent tokens + 5 boundary frames (for pad=0)
     cases = [
-        ("t12_41f_672p", (1, 24, 12, 42, 74), 1),
-        ("t17_57f_672p_odd", (1, 24, 17, 42, 74), 1),
-        ("t22_73f_672p_x3", (1, 24, 22, 42, 74), 3),
-        ("t27_89f_672p_odd", (1, 24, 27, 42, 74), 1),
+        ("t12_39f_672p", (1, 24, 12, 42, 74), 39, 1),
+        ("t14_47f_672p_pad3", (1, 24, 14, 42, 74), 47, 1),
+        ("t17_56f_672p_odd", (1, 24, 17, 42, 74), 56, 1),
+        ("t22_73f_672p_x3", (1, 24, 22, 42, 74), 73, 3),
+        ("t27_90f_672p_odd", (1, 24, 27, 42, 74), 90, 1),
     ]
-    latents = {n: torch.randn(sh, generator=g, dtype=torch.float32) * 0.5 for n, sh, _ in cases}
+    latents = {n: torch.randn(sh, generator=g, dtype=torch.float32) * 0.5 for n, sh, _, _ in cases}
 
-    out = {"parked": {}, "resident_73f": {}}
-    saved_ref: dict[str, dict[str, torch.Tensor]] = {}
+    out: dict = {"parked": {}, "resident_73f": {}, "vae_logs": {}}
+    saved_ref: dict[str, dict[str, str]] = {}
 
     for mode_label, env_val in (("1gpu", "0"), ("2gpu", "1")):
         port = free_port()
@@ -291,7 +407,7 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
         proc, lf, ready_s = start_serve(port, "tp2", ckpt, lora_name, env_val, log_path)
         try:
             log(f"[stage1:{mode_label}] ready in {ready_s:.2f}s")
-            # 1a. Resident DiT 73f decode check (measures real ensure_vram + 2gpu parallel while TP2 DiT is resident!)
+            # 1a. Resident DiT 73f decode check (measures real ensure_vram + 2gpu parallel while TP2 DiT is resident)
             req73 = st_save_bytes({"latent": latents["t22_73f_672p_x3"]}, metadata={"return_dtype": "u8"})
             t0 = time.time()
             st, body = http_req(port, "POST", "/v1/h3/vae_decode", body=req73, content_type="application/octet-stream")
@@ -299,37 +415,46 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
             res_wall = time.time() - t0
             res_meta = parse_st_meta(body)
             res_u8 = st_load_bytes(body)["frames"]
+            assert tuple(res_u8.shape) == (73, 672, 1184, 3), f"Unexpected shape {res_u8.shape}"
             out["resident_73f"][mode_label] = {
                 "wall_s": round(res_wall, 3),
                 "server_ms": float(res_meta["elapsed_ms"]),
                 "parallel": res_meta["parallel"],
                 "sha256": hashlib.sha256(res_u8.numpy().tobytes()).hexdigest(),
             }
-            log(f"[stage1:{mode_label}] DiT-resident 73f U8: server={res_meta['elapsed_ms']}ms wall={res_wall:.2f}s par={res_meta['parallel']}")
+            log(
+                f"[stage1:{mode_label}] DiT-resident 73f U8: server={res_meta['elapsed_ms']}ms "
+                f"wall={res_wall:.2f}s par={res_meta['parallel']}"
+            )
 
-            # 1b. Parked DiT (POST /free -> full VRAM on both T4s!)
+            # 1b. Parked DiT (POST /free -> full VRAM on both T4s)
             st_f, _ = http_req(port, "POST", "/free", body=b"")
             assert st_f == 200
             out["parked"][mode_label] = {}
-            for name, shape, reps in cases:
+            for name, shape, exp_f, reps in cases:
                 lat = latents[name]
                 u8_ms_list = []
                 last_u8 = None
-                last_meta = {}
-                for r_idx in range(reps):
+                last_meta: dict = {}
+                for _ in range(reps):
                     req = st_save_bytes({"latent": lat}, metadata={"return_dtype": "u8"})
-                    st, body = http_req(port, "POST", "/v1/h3/vae_decode", body=req, content_type="application/octet-stream")
+                    st, body = http_req(
+                        port, "POST", "/v1/h3/vae_decode", body=req, content_type="application/octet-stream"
+                    )
                     assert st == 200, f"{name} u8 HTTP {st}: {body[:300]!r}"
                     last_meta = parse_st_meta(body)
                     u8_ms_list.append(float(last_meta["elapsed_ms"]))
                     last_u8 = st_load_bytes(body)["frames"]
+                    assert tuple(last_u8.shape) == (exp_f, shape[3] * 16, shape[4] * 16, 3)
 
-                # Also check F32 exact parity once per shape
                 req_f = st_save_bytes({"latent": lat}, metadata={"return_dtype": "f32"})
-                st, body_f = http_req(port, "POST", "/v1/h3/vae_decode", body=req_f, content_type="application/octet-stream")
+                st, body_f = http_req(
+                    port, "POST", "/v1/h3/vae_decode", body=req_f, content_type="application/octet-stream"
+                )
                 assert st == 200
                 f32_meta = parse_st_meta(body_f)
                 f32_t = st_load_bytes(body_f)["frames"]
+                assert tuple(f32_t.shape) == (exp_f, shape[3] * 16, shape[4] * 16, 3)
 
                 u8_sha = hashlib.sha256(last_u8.numpy().tobytes()).hexdigest()
                 f32_sha = hashlib.sha256(f32_t.numpy().tobytes()).hexdigest()
@@ -340,6 +465,7 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
                     assert f32_sha == saved_ref[name]["f32_sha"], f"F32 PARITY MISMATCH on {name}"
 
                 out["parked"][mode_label][name] = {
+                    "frames": exp_f,
                     "u8_ms_all": u8_ms_list,
                     "u8_ms_med": round(statistics.median(u8_ms_list), 2),
                     "f32_ms": float(f32_meta["elapsed_ms"]),
@@ -347,11 +473,16 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
                     "u8_sha256": u8_sha,
                     "f32_sha256": f32_sha,
                 }
-                log(f"  [parked:{mode_label}] {name:18s}: u8_med={statistics.median(u8_ms_list):.1f}ms f32={f32_meta['elapsed_ms']}ms par={last_meta['parallel']}")
+                log(
+                    f"  [parked:{mode_label}] {name:18s}: f={exp_f} u8_med={statistics.median(u8_ms_list):.1f}ms "
+                    f"f32={f32_meta['elapsed_ms']}ms par={last_meta['parallel']}"
+                )
         finally:
             stop_serve(proc, lf)
+        out["vae_logs"][mode_label] = parse_last_vae_log(log_path)
 
     assert out["resident_73f"]["1gpu"]["sha256"] == out["resident_73f"]["2gpu"]["sha256"], "DiT-resident 73f SHA mismatch!"
+    log_disk_headroom("after_stage1")
     return out
 
 
@@ -360,13 +491,16 @@ def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
     rows = []
     mp4_shas: dict[str, dict[str, str]] = {}
     for pmode in ("tp2", "sp2"):
+        if pmode == "sp2":
+            # Keep /tmp comfortably below Kaggle's 57.6 GiB cap by evicting TP2 .telafold before building SP2 .telafold.
+            purge_fold_cache_blobs()
         mp4_shas[pmode] = {}
         for vlabel, vval in (("vae_1gpu", "0"), ("vae_2gpu", "1")):
             port = free_port()
             log_path = LOGS / f"stage2_{pmode}_{vlabel}.log"
             proc, lf, ready_s = start_serve(port, pmode, ckpt, lora_name, vval, log_path)
             try:
-                for run_idx in range(2):  # 1 warmup + 1 warm measured (seed=42)
+                for run_idx in range(2):  # r0 warmup (populates prompt cache on first call), r1 warm measured
                     out_mp4 = OUT_MP4_DIR / f"{pmode}_{vlabel}_r{run_idx}.mp4"
                     payload = json.dumps({
                         "prompt": PROMPT,
@@ -397,10 +531,21 @@ def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
                         "encode_ms": round(float(rr.get("encode_ms", 0.0)), 1),
                         "io_ms": round(float(rr.get("io_ms", 0.0)), 1),
                         "sha256": sha,
+                        "vae_log": "",
                     })
-                    log(f"  [{pmode}/{vlabel}/r{run_idx}] wall={wall_s:.2f}s dit={rr.get('dit_ms',0)/1000:.2f}s decode={rr.get('decode_ms',0)/1000:.2f}s sha={sha[:16]}")
+                    log(
+                        f"  [{pmode}/{vlabel}/r{run_idx}] wall={wall_s:.2f}s dit={rr.get('dit_ms', 0)/1000:.2f}s "
+                        f"decode={rr.get('decode_ms', 0)/1000:.2f}s sha={sha[:16]}"
+                    )
             finally:
                 stop_serve(proc, lf)
+            last_vae = parse_last_vae_log(log_path)
+            if last_vae:
+                rows[-1]["vae_log"] = last_vae
+                log(f"  [{pmode}/{vlabel}] {last_vae}")
+            if vval == "1":
+                assert "parallel=2gpu" in last_vae, f"Expected parallel=2gpu log for {pmode}/{vlabel}, got: {last_vae!r}"
+
         # Compare r1 (warm prompt_cache=hit on both servers; r0 of the very first server is cold prompt_cache=miss)
         assert mp4_shas[pmode]["vae_1gpu_r1"] == mp4_shas[pmode]["vae_2gpu_r1"], (
             f"{pmode} warm MP4 r1 SHA mismatch: {mp4_shas[pmode]['vae_1gpu_r1']} vs {mp4_shas[pmode]['vae_2gpu_r1']}"
@@ -410,47 +555,52 @@ def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
 
 
 def main() -> None:
-    prepare_repo_and_build()
-    log("=== STAGE 0: CUDA Self-Tests on Physical SM75 T4 ===")
-    for flag in ("--test-fold-fp32", "--test-sp2-comm", "--test-int8-swiglu-branch"):
-        run_cmd([str(P2P_BENCH_BIN), flag])
+    try:
+        prepare_repo_and_build()
+        log("=== STAGE 0: CUDA Self-Tests on Physical SM75 T4 ===")
+        for flag in ("--test-fold-fp32", "--test-sp2-comm", "--test-int8-swiglu-branch"):
+            run_cmd([str(P2P_BENCH_BIN), flag])
 
-    ckpt, lora_name = ensure_models()
-    s1 = stage1_api_benchmark(ckpt, lora_name)
-    s2 = stage2_e2e_benchmark(ckpt, lora_name)
+        ckpt, lora_name = ensure_models()
+        s1 = stage1_api_benchmark(ckpt, lora_name)
+        s2 = stage2_e2e_benchmark(ckpt, lora_name)
 
-    with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(s2[0].keys()))
-        w.writeheader()
-        w.writerows(s2)
+        with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(s2[0].keys()))
+            w.writeheader()
+            w.writerows(s2)
 
-    report = {"stage1_api": s1, "stage2_e2e": s2}
-    JSON_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        report = {"stage1_api": s1, "stage2_e2e": s2}
+        JSON_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    # Write concise summary markdown
-    lines = ["# M2.8 Physical 2x T4 Video VAE Parallel Decode Results", ""]
-    lines.append("## Stage 1: `/v1/h3/vae_decode` (1-GPU vs 2-GPU, Parked DiT)")
-    lines.append("| Case | 1-GPU U8 (ms) | 2-GPU U8 (ms) | Speedup | Parity (U8 & F32) |")
-    lines.append("|---|---:|---:|---:|---|")
-    for name in s1["parked"]["1gpu"]:
-        m0 = s1["parked"]["1gpu"][name]["u8_ms_med"]
-        m1 = s1["parked"]["2gpu"][name]["u8_ms_med"]
-        lines.append(f"| `{name}` | {m0:.1f} | {m1:.1f} | {m0/m1:.2f}x | bit-exact |")
-    lines.append("")
-    r0 = s1["resident_73f"]["1gpu"]["server_ms"]
-    r1 = s1["resident_73f"]["2gpu"]["server_ms"]
-    lines.append(f"- DiT-resident 73f 672p U8: 1-GPU `{r0:.1f} ms` vs 2-GPU `{r1:.1f} ms` (**{r0/r1:.2f}x**, bit-exact)")
-    lines.append("")
-    lines.append("## Stage 2: End-to-End 8-step 73f 1184x672 `audio=generate`")
-    lines.append("| Mode | VAE | Run | Wall (s) | DiT (s) | Decode (s) | SHA-256 |")
-    lines.append("|---|---|---:|---:|---:|---:|---|")
-    for r in s2:
+        lines = ["# M2.8 Physical 2x T4 Video VAE Parallel Decode Results", ""]
+        lines.append("## Stage 1: `/v1/h3/vae_decode` (1-GPU vs 2-GPU, Parked DiT)")
+        lines.append("| Case | Frames | 1-GPU U8 (ms) | 2-GPU U8 (ms) | Speedup | Parity (U8 & F32) |")
+        lines.append("|---|---:|---:|---:|---:|---|")
+        for name, d0 in s1["parked"]["1gpu"].items():
+            m0 = d0["u8_ms_med"]
+            m1 = s1["parked"]["2gpu"][name]["u8_ms_med"]
+            lines.append(f"| `{name}` | {d0['frames']} | {m0:.1f} | {m1:.1f} | {m0/m1:.2f}x | bit-exact |")
+        lines.append("")
+        r0 = s1["resident_73f"]["1gpu"]["server_ms"]
+        r1 = s1["resident_73f"]["2gpu"]["server_ms"]
         lines.append(
-            f"| {r['parallel_mode']} | {r['vae_mode']} | {r['run_idx']} | {r['wall_s']:.2f} | "
-            f"{r['dit_ms']/1000:.2f} | {r['decode_ms']/1000:.2f} | `{r['sha256'][:12]}` |"
+            f"- DiT-resident 73f 672p U8: 1-GPU `{r0:.1f} ms` vs 2-GPU `{r1:.1f} ms` (**{r0/r1:.2f}x**, bit-exact)"
         )
-    SUMMARY_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    log(f"ALL M2.8 PHYSICAL 2x T4 BENCHMARKS PASSED! Summary -> {SUMMARY_MD}")
+        lines.append("")
+        lines.append("## Stage 2: End-to-End 8-step 73f 1184x672 `audio=generate`")
+        lines.append("| Mode | VAE | Run | Ready (s) | Wall (s) | DiT (s) | Decode (s) | SHA-256 | `[tela:vae]` |")
+        lines.append("|---|---|---:|---:|---:|---:|---:|---|---|")
+        for r in s2:
+            lines.append(
+                f"| {r['parallel_mode']} | {r['vae_mode']} | {r['run_idx']} | {r['ready_s']:.2f} | "
+                f"{r['wall_s']:.2f} | {r['dit_ms']/1000:.2f} | {r['decode_ms']/1000:.2f} | "
+                f"`{r['sha256'][:12]}` | `{r['vae_log']}` |"
+            )
+        SUMMARY_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        log(f"ALL M2.8 PHYSICAL 2x T4 BENCHMARKS PASSED! Summary -> {SUMMARY_MD}")
+    finally:
+        cleanup_te_offload()
 
 
 if __name__ == "__main__":

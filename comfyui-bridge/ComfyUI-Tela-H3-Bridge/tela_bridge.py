@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import copy
 import ctypes
 import gc
 import http.client
@@ -64,7 +65,13 @@ _SM_PERF_WEIGHT = {(12, 0): 3.0, (8, 9): 2.2, (8, 6): 1.6, (7, 5): 1.0}
 class TelaClient:
     """Persistent HTTP keep-alive client for one `tela serve` instance."""
 
-    def __init__(self, base_url: str, timeout_s: float = 600.0, auto_free_vram: bool = True):
+    def __init__(
+        self,
+        base_url: str,
+        timeout_s: float = 600.0,
+        auto_free_vram: bool = True,
+        initial_resident: bool = True,
+    ):
         self.base_url = base_url.rstrip("/")
         parsed = urllib.parse.urlparse(self.base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -76,7 +83,7 @@ class TelaClient:
         self.timeout_s = float(timeout_s)
         self.auto_free_vram = bool(auto_free_vram)
         self._last_auto_free_vram = bool(auto_free_vram)
-        self.is_resident = True
+        self.is_resident = bool(initial_resident)
         self.gpu_indices: set[int] = {0}
         self.is_split_isolated: bool = False
         self._lock = threading.Lock()
@@ -196,7 +203,7 @@ class TelaClient:
             return data
 
 
-def _register_client(client: TelaClient) -> Any:
+def _register_client(client: TelaClient, *, update_policy: bool = True) -> Any:
     """Share HTTP transport & server residency by URL while isolating per-loader policies.
 
     Shared per-URL state: HTTP keep-alive connection, `is_resident`, `free_vram()`, `eval_step()`.
@@ -209,6 +216,10 @@ def _register_client(client: TelaClient) -> Any:
             shared = client
             shared._last_auto_free_vram = bool(getattr(client, "auto_free_vram", True))
             _ACTIVE_CLIENTS[client.base_url] = shared
+        elif update_policy:
+            shared._last_auto_free_vram = bool(getattr(client, "auto_free_vram", True))
+            if getattr(client, "is_resident", False):
+                shared.is_resident = True
     _install_free_memory_hook()
 
     class _PerLoaderTelaClient:
@@ -1432,6 +1443,84 @@ def _prompt_has_aux_device_binding(
     return bool(bound_clip_cnt >= min_clips and bound_vae_cnt >= min_vaes)
 
 
+def _resolve_managed_video_vae_decode(prompt: dict[str, Any] | None = None) -> str:
+    """Resolve H3 Video VAE decode checkpoint via env, ComfyUI folder_paths (incl. extra_model_paths), or graph."""
+    def _lookup_vae(name: str) -> str:
+        raw = str(name or "").strip()
+        if not raw:
+            return ""
+        get_full = getattr(folder_paths, "get_full_path", None)
+        if callable(get_full):
+            try:
+                hit = get_full("vae", raw)
+                if hit:
+                    return str(hit)
+            except Exception:
+                pass
+        if os.path.isfile(raw):
+            return str(Path(raw).resolve())
+        return ""
+
+    env_raw = os.environ.get("TELA_VIDEO_VAE_DECODE", "").strip()
+    if env_raw:
+        return _lookup_vae(env_raw) or env_raw
+
+    preferred_names = (
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        "minimax_h3_video_vae_fp16.safetensors",
+    )
+    for cand in preferred_names:
+        hit = _lookup_vae(cand)
+        if hit:
+            return hit
+
+    get_list = getattr(folder_paths, "get_filename_list", None)
+    if callable(get_list):
+        try:
+            all_vaes = list(get_list("vae") or [])
+        except Exception:
+            all_vaes = []
+        for pref in preferred_names:
+            for rel in all_vaes:
+                if Path(str(rel)).name.lower() == pref:
+                    hit = _lookup_vae(str(rel))
+                    if hit:
+                        return hit
+
+    if isinstance(prompt, dict):
+        for node in prompt.values():
+            if not isinstance(node, dict) or str(node.get("class_type") or "") != "TelaH3RemoteVAEProxy":
+                continue
+            cur_inp = node.get("inputs") or {}
+            link = cur_inp.get("vae")
+            seen: set[str] = set()
+            for _ in range(8):
+                if not (isinstance(link, (list, tuple)) and len(link) >= 1):
+                    break
+                src_id = str(link[0])
+                if src_id in seen:
+                    break
+                seen.add(src_id)
+                src_node = prompt.get(src_id)
+                if not isinstance(src_node, dict):
+                    break
+                s_in = src_node.get("inputs") or {}
+                vae_name = s_in.get("vae_name")
+                if isinstance(vae_name, str) and vae_name.strip():
+                    hit = _lookup_vae(vae_name)
+                    if hit:
+                        return hit
+                    break
+                next_link = None
+                for k in ("vae", "video_vae", "value", "input"):
+                    cand_link = s_in.get(k)
+                    if isinstance(cand_link, (list, tuple)) and len(cand_link) >= 1:
+                        next_link = cand_link
+                        break
+                link = next_link
+    return ""
+
+
 def _ensure_managed_tela_serve(
     tela_url: str,
     tp_devices: str,
@@ -1499,6 +1588,7 @@ def _ensure_managed_tela_serve(
         )
 
     models_dir = str(Path(folder_paths.models_dir).resolve())
+    resolved_video_vae_decode = _resolve_managed_video_vae_decode(prompt)
     ram_budget_arg, spill_dir_arg = _resolve_ram_budget_and_spill()
 
     fold_cache_env = os.environ.get("TELA_FOLD_CACHE", "").strip().lower()
@@ -1541,6 +1631,7 @@ def _ensure_managed_tela_serve(
             str(exe) if exe else "",
             models_dir,
             resolved_ckpt,
+            resolved_video_vae_decode,
             tuple(cur_lora_specs),
             cur_tp,
             spark,
@@ -1585,6 +1676,8 @@ def _ensure_managed_tela_serve(
             "--preload-codecs",
             "off",
         ]
+        if resolved_video_vae_decode:
+            cmd += ["--video-vae-decode", resolved_video_vae_decode]
         for spec in cur_lora_specs:
             cmd += ["--lora", spec]
         if cur_tp == "emulate2":
@@ -1895,6 +1988,8 @@ class TelaH3RemoteModelLoader:
             os.environ.get("TELA_H3_INT8_FOLD_FP32", "").strip(),
             os.environ.get("TELA_FOLD_CACHE", "").strip().lower(),
             os.environ.get("TELA_FOLD_CACHE_DIR", "").strip(),
+            os.environ.get("TELA_VIDEO_VAE_DECODE", "").strip(),
+            _resolve_managed_video_vae_decode(prompt if has_prompt_graph else None),
         )
         if backend == "auto":
             use_tela = _is_tela_ready(tela_url, timeout_s=0.6) or _can_auto_launch_tela(tela_url, auto_launch)
@@ -2216,7 +2311,10 @@ class TelaBridgeFreeVRAM:
     CATEGORY = "MiniMax H3 / Tela Bridge"
 
     def free(self, tela_url: str, passthrough=None):
-        cli = _register_client(TelaClient(tela_url))
+        cli = _register_client(
+            TelaClient(tela_url, auto_free_vram=False, initial_resident=False),
+            update_policy=False,
+        )
         cli.free_vram()
         return (passthrough,)
 
@@ -2242,6 +2340,8 @@ class _TelaRemoteVAEProxy:
     to the wrapped native ComfyUI `VAE`, with optional automatic fallback on remote errors.
     """
 
+    _PROXY_ATTRS = frozenset({"_native_vae", "_client", "_enabled", "_return_dtype", "_fallback_to_native"})
+
     def __init__(
         self,
         native_vae: Any,
@@ -2251,14 +2351,34 @@ class _TelaRemoteVAEProxy:
         return_dtype: str = "u8",
         fallback_to_native: bool = True,
     ):
-        self._native_vae = native_vae
-        self._client = client
-        self._enabled = bool(enabled)
-        self._return_dtype = "f32" if str(return_dtype).strip().lower() in ("f32", "float32") else "u8"
-        self._fallback_to_native = bool(fallback_to_native)
+        object.__setattr__(self, "_native_vae", native_vae)
+        object.__setattr__(self, "_client", client)
+        object.__setattr__(self, "_enabled", bool(enabled))
+        object.__setattr__(
+            self,
+            "_return_dtype",
+            "f32" if str(return_dtype).strip().lower() in ("f32", "float32") else "u8",
+        )
+        object.__setattr__(self, "_fallback_to_native", bool(fallback_to_native))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._native_vae, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._PROXY_ATTRS or "_native_vae" not in self.__dict__:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._native_vae, name, value)
+
+    def clone(self) -> "_TelaRemoteVAEProxy":
+        native_clone = self._native_vae.clone() if hasattr(self._native_vae, "clone") else copy.copy(self._native_vae)
+        return _TelaRemoteVAEProxy(
+            native_clone,
+            self._client,
+            enabled=self._enabled,
+            return_dtype=self._return_dtype,
+            fallback_to_native=self._fallback_to_native,
+        )
 
     def _can_remote_decode(self, samples_in: Any, vae_options: Any) -> bool:
         if not self._enabled:
@@ -2352,6 +2472,7 @@ class TelaH3RemoteVAEProxy:
                 "enabled": ("BOOLEAN", {"default": True}),
                 "return_dtype": (["u8", "f32"], {"default": "u8"}),
                 "fallback_to_native": ("BOOLEAN", {"default": True}),
+                "bypass_in_split_mode": ("BOOLEAN", {"default": True}),
                 "timeout_s": ("FLOAT", {"default": 600.0, "min": 10.0, "max": 3600.0, "step": 10.0}),
             },
         }
@@ -2370,11 +2491,23 @@ class TelaH3RemoteVAEProxy:
         enabled: bool = True,
         return_dtype: str = "u8",
         fallback_to_native: bool = True,
+        bypass_in_split_mode: bool = True,
         timeout_s: float = 600.0,
     ):
         plan_mode = device_plan.get("mode") if isinstance(device_plan, dict) else None
         plan_srv = device_plan.get("server") if isinstance(device_plan, dict) else None
-        return (str(tela_url).strip(), plan_mode, plan_srv, bool(enabled), str(return_dtype), bool(fallback_to_native), float(timeout_s))
+        plan_iso = bool(device_plan.get("split_isolated")) if isinstance(device_plan, dict) else None
+        return (
+            str(tela_url).strip(),
+            plan_mode,
+            plan_srv,
+            plan_iso,
+            bool(enabled),
+            str(return_dtype),
+            bool(fallback_to_native),
+            bool(bypass_in_split_mode),
+            float(timeout_s),
+        )
 
     def wrap(
         self,
@@ -2384,19 +2517,32 @@ class TelaH3RemoteVAEProxy:
         enabled: bool = True,
         return_dtype: str = "u8",
         fallback_to_native: bool = True,
+        bypass_in_split_mode: bool = True,
         timeout_s: float = 600.0,
     ):
         if not enabled:
             return (vae,)
-        if isinstance(device_plan, dict) and device_plan.get("mode") == "native":
-            logger.info("[TelaBridge] Remote VAE proxy bypassed (device_plan mode=native)")
-            return (vae,)
+        if isinstance(device_plan, dict):
+            if device_plan.get("mode") == "native":
+                logger.info("[TelaBridge] Remote VAE proxy bypassed (device_plan mode=native)")
+                return (vae,)
+            if bypass_in_split_mode and device_plan.get("mode") == "split" and device_plan.get("split_isolated"):
+                logger.info(
+                    "[TelaBridge] Remote VAE proxy bypassed in isolated Split Mode "
+                    "(preserving Aux GPU native VAE and Main GPU hot DiT)"
+                )
+                return (vae,)
         eff_url = (
             str(device_plan["server"]).strip()
             if isinstance(device_plan, dict) and device_plan.get("server")
             else str(tela_url).strip()
         )
-        client = _register_client(TelaClient(eff_url, timeout_s=float(timeout_s)))
+        # Register dormant client (is_resident=False, auto_free_vram=False, update_policy=False)
+        # so executing VAE Proxy before Loader never triggers premature POST /free or clobbers Loader policy.
+        client = _register_client(
+            TelaClient(eff_url, timeout_s=float(timeout_s), auto_free_vram=False, initial_resident=False),
+            update_policy=False,
+        )
         proxy = _TelaRemoteVAEProxy(
             vae,
             client,

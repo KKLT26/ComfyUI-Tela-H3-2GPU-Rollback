@@ -12807,7 +12807,7 @@ index 3a2d6d5..02c5082 100644
                          int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
                          cudaStream_t stream);
 diff --git a/native/src/models/h3/options.cpp b/native/src/models/h3/options.cpp
-index 0f1f6cd..70a730c 100644
+index 0f1f6cd..96ebe65 100644
 --- a/native/src/models/h3/options.cpp
 +++ b/native/src/models/h3/options.cpp
 @@ -42,6 +42,12 @@ struct ParseState {
@@ -12945,7 +12945,26 @@ index 0f1f6cd..70a730c 100644
        {"spark", K::flag, H::allow},
        {"spark-warmup", K::number, H::allow},
        {"spark-min-rows", K::integer, H::allow},
-@@ -1007,6 +1121,70 @@ void check_spectral(const Options& options) {
+@@ -934,6 +1048,18 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
+   namespace fs = std::filesystem;
+   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
+   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
++  {
++    std::error_code vdec_ec;
++    if (!opts.has_explicit_video_vae_decode && !opts.has_explicit_vae_decode_precision &&
++        (!fs::is_regular_file(opts.video_vae_decode, vdec_ec) || vdec_ec)) {
++      const fs::path fp16_fallback =
++          parse::resolve_model(k_vae_fp16_file, "vae", roots, "video_vae_decode", false, emit_log);
++      vdec_ec.clear();
++      if (fs::is_regular_file(fp16_fallback, vdec_ec) && !vdec_ec) {
++        opts.video_vae_decode = fp16_fallback;
++      }
++    }
++  }
+   if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
+     opts.video_vae = opts.video_vae_decode;
+   std::error_code dec_ec;
+@@ -1007,6 +1133,70 @@ void check_spectral(const Options& options) {
          "sampler");
  }
  
@@ -13016,7 +13035,7 @@ index 0f1f6cd..70a730c 100644
  Options parse(const engine::Options& common, bool dedupe_loras) {
    Options opts;
    ParseState state;
-@@ -1046,6 +1224,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1046,6 +1236,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
    if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
    if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
    opts.is_oneshot = common.is_oneshot;
@@ -13024,7 +13043,7 @@ index 0f1f6cd..70a730c 100644
    check_spectral(opts);
    return opts;
  }
-@@ -1053,6 +1232,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
+@@ -1053,6 +1244,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
  Options parse(std::span<const std::string_view> pairs, Options options) {
    ParseState state;
    for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
@@ -13053,7 +13072,7 @@ index 0331c3e..b2bc40b 100644
    engine::PackSettings pack;
    engine::CodecOpsdSettings codec_opsd;
 diff --git a/native/src/models/h3/pipeline.cpp b/native/src/models/h3/pipeline.cpp
-index 342b096..90b7ac7 100644
+index 342b096..18ac8cd 100644
 --- a/native/src/models/h3/pipeline.cpp
 +++ b/native/src/models/h3/pipeline.cpp
 @@ -1,4 +1,5 @@
@@ -13199,7 +13218,7 @@ index 342b096..90b7ac7 100644
      model_.graph_cache.reset();
      park_heaps(model_, stream);
      codecs_.reset();
-@@ -793,6 +849,433 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -793,6 +849,434 @@ class H3Pipeline final : public engine::Pipeline {
      if (stream) gpu::sync_setup(stream);
    }
  
@@ -13485,9 +13504,10 @@ index 342b096..90b7ac7 100644
 +    } else if (dtype == "BF16") {
 +      if (lat_bytes != numel * sizeof(std::uint16_t))
 +        throw engine::ValidationError("vae_decode: latent BF16 byte length mismatch");
-+      const auto* src = reinterpret_cast<const std::uint16_t*>(lat_ptr);
 +      for (std::size_t i = 0; i < numel; ++i) {
-+        const std::uint32_t bits = std::uint32_t(src[i]) << 16;
++        std::uint16_t h = 0;
++        std::memcpy(&h, lat_ptr + i * sizeof(std::uint16_t), sizeof(h));
++        const std::uint32_t bits = std::uint32_t(h) << 16;
 +        float f = 0.f;
 +        std::memcpy(&f, &bits, sizeof(f));
 +        latent_f32[i] = f;
@@ -13495,9 +13515,9 @@ index 342b096..90b7ac7 100644
 +    } else if (dtype == "F16") {
 +      if (lat_bytes != numel * sizeof(std::uint16_t))
 +        throw engine::ValidationError("vae_decode: latent F16 byte length mismatch");
-+      const auto* src = reinterpret_cast<const std::uint16_t*>(lat_ptr);
 +      for (std::size_t i = 0; i < numel; ++i) {
-+        const std::uint16_t h = src[i];
++        std::uint16_t h = 0;
++        std::memcpy(&h, lat_ptr + i * sizeof(std::uint16_t), sizeof(h));
 +        const std::uint32_t sign = std::uint32_t(h >> 15) << 31;
 +        const std::uint32_t exp = (h >> 10) & 0x1Fu;
 +        const std::uint32_t mant = h & 0x3FFu;
@@ -13633,7 +13653,7 @@ index 342b096..90b7ac7 100644
    engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
  
    void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
-@@ -818,6 +1301,33 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -818,6 +1302,33 @@ class H3Pipeline final : public engine::Pipeline {
      st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
                        (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
      st.heap_parks = model_.heap_parks.load(std::memory_order_relaxed);
@@ -13667,7 +13687,7 @@ index 342b096..90b7ac7 100644
      return st;
    }
  
-@@ -842,6 +1352,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -842,6 +1353,7 @@ class H3Pipeline final : public engine::Pipeline {
      preview_tae_view_ = {};
      preview_tae_.reset();
      preview_tae_failed_ = false;
@@ -13675,7 +13695,7 @@ index 342b096..90b7ac7 100644
      clear_model_state(model_, true);
      dit_load_pending_ = false;
      banner_pending_ = false;
-@@ -1196,11 +1707,28 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1196,11 +1708,28 @@ class H3Pipeline final : public engine::Pipeline {
                                            s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
              : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
      if (options_.is_oneshot) model_.liteca_cache.reset();
@@ -13706,7 +13726,7 @@ index 342b096..90b7ac7 100644
          model_.graph_cache.reset();
          plan::release_caches(model_.plan);
          model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-@@ -1211,6 +1739,35 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1211,6 +1740,35 @@ class H3Pipeline final : public engine::Pipeline {
                                  std::size_t(256) << 20, "decode_vram");
        }
      }
@@ -13742,7 +13762,7 @@ index 342b096..90b7ac7 100644
      models::h3::release_dit_host_pins(model_, stream);
      if (s.relay.fn) {
        s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
-@@ -1221,7 +1778,8 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1221,7 +1779,8 @@ class H3Pipeline final : public engine::Pipeline {
      {
        perf::Range nvtx_vae("vae_decode");
        decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
@@ -13752,7 +13772,7 @@ index 342b096..90b7ac7 100644
      }
      s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
      if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);
-@@ -1311,6 +1869,7 @@ class H3Pipeline final : public engine::Pipeline {
+@@ -1311,6 +1870,7 @@ class H3Pipeline final : public engine::Pipeline {
  
    model::Options options_;
    model::Model model_;
@@ -13760,7 +13780,7 @@ index 342b096..90b7ac7 100644
    std::unique_ptr<engine::Codecs> codecs_;
    std::unique_ptr<tae::Decoder> preview_tae_;
    engine::PreviewFramesView preview_tae_view_{};
-@@ -1416,8 +1975,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
+@@ -1416,8 +1976,13 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
  
  void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                   std::size_t need_bytes, std::size_t headroom_bytes, const char* reason) {
@@ -13775,7 +13795,7 @@ index 342b096..90b7ac7 100644
    if (mapped + need_bytes + headroom_bytes <= budget) {
      if (model.arena.capacity() > need_bytes) model.arena.release();
      if (model.liteca_cache &&
-@@ -1429,7 +1993,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
+@@ -1429,7 +1994,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
    model.arena.release();
    const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
    bool evicted = false;
@@ -13790,7 +13810,7 @@ index 342b096..90b7ac7 100644
      model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
    const std::size_t branch_mapped = model.branch_heap.mapped();
    const std::size_t heap_budget_bytes = keep_budget_bytes > branch_mapped ? keep_budget_bytes - branch_mapped : 0;
-@@ -1536,6 +2106,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
+@@ -1536,6 +2107,11 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
           next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
           next.av_lambda != cur.av_lambda || next.keep_int8_blocks_mask != cur.keep_int8_blocks_mask ||
           next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||
