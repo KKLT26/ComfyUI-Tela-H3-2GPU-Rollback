@@ -125,13 +125,13 @@ Forces `os::prefers_nvme_spill()` to trigger whenever unborrowed VRAM exceeds ti
 | Group | Parallel / LoRA / Cache | Pre-M2.7 Ready | **M2.7 Ready** | Pre-M2.7 `/free` | **M2.7 `/free` (`spill`)** | Pre-M2.7 `after_free` (`load`) | **M2.7 `after_free` (`load`)** | **Combined `free + after_free`** |
 |---|---|---:|---:|---:|---:|---|---|---|
 | **A** | `tp2` `:branch` | `72.64s` | `122.62s` | `91.38s` | **`3.77s` (`0.0 MiB`, `-95.9%`)** | `301.30s` (`83.24s`) | **`266.85s` (`54.79s`)** | `392.68s -> 270.62s` (**`-31.1%`**) |
-| **B** | `tp2` FP32 `:fold` (`miss` build) | `196.05s` | `247.18s`* | `87.66s` | **`1.34s` (`0.0 MiB`, `-98.5%`)** | `276.67s` (`~85s`) | **`204.03s` (`3.69s`)** | `364.33s -> 205.37s` (**`-43.6%`**) |
-| **B_hit** | `tp2` FP32 `:fold` (`hit` restart) | `196.05s` | **`15.34s` (`-92.2%`, `12.8×`)** | `87.66s` | **`1.34s` (`0.0 MiB`, `-98.5%`)** | `276.67s` (`~85s`) | **`190.72s` (`3.88s`)** | `364.33s -> 192.06s` (**`-47.3%`**) |
-| **C** | `sp2` `:branch` | `79.09s` | `196.11s` | `97.93s` | **`1.14s` (`0.0 MiB`, `-98.8%`)** | `310.63s` (`~89s`) | `313.00s` (`80.99s`) | `408.56s -> 314.14s` (**`-23.1%`**) |
-| **D** | `sp2` FP32 `:fold` (`miss` build) | `208.08s` | `266.03s`* | `99.66s` | **`0.77s` (`0.0 MiB`, `-99.2%`)** | `290.21s` (`~90s`) | **`186.99s` (`3.95s`)** | `389.87s -> 187.76s` (**`-51.8%`**) |
-| **D_hit** | `sp2` FP32 `:fold` (`hit` restart) | `208.08s` | **`38.97s` (`-81.3%`, `5.3×`)** | `99.66s` | **`0.78s` (`0.0 MiB`, `-99.2%`)** | `290.21s` (`~90s`) | **`220.14s` (`26.57s`)** | `389.87s -> 220.92s` (**`-43.3%`**) |
+| **B** | `tp2` FP32 `:fold` (`miss` build) | `196.05s` | `247.18s`* | `87.66s` | **`1.34s` (`0.0 MiB`, `-98.5%`)** | `276.67s` (`86.25s`) | **`204.03s` (`3.69s`)** | `364.33s -> 205.37s` (**`-43.6%`**) |
+| **B_hit** | `tp2` FP32 `:fold` (`hit` restart) | `196.05s` | **`15.34s` (`-92.2%`, `12.8×`)** | `87.66s` | **`1.34s` (`0.0 MiB`, `-98.5%`)** | `276.67s` (`86.25s`) | **`190.72s` (`3.88s`)** | `364.33s -> 192.06s` (**`-47.3%`**) |
+| **C** | `sp2` `:branch` | `79.09s` | `196.11s` | `97.93s` | **`1.14s` (`0.0 MiB`, `-98.8%`)** | `310.63s` (`97.57s`) | `313.00s` (`80.99s`) | `408.56s -> 314.14s` (**`-23.1%`**) |
+| **D** | `sp2` FP32 `:fold` (`miss` build) | `208.08s` | `266.03s`* | `99.66s` | **`0.77s` (`0.0 MiB`, `-99.2%`)** | `290.21s` (`100.10s`) | **`186.99s` (`3.95s`)** | `389.87s -> 187.76s` (**`-51.8%`**) |
+| **D_hit** | `sp2` FP32 `:fold` (`hit` restart) | `208.08s` | **`38.97s` (`-81.3%`, `5.3×`)** | `99.66s` | **`0.78s` (`0.0 MiB`, `-99.2%`)** | `290.21s` (`100.10s`) | **`220.14s` (`26.57s`)** | `389.87s -> 220.92s` (**`-43.3%`**) |
 
-> *Honest note on one-time cold build (`B` `247.18s`, `D` `266.03s`)*: First-time `.telafold` construction includes a one-time `100%` full-checkpoint digest (`31.87s` / `44.76s` over `19.53 GiB`) plus writing the deduplicated `~18 GiB` `.telafold` file to disk. This one-time overhead is amortized immediately on the first restart (`15.34s` / `38.97s` via stat-indexed digest hit) and on every single `POST /free` + restore cycle (`-169s` to `-202s` saved per cycle).
+> *Honest note on one-time cold build (`B` `247.18s`, `D` `266.03s`) & `D_hit` `after_free` (`26.57s`)*: First-time `.telafold` construction includes a one-time `100%` full-checkpoint digest (`31.87s` / `44.76s` over `19.53 GiB`) plus writing the deduplicated `~18 GiB` `.telafold` file to disk. This one-time overhead is amortized immediately on the first restart (`15.34s` / `38.97s` via stat-indexed digest hit) and on every single `POST /free` + restore cycle (`-169s` to `-202s` saved per cycle). In `D_hit`, loading the Video VAE during `first` (`45.43s`) evicted part of the `18 GiB` `.telafold` Linux page cache under 30 GiB host RAM, causing a `26.57s` disk re-read on `after_free` (still `-43.3%` faster end-to-end than pre-M2.7).
 
 ### 5.2 Warm Steady-State Performance & Profiler Step 3 Breakdown (Physical 2× T4)
 
