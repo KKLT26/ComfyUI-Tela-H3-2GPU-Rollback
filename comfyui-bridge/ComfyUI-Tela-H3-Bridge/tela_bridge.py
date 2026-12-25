@@ -10,6 +10,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -1245,21 +1246,23 @@ def _detect_host_ram_gib() -> float:
 
 
 def _resolve_ram_budget_and_spill() -> tuple[str | None, str | None]:
-    """Protect <=64 GiB hosts from dual-process RAM paging (tela + ComfyUI Qwen3-VL).
+    """Protect <=64 GiB hosts from dual-process RAM paging (tela + ComfyUI Qwen3-VL) without starving 64 GiB streaming.
 
-    When host RAM <= 72 GiB and spill disk has >= 24 GiB free, automatically pass
-    `--ram-budget 4gb --spill-dir <ComfyUI/temp/tela_spill>` so `/free` spills parked
-    DiT weights sequentially to NVMe instead of committing ~25 GiB private RAM.
-    Override via `TELA_RAM_BUDGET` (`off`/`auto`/e.g. `8gb`) and `TELA_SPILL_DIR`.
+    Tiered auto defaults when spill disk has >= 24 GiB free:
+      - Host RAM > 72 GiB (96/128 GiB): unlimited (no `--ram-budget`).
+      - 48 GiB <= Host RAM <= 72 GiB (64 GiB): `--ram-budget 12gb` — holds up to ~35 streamed DiT blocks
+        in RAM (avoiding per-step NVMe thrashing during 10s high-res) while keeping headroom for Qwen3-VL + OS.
+      - Host RAM < 48 GiB (<=32 GiB): `--ram-budget 4gb` — aggressively spills parked weights to NVMe.
+    Override via `TELA_RAM_BUDGET` (`off`/`none`/`0`/`auto`/e.g. `8gb`/`16gb`) and `TELA_SPILL_DIR`.
     """
     env_budget = os.environ.get("TELA_RAM_BUDGET", "").strip()
     env_spill = os.environ.get("TELA_SPILL_DIR", "").strip().strip('"')
     low = env_budget.lower()
-    if low in ("off", "none", "0", "auto"):
+    if low in ("off", "none", "0"):
         return None, (env_spill or None)
 
     spill_dir = Path(env_spill) if env_spill else (Path(folder_paths.get_temp_directory()) / "tela_spill")
-    if env_budget:
+    if env_budget and low != "auto":
         try:
             spill_dir.mkdir(parents=True, exist_ok=True)
         except Exception:
@@ -1268,18 +1271,20 @@ def _resolve_ram_budget_and_spill() -> tuple[str | None, str | None]:
 
     ram_gib = _detect_host_ram_gib()
     if 0.0 < ram_gib <= 72.0:
+        tier_budget = "12gb" if ram_gib >= 48.0 else "4gb"
         try:
             spill_dir.mkdir(parents=True, exist_ok=True)
             free_gib = shutil.disk_usage(str(spill_dir)).free / (1024.0 ** 3)
             if free_gib >= 24.0:
                 logger.info(
                     "[TelaBridge] Host RAM %.1f GiB <= 72 GiB (spill disk %.1f GiB free): "
-                    "enabling --ram-budget 4gb --spill-dir %s",
+                    "enabling --ram-budget %s --spill-dir %s",
                     ram_gib,
                     free_gib,
+                    tier_budget,
                     spill_dir,
                 )
-                return "4gb", str(spill_dir)
+                return tier_budget, str(spill_dir)
         except Exception as exc:
             logger.warning("[TelaBridge] Could not prepare spill dir %s: %s", spill_dir, exc)
     return None, (env_spill or None)
@@ -1652,6 +1657,10 @@ def _ensure_managed_tela_serve(
     models_dir = str(Path(folder_paths.models_dir).resolve())
     resolved_video_vae_decode = _resolve_managed_video_vae_decode(prompt)
     ram_budget_arg, spill_dir_arg = _resolve_ram_budget_and_spill()
+    vram_budget_env = os.environ.get("TELA_VRAM_BUDGET", "").strip()
+    if vram_budget_env and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?\s*(?:gb|gib|mb|mib|g|m)?", vram_budget_env, re.IGNORECASE):
+        logger.warning("[TelaBridge] Ignoring invalid TELA_VRAM_BUDGET=%r", vram_budget_env)
+        vram_budget_env = ""
 
     fold_cache_env = os.environ.get("TELA_FOLD_CACHE", "").strip().lower()
     fold_cache_dir_env = os.environ.get("TELA_FOLD_CACHE_DIR", "").strip()
@@ -1701,6 +1710,7 @@ def _ensure_managed_tela_serve(
             spark,
             ram_budget_arg or "",
             spill_dir_arg or "",
+            vram_budget_env,
             host_bounce_env,
             tp_transport_env,
             tp_chunk_mb_env,
@@ -1784,6 +1794,8 @@ def _ensure_managed_tela_serve(
             cmd += ["--ram-budget", ram_budget_arg]
         if spill_dir_arg:
             cmd += ["--spill-dir", spill_dir_arg]
+        if vram_budget_env:
+            cmd += ["--vram-budget", vram_budget_env]
 
         log_dir = Path(folder_paths.get_temp_directory())
         log_dir.mkdir(parents=True, exist_ok=True)
