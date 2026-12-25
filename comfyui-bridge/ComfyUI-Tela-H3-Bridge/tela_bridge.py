@@ -595,8 +595,12 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
                 video_rows_t = (1.0 - m * sigma_v).clamp(max=t_pin_v).detach().cpu().contiguous()
 
         audio_rows_t = None
-        if audio_denoise_mask is not None:
-            m = audio_denoise_mask[0, 0].to(torch.float32).reshape(-1)
+        if audio_denoise_mask is not None and audio_x is not None and audio_t > 0:
+            am = audio_denoise_mask[0, 0].to(torch.float32)
+            a_streams = int(audio_x.shape[2])
+            if am.ndim == 2 and tuple(am.shape) != (a_streams, audio_t):
+                am = am.expand(a_streams, audio_t)
+            m = am.reshape(-1)
             if not bool((m >= 1.0 - 1e-3).all()):
                 sigma_a = 1.0 - t_a
                 audio_rows_t = (1.0 - m * sigma_a).clamp(max=t_pin_a).detach().cpu().contiguous()
@@ -1521,6 +1525,62 @@ def _resolve_managed_video_vae_decode(prompt: dict[str, Any] | None = None) -> s
     return ""
 
 
+def _resolve_parallel_mode(parallel_mode: str, resolved_tp: str, log: bool = True) -> str:
+    """Resolve managed 2-GPU parallel mode: `'single'`, `'tp2'`, or `'sp2'`.
+
+    Under `parallel_mode == 'auto'` on a physical 2-GPU pair (`',' in resolved_tp`):
+    - Both GPUs >= 20 GiB total VRAM (e.g. 2x 2080 Ti 22GB / 3090 / 4090 / 5090) -> `'sp2'`
+      (50/50 full block residency + 58% less PCIe activation traffic).
+    - Either GPU < 20 GiB (e.g. 2x T4 15GB / 4060 Ti 16GB / 4080 16GB) -> `'tp2'`
+      (50/50 full block residency via weight sharding).
+    """
+    if resolved_tp != "emulate2" and "," not in resolved_tp:
+        return "single"
+
+    raw = str(parallel_mode or "auto").strip().lower()
+    if raw == "auto":
+        env_pm = os.environ.get("TELA_PARALLEL_MODE", "").strip().lower()
+        if env_pm in ("tp2", "tp", "sp2", "sp"):
+            raw = env_pm
+    if raw in ("sp2", "sp"):
+        return "sp2"
+    if raw in ("tp2", "tp"):
+        return "tp2"
+
+    if resolved_tp == "emulate2":
+        return "tp2"
+
+    parts = [p.strip() for p in resolved_tp.split(",") if p.strip()]
+    if len(parts) == 2 and all(p.isdigit() for p in parts) and torch.cuda.is_available():
+        try:
+            d0, d1 = int(parts[0]), int(parts[1])
+            cnt = int(torch.cuda.device_count())
+            if 0 <= d0 < cnt and 0 <= d1 < cnt:
+                v0 = float(getattr(torch.cuda.get_device_properties(d0), "total_memory", 0) or 0) / (1024.0 ** 3)
+                v1 = float(getattr(torch.cuda.get_device_properties(d1), "total_memory", 0) or 0) / (1024.0 ** 3)
+                if min(v0, v1) >= 20.0:
+                    if log:
+                        logger.info(
+                            "[TelaBridge] parallel_mode='auto' selected SP2 (--sp-devices %s): "
+                            "min VRAM %.1f GiB >= 20 GiB (50/50 resident + 58%% less PCIe traffic).",
+                            resolved_tp,
+                            min(v0, v1),
+                        )
+                    return "sp2"
+                if log:
+                    logger.info(
+                        "[TelaBridge] parallel_mode='auto' selected TP2 (--tp-devices %s): "
+                        "min VRAM %.1f GiB < 20 GiB (prioritizing 50/50 weight residency).",
+                        resolved_tp,
+                        min(v0, v1),
+                    )
+                return "tp2"
+        except Exception as exc:
+            if log:
+                logger.warning("[TelaBridge] Failed to query VRAM for parallel_mode='auto' (%s); defaulting to TP2", exc)
+    return "tp2"
+
+
 def _ensure_managed_tela_serve(
     tela_url: str,
     tp_devices: str,
@@ -1530,6 +1590,7 @@ def _ensure_managed_tela_serve(
     prompt: dict[str, Any] | None,
     unique_id: Any,
     timeout_s: float = 600.0,
+    parallel_mode: str = "auto",
 ) -> tuple[bool, str, int, tuple[int, int] | None]:
     """Silently launch `tela.exe serve` in the background (CREATE_NO_WINDOW) if not already running.
 
@@ -1545,8 +1606,9 @@ def _ensure_managed_tela_serve(
     exe = _find_tela_binary()
     ckpt, loras = _extract_upstream_model_and_loras(prompt, unique_id)
 
-    # Resolve GPU topology (homogeneous TP vs heterogeneous Split Mode under auto)
+    # Resolve GPU topology (homogeneous TP/SP vs heterogeneous Split Mode under auto)
     resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=True)
+    resolved_parallel = _resolve_parallel_mode(parallel_mode, resolved_tp, log=True)
     has_any_binder = isinstance(prompt, dict) and any(
         isinstance(v, dict) and str(v.get("class_type") or "") in ("TelaH3SplitDeviceBind", "SelectCLIPDevice", "SelectVAEDevice")
         for v in prompt.values()
@@ -1626,7 +1688,8 @@ def _ensure_managed_tela_serve(
             return "0" if env_raw == "0" else "1"
         return "1" if env_raw == "1" else "0"
 
-    def _make_cfg(cur_tp: str, cur_lora_specs: list[str]) -> tuple[Any, ...]:
+    def _make_cfg(cur_tp: str, cur_lora_specs: list[str], cur_parallel: str | None = None) -> tuple[Any, ...]:
+        eff_par = cur_parallel if cur_parallel is not None else _resolve_parallel_mode(parallel_mode, cur_tp, log=False)
         return (
             str(exe) if exe else "",
             models_dir,
@@ -1634,6 +1697,7 @@ def _ensure_managed_tela_serve(
             resolved_video_vae_decode,
             tuple(cur_lora_specs),
             cur_tp,
+            eff_par,
             spark,
             ram_budget_arg or "",
             spill_dir_arg or "",
@@ -1646,13 +1710,14 @@ def _ensure_managed_tela_serve(
         )
 
     lora_specs = _build_lora_specs(resolved_tp)
-    desired_cfg = _make_cfg(resolved_tp, lora_specs)
+    desired_cfg = _make_cfg(resolved_tp, lora_specs, resolved_parallel)
 
     def _launch_once(
         cur_tp: str,
         cur_lora_specs: list[str],
         cur_cfg: tuple[Any, ...],
         auto_fallback: bool = False,
+        cur_parallel: str = "tp2",
     ) -> None:
         global _ATEXIT_REGISTERED
         assert exe is not None
@@ -1682,13 +1747,27 @@ def _ensure_managed_tela_serve(
             cmd += ["--lora", spec]
         if cur_tp == "emulate2":
             child_env.pop("TELA_TP_DEVICES", None)
-            cmd += ["--tp-emulate", "2"]
+            child_env.pop("TELA_SP_DEVICES", None)
+            if cur_parallel == "sp2":
+                child_env.pop("TELA_TP_EMULATE", None)
+                cmd += ["--sp-emulate", "2"]
+            else:
+                child_env.pop("TELA_SP_EMULATE", None)
+                cmd += ["--tp-emulate", "2"]
         elif "," in cur_tp:
             child_env.pop("TELA_TP_EMULATE", None)
-            cmd += ["--tp-devices", cur_tp]
+            child_env.pop("TELA_SP_EMULATE", None)
+            if cur_parallel == "sp2":
+                child_env.pop("TELA_TP_DEVICES", None)
+                cmd += ["--sp-devices", cur_tp]
+            else:
+                child_env.pop("TELA_SP_DEVICES", None)
+                cmd += ["--tp-devices", cur_tp]
         else:
             child_env.pop("TELA_TP_DEVICES", None)
+            child_env.pop("TELA_SP_DEVICES", None)
             child_env.pop("TELA_TP_EMULATE", None)
+            child_env.pop("TELA_SP_EMULATE", None)
             cmd += ["--device", cur_tp or "0", "--tp-devices", "off"]
         if host_bounce_env:
             cmd += ["--tp-host-bounce", "on"]
@@ -1845,18 +1924,19 @@ def _ensure_managed_tela_serve(
             _evict_comfy_vram_for_tela()
 
     try:
-        _launch_once(resolved_tp, lora_specs, desired_cfg)
+        _launch_once(resolved_tp, lora_specs, desired_cfg, cur_parallel=resolved_parallel)
         return True, resolved_tp, expected_tp_world, split_plan
     except RuntimeError as exc:
-        # Automatic single-GPU retry when auto-selected 2-GPU TP fails on startup
+        # Automatic single-GPU retry when auto-selected 2-GPU TP/SP fails on startup
         if tp_devices == "auto" and resolved_tp == "0,1" and "missing" not in str(exc).lower():
             logger.warning(
-                "[TelaBridge] Auto-selected 2-GPU TP ('0,1') failed on startup (%s). Retrying single-GPU ('0')...",
+                "[TelaBridge] Auto-selected 2-GPU %s ('0,1') failed on startup (%s). Retrying single-GPU ('0')...",
+                resolved_parallel.upper(),
                 exc,
             )
             fb_loras = _build_lora_specs("0")
-            fb_cfg = _make_cfg("0", fb_loras)
-            _launch_once("0", fb_loras, fb_cfg, auto_fallback=True)
+            fb_cfg = _make_cfg("0", fb_loras, "single")
+            _launch_once("0", fb_loras, fb_cfg, auto_fallback=True, cur_parallel="single")
             return True, "0", 1, None
         raise
 
@@ -1928,6 +2008,18 @@ class TelaH3RemoteModelLoader:
             },
             "optional": {
                 "native_model": ("MODEL", {"lazy": True}),
+                "parallel_mode": (
+                    ["auto", "tp2", "sp2"],
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "2-GPU parallelism for auto-launched tela serve: "
+                            "auto (SP2 on >=20 GiB pairs such as 2x 2080 Ti 22GB / 3090 / 4090 / 5090 for 58% less PCIe traffic; "
+                            "TP2 on <20 GiB pairs such as 2x T4 / 4060 Ti 16GB for full 50/50 weight residency), "
+                            "tp2 (force Megatron Tensor Parallel), sp2 (force Ulysses Sequence Parallel)."
+                        ),
+                    },
+                ),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -1954,6 +2046,7 @@ class TelaH3RemoteModelLoader:
         sigma_shift_audio: float = 3.0,
         timeout_s: float = 600.0,
         native_model=None,
+        parallel_mode: str = "auto",
         prompt=None,
         unique_id=None,
     ):
@@ -1989,6 +2082,8 @@ class TelaH3RemoteModelLoader:
             os.environ.get("TELA_FOLD_CACHE", "").strip().lower(),
             os.environ.get("TELA_FOLD_CACHE_DIR", "").strip(),
             os.environ.get("TELA_VIDEO_VAE_DECODE", "").strip(),
+            os.environ.get("TELA_PARALLEL_MODE", "").strip().lower(),
+            str(parallel_mode or "auto").strip().lower(),
             _resolve_managed_video_vae_decode(prompt if has_prompt_graph else None),
         )
         if backend == "auto":
@@ -2017,6 +2112,7 @@ class TelaH3RemoteModelLoader:
         sigma_shift_audio: float = 3.0,
         timeout_s: float = 600.0,
         native_model=None,
+        parallel_mode: str = "auto",
         prompt=None,
         unique_id=None,
     ):
@@ -2046,6 +2142,7 @@ class TelaH3RemoteModelLoader:
         sigma_shift_audio: float = 3.0,
         timeout_s: float = 600.0,
         native_model=None,
+        parallel_mode: str = "auto",
         prompt=None,
         unique_id=None,
     ):
@@ -2094,6 +2191,7 @@ class TelaH3RemoteModelLoader:
                 prompt=prompt,
                 unique_id=unique_id,
                 timeout_s=timeout_s,
+                parallel_mode=parallel_mode,
             )
         else:
             _resolved_tp, expected_tp_world, split_plan = _resolve_tp_topology_detail(tp_devices, log=False)

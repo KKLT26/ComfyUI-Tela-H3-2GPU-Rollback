@@ -47,7 +47,7 @@ from pathlib import Path
 
 RELEASE_BRANCH = os.environ.get("TELA_RELEASE_BRANCH", "feat/v0.5.0-vae-parallel")
 RELEASE_REF = os.environ.get("TELA_RELEASE_REF", RELEASE_BRANCH)
-EXPECTED_PATCH_SHA256 = "09358df0513de59533438f1c7c4ce45d2a1922d317cd22b53038f16d78f17d5a"
+EXPECTED_PATCH_SHA256 = "2964a25f6e7cfedf18c967c9f528f9964e52a7a96c23096df1acf621abd9731d"
 UPSTREAM_COMMIT = "3fe81c8"
 
 WORK = Path("/kaggle/working/vae_parallel_bench")

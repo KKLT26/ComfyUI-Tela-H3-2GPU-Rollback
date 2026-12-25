@@ -30,7 +30,7 @@ index 07b0ca3..7fb9b25 100644
  if(TARGET CUDA::nvml)
 diff --git a/native/apps/bench/p2p_bench.cu b/native/apps/bench/p2p_bench.cu
 new file mode 100644
-index 0000000..604bd8d
+index 0000000..6ca0a38
 --- /dev/null
 +++ b/native/apps/bench/p2p_bench.cu
 @@ -0,0 +1,2008 @@
@@ -513,7 +513,7 @@ index 0000000..604bd8d
 +  };
 +
 +  std::printf("======================================================================\n");
-+  std::printf("                 Tela Dual GPU Diagnostics (v0.4.0-beta.1)\n");
++  std::printf("                     Tela Dual GPU Diagnostics (v0.5.0)\n");
 +  std::printf("======================================================================\n");
 +  std::printf("  OS / Driver     : %s | NVIDIA %s (%s)\n", detect_os_label().c_str(), nvml.driver_version().c_str(),
 +              p0.tccDriver ? "TCC" : "WDDM/Standard");
@@ -3788,7 +3788,7 @@ index 135e3f1..a8dc71c 100644
  void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
 diff --git a/native/src/kernels/common/peer_comm.cu b/native/src/kernels/common/peer_comm.cu
 new file mode 100644
-index 0000000..0945dde
+index 0000000..c25528d
 --- /dev/null
 +++ b/native/src/kernels/common/peer_comm.cu
 @@ -0,0 +1,1768 @@
@@ -4112,22 +4112,22 @@ index 0000000..0945dde
 +        mode_ = PeerMode::p2p;
 +      } else {
 +        log("[tela:tp]",
-+            std::format("P2P enable/probe failed between GPU {} and GPU {} ({}); falling back to host_bounce",
++            std::format("P2P enable/probe failed between GPU {} and GPU {} ({}); falling back to host_exchange",
 +                        dev0_, dev1_, p2p_err != cudaSuccess ? cudaGetErrorString(p2p_err) : "data mismatch"));
 +        can_p2p_ = false;
-+        mode_ = PeerMode::host_bounce;
++        mode_ = PeerMode::host_exchange;
 +      }
++    } else if (transport == PeerTransport::host_bounce) {
++      mode_ = PeerMode::host_bounce;
 +    } else if (transport == PeerTransport::host_pipeline) {
 +      mode_ = PeerMode::host_pipeline;
-+    } else if (transport == PeerTransport::host_exchange) {
-+      mode_ = PeerMode::host_exchange;
 +    } else {
 +      if (transport == PeerTransport::p2p && !can_p2p_) {
 +        log("[tela:tp]",
-+            std::format("P2P requested but unavailable between GPU {} and GPU {}; falling back to host_bounce",
++            std::format("P2P requested but unavailable between GPU {} and GPU {}; falling back to host_exchange",
 +                        dev0_, dev1_));
 +      }
-+      mode_ = PeerMode::host_bounce;
++      mode_ = PeerMode::host_exchange;
 +    }
 +  }
 +

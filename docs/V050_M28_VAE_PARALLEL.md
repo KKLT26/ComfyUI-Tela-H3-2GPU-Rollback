@@ -92,10 +92,30 @@ Both warm (`prompt_cache=hit`) runs on identical checkpoint, seed `42`, `--vram-
 
 ---
 
-## 4. Patch & Integrity Summary
+## 4. v0.5.0 Out-of-the-Box Finalization (Transport Default, Bridge SP2 & Bidirectional Pure-Latent Bridge)
+
+In addition to M2.8 dual-GPU Video VAE parallel decode and `/v1/h3/vae_decode`, three zero-regression usability & capability upgrades are bundled for the `v0.5.0` release:
+
+1. **Non-P2P `Auto` Transport Defaults to `host_exchange`** (`native/src/kernels/common/peer_comm.cu`, `p2p_bench.cu` banner updated to `v0.5.0`):
+   - When CUDA P2P is unavailable or fails roundtrip probing (typical Windows consumer dual-GPU setups), `PeerTransport::auto_` now selects `PeerMode::host_exchange` instead of `host_bounce` (`~1.44×–1.49×` faster PCIe AllReduce/SP2 out of the box with zero env vars; explicit `--tp-transport host_bounce` and `--tp-host-bounce on` remain fully preserved).
+2. **ComfyUI Bridge Managed `SP2` Launch (`parallel_mode`)** (`tela_bridge.py`):
+   - Added backward-compatible optional input `parallel_mode: ["auto", "tp2", "sp2"]` on `TelaH3RemoteModelLoader` (kept in `"optional"` so existing workflow JSON widget indices never shift) plus `TELA_PARALLEL_MODE` env override.
+   - Under `"auto"` on homogeneous physical 2-GPU pairs: `min(vram0, vram1) >= 20 GiB` (e.g., dual 2080 Ti 22GB / 3090 / 4090 / 5090) automatically launches `--sp-devices 0,1` (**SP2**, 50/50 full residency + **-58% PCIe traffic**); `< 20 GiB` (e.g., dual T4 15GB / 4060 Ti 16GB) launches `--tp-devices 0,1` (**TP2**). Also fixed stereo `audio_denoise_mask` broadcast expansion (`[1, 1, 1, Ta]` -> `[2, Ta]`) inside `TelaRemoteMiniMaxH3Model._forward`.
+3. **Bidirectional Pure-Latent Shot Bridging (`bidirectional_bridge.py`, registered in `__init__.py`)**:
+   - **`MiniMaxH3BidirectionalBridgePrepare`** & **`MiniMaxH3BidirectionalBridgeSplice`**:
+     - Zero VAE decode/re-encode round trips: locks Shot A's tail and Shot B's head directly in raw H3 AV latent space via dual-end `noise_mask` (`VISUAL_COND_TIMESTEP=0.999` / `AUDIO_COND_TIMESTEP=1.0`), supporting live `LATENT` inputs or `.pt` / archived MP4 paths (`MiniMaxH3Archive17F` / `h3_multi_seg_v1`).
+     - Supports `22f (7 tok, recommended default)`, `5f (2 tok, compact)`, and `39f (12 tok, long-context)` anchors across `39f/56f/73f/90f/107f/124f` phase-aligned bridge durations, preserving H3's exact `mod 5` (`1, 4, 4, 4, 4`) temporal phase invariant so `A_prefix + bridge + B_suffix` splices directly in pure latent space for single-pass decode.
+   - **Real RTX 2080 Ti E2E GPU Verification (`--sp-emulate 2`, 4-step Euler, 320×192, 22f dual anchors, 73f bridge -> 175f pure-latent splice)**:
+     - Shot A (`73f`, `7.52s`) & Shot B (`73f`, `6.28s`) -> Dual-end locked 4-step SP2 bridge (`6.19s`, head/tail 7-tok anchors 100% preserved, free middle std `0.9296`) -> Pure-latent splice (`51f + 73f + 51f = 175f`, `52` video tok, `292` audio tok) -> One-shot 175f `/v1/h3/vae_decode` (`chunks=0..4|5..9`, `2267.1 ms` decode, `seam_ms = 0.7 ms`).
+     - Pixel fidelity vs independently decoded Shot A & Shot B: **`A_prefix (0..50) PSNR = ∞ dB`**, **`A_anchor (51..67) PSNR = ∞ dB`**, **`B_anchor (107..123) PSNR = ∞ dB`**, **`B_suffix (124..174) PSNR = ∞ dB`**.
+   - **Additional Unit & CUDA Checks**: SP2 Bridge + Bidirectional Bridge unit tests (**ALL PASS**), VAE Proxy unit tests (**12/12 PASS**), `p2p-bench.exe --test-sp2-comm` (**6/6 PASS**, `-58.3%` SP2 vs TP2 comm) + `--diag` (`host_exchange = 40.99 ms` vs `host_bounce = 59.79 ms`, `PASS`).
+
+---
+
+## 5. Patch & Integrity Summary
 
 - **Unified Patch**: [`tela-patch/tela_2gpu_tp_eval.patch`](../tela-patch/tela_2gpu_tp_eval.patch)
   - **Upstream Base**: `sfumato-ai/tela @ 3fe81c8` (`git apply --check` & `git apply`: **68 files changed, +12426 / -471 lines**, 8 new files verified)
-  - **SHA-256**: `09358df0513de59533438f1c7c4ce45d2a1922d317cd22b53038f16d78f17d5a`
-  - **Privacy Audit**: 0 leaks across `tela.exe`, `p2p-bench.exe`, `tela.dll`, patch, Bridge, scripts, and docs.
+  - **SHA-256**: `2964a25f6e7cfedf18c967c9f528f9964e52a7a96c23096df1acf621abd9731d`
+  - **Privacy Audit**: 0 leaks across `tela.exe`, `p2p-bench.exe`, `tela.dll`, patch, Bridge (including `bidirectional_bridge.py`), scripts, and docs.
 - **Next Validation Step**: Run [`scripts/kaggle_vae_parallel_bench.py`](../scripts/kaggle_vae_parallel_bench.py) on physical `2× Tesla T4` (Stage 0 Kaggle bootstrap + SM75 build + CUDA self-tests + Stage 1 `/v1/h3/vae_decode` 1-GPU vs 2-GPU across `t=12/14/17/22/27` + Stage 2 end-to-end 8-step 73f 672p `TP2 :fold` & `SP2 :fold` A/B with `.telafold` disk purge between TP2/SP2 and bit-exact warm MP4 SHA-256 check).
