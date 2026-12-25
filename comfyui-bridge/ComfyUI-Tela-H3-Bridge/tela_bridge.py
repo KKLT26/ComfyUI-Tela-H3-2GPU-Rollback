@@ -148,8 +148,8 @@ class TelaClient:
             except Exception as exc:
                 logger.warning("[TelaBridge] POST /free to %s failed: %s", self.base_url, exc)
                 return False
-            self.is_resident = False
             if status == 200:
+                self.is_resident = False
                 try:
                     info = json.loads(data.decode("utf-8"))
                     logger.info(

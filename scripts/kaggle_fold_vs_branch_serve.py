@@ -1131,6 +1131,30 @@ def main():
         f"- **D vs B (SP2 FP32 fold vs TP2 FP32 fold)**: Warm Wall `{pct(warm_med['D'][0], warm_med['B'][0])}` (`{warm_med['D'][0]:.2f}s` vs `{warm_med['B'][0]:.2f}s`), DiT `{pct(warm_med['D'][1], warm_med['B'][1])}` (`{warm_med['D'][1]:.2f}s` vs `{warm_med['B'][1]:.2f}s`)",
         f"- **D vs A (SP2 FP32 fold vs TP2 branch baseline)**: Warm Wall `{pct(warm_med['D'][0], warm_med['A'][0])}` (`{warm_med['D'][0]:.2f}s` vs `{warm_med['A'][0]:.2f}s`), DiT `{pct(warm_med['D'][1], warm_med['A'][1])}` (`{warm_med['D'][1]:.2f}s` vs `{warm_med['A'][1]:.2f}s`)",
         "",
+        "## 1b. M2.7 Fold Cache Restart (`hit`) & `/free` Lifecycle Summary",
+        "",
+        "| Group | Cache State | Ready (s) | `POST /free` (s) | `/free` Spill (MiB) | Post-`/free` Wall / Load / DiT (s) |",
+        "|---|---|---:|---:|---:|---|",
+    ])
+    for gid, _, _ in groups:
+        g = all_res["main"][gid]
+        af = g["phases"]["after_free"]
+        lines.append(
+            f"| **{gid}** | `{g.get('fold_cache_state') or 'n/a'}` | `{g['ready_s']:.2f}` | "
+            f"`{g.get('free_s', 0.0):.2f}` | `{g.get('free_spill_mib', 0.0):.1f}` | "
+            f"`{af['wall_s']:.2f}` / `{af['perf_load_s']:.2f}` / `{af['perf_dit_s']:.2f}` |"
+        )
+        rg = all_res.get("restart", {}).get(gid)
+        if rg:
+            raf = rg["phases"]["after_free"]
+            lines.append(
+                f"| **{gid}_hit** | `{rg.get('fold_cache_state') or 'hit'}` | **`{rg['ready_s']:.2f}`** | "
+                f"**`{rg.get('free_s', 0.0):.2f}`** | **`{rg.get('free_spill_mib', 0.0):.1f}`** | "
+                f"`{raf['wall_s']:.2f}` / `{raf['perf_load_s']:.2f}` / `{raf['perf_dit_s']:.2f}` |"
+            )
+
+    lines.extend([
+        "",
         "## 2. Profiler-ON Step 3 (Spark Sparse) Breakdown (ms)",
         "",
         "| Group | Step Wall | Comm | Weight Stream | QKV GEMM | OutProj | Spark Attn | MLP | LoRA | Unaccounted |",
