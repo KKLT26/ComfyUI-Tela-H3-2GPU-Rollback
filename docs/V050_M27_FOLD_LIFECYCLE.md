@@ -23,14 +23,18 @@ Prior physical 2× T4 validation of `TELA_H3_INT8_FOLD_FP32=1` (`feat/v0.5.0-fol
 ## 2. Architecture & Integrity Details
 
 ### 2.1 Deduplicated `.telafold` Cache (`native/src/models/h3/fold_cache.{h,cpp}`)
-- **Content-Addressed Key (SHA-256)**: Hashes format/algorithm version (`tela_h3_int8_fold_cache_v1`), layout (`single` / `tp2` / `sp2`), `fp32_enabled`, H3 dimensions, checkpoint fingerprint, optional overlay fingerprint, exact `:fold` LoRA order + float32 strength bits + full-file LoRA content hashes, and all 200 linear keys/shapes/seeds/factor byte sizes.
+- **Content-Addressed Key (`v2`, SHA-256)**: Hashes format/algorithm version (`tela_h3_int8_fold_cache_v2`), layout (`single` / `tp2` / `sp2`), `fp32_enabled`, H3 dimensions, **100% full-byte checkpoint content digest** (never partial sampling), full optional overlay digest, exact `:fold` LoRA order + float32 strength bits + 100% full-file LoRA digests, and all 200 linear keys/shapes/seeds/factor byte sizes.
+  - **Stat-Indexed Checkpoint Digest Cache (`.ckpt_digests/*.ckptdigest`)**: First run streams 100% of checkpoint bytes (`full_content_hash256`) and atomically persists OS file identity (`vol/dev`, `FileIndex/inode`, `size`, `mtime`, `ctime`) + digest + SHA-256 integrity footer; subsequent unchanged restarts look up the digest in `< 1 ms`, while any in-place edit or same-size swap invalidates the index and triggers full re-hashing. Set `TELA_FOLD_CACHE_STRICT_HASH=1` to force full 100%-byte re-hashing on every startup.
 - **SP2 Deduplication**: For `sp2`, `QKV` (`j=0`) stores separate rank-0 (`rank_mask=1`) and rank-1 (`rank_mask=2`) entries, while `OutProj / FC1 / FC2` (`j=1,2,3`) are stored **once** with `rank_mask=3` (`0b11`), keeping SP2 cache size at **`17.956 GiB`** instead of ~30.5 GiB.
+- **Cross-Process Serialization & Safe Temp Cleanup**: Per-key OS-kernel exclusive lock (`<key>.telafold.lock` via `LockFileEx` on Windows / `flock` on POSIX) serializes concurrent builders and re-checks `try_open_h3_fold_cache()` upon lock acquisition so peer processes immediately hit the newly built cache without duplicate folding. Stale temp sweeping (`sweep_stale_fold_temps`) parses owner PIDs and preserves `.telafold.tmp.<pid>.*` files belonging to any live process (`os::is_process_alive`).
 - **Atomic Persistence & Cap**: Written to a `.tmp` file, flushed with `os::sync_file`, and swapped via `os::atomic_replace`. Controlled via:
   - `TELA_FOLD_CACHE=1|0` (default `1`)
   - `TELA_FOLD_CACHE_DIR=<path>` (default `<tela_cache>/h3_fold_cache`)
   - `TELA_FOLD_CACHE_MAX_GB=<float>` (default `48` GiB LRU eviction + `2 GiB` free-space guard)
+  - `TELA_FOLD_CACHE_STRICT_HASH=1|0` (default `0`)
+- **Clear Hit vs Execution Logs**: `lora_fold` distinguishes fresh execution (`executed_fp32=200 bf16_fallback=0 cache=miss|off`) from cache hit (`cached_fp32=200 cached_bf16_fallback=0 executed_fp32=0 bf16_fallback=0 cache=hit`).
 - **Windows-Safe Corruption Recovery**:
-  - Header/key/size/table SHA-256 mismatch is discarded in `try_open_h3_fold_cache` and transparently rebuilt.
+  - Header/key/size/table SHA-256 mismatch is discarded in `try_open_h3_fold_cache` (`discarding invalid cache ...`) and transparently rebuilt.
   - Mid-payload bit flips throw `CorruptFoldCacheError` during `load_linear_from_fold_cache` (`fold_hash64` mismatch). Top-level `model::load()` drains the stream, resets BOTH ranks' `Heap`s (releasing every `borrowed_` `std::shared_ptr<const os::MappedFile>` so Windows `MapViewOfFile` releases the handle with zero `ERROR_SHARING_VIOLATION`), unlinks the corrupt `.telafold`, and rebuilds cleanly once.
 
 ### 2.2 Zero-Spill `POST /free` (`native/src/core/heap.cpp`, `dit_weights.cpp`, `pipeline.cpp`)
@@ -63,10 +67,10 @@ Prior physical 2× T4 validation of `TELA_H3_INT8_FOLD_FP32=1` (`feat/v0.5.0-fol
 
 Forces `os::prefers_nvme_spill()` to trigger whenever unborrowed VRAM exceeds tight RAM headroom (reproducing Kaggle / low-RAM spill conditions on local Windows):
 
-| Case (`--ram-budget 6gb`, TP2 FP32 Fold) | Ready | `eval1` | `POST /free` | Rank 0 `park_ms` / `spill_added` | Rank 1 `park_ms` / `spill_added` | `eval2` (restore+step) | Output Tensor SHA-256 |
-|---|---:|---:|---:|---|---|---:|---|
-| **`cache=off`** (`TELA_FOLD_CACHE=0`) | `48.33s` | `1.794s` | **`4.393s`** | `2137.4 ms` / **`7444.0 MiB`** | `2254.2 ms` / **`7814.0 MiB`** (`14.9 GiB` NVMe spill) | `5.020s` | `3a12ea1615fe9092` |
-| **`cache=hit`** (`.telafold` borrow) | **`16.93s`** | `1.827s` | **`0.190s` (`23.1×` faster)** | **`88.1 ms` / `0.0 MiB`** | **`100.7 ms` / `0.0 MiB`** (**`0.0 MiB` spill**) | `5.598s` | **`3a12ea1615fe9092` (EXACT)** |
+| Case (`--ram-budget 6gb`, TP2 FP32 Fold) | Ready | `eval1` | `POST /free` | `eval2` (restore+step) | **Combined `free + restore + eval2`** | Rank 0 / Rank 1 `spill_added` | Output Tensor SHA-256 |
+|---|---:|---:|---:|---:|---:|---|---|
+| **`cache=off`** (`TELA_FOLD_CACHE=0`) | `48.33s` | `1.794s` | `4.393s` | `5.020s` | **`9.413s`** | `7444.0 + 7814.0 = 15,258 MiB` (`14.9 GiB`) | `3a12ea1615fe9092` |
+| **`cache=hit`** (`.telafold` borrow) | **`16.93s` (`-65.0%`)** | `1.827s` | **`0.190s` (`-95.7%`, `23.1×`)** | `5.598s` (`+11.5%`) | **`5.788s` (`-38.5%`)** | **`0.0 + 0.0 = 0.0 MiB` (`-100%`)** | **`3a12ea1615fe9092` (EXACT)** |
 
 ### 3.3 Corrupt `.telafold` Cache Auto-Recovery (Windows)
 - **Payload 1-byte flip at 50% file offset (`tp2_corrupt_payload`)**: Passed Header+Table SHA-256, then caught deterministically on **Rank 1** (`fold_cache checksum mismatch at block=24 j=3 rank_mask=2`). Both ranks' heaps were reset to release all `MapViewOfFile` handles, corrupt `.telafold` was deleted cleanly on Windows, cache rebuilt in single pass (`ready=60.95s`), and output MP4 matched reference bit-for-bit (`dc7965a9c00db32d`).
@@ -88,14 +92,21 @@ Forces `os::prefers_nvme_spill()` to trigger whenever unborrowed VRAM exceeds ti
 - `p2p-bench.exe --test-sp2-comm --emulate`: **6/6 PASS** (`SP2 vs TP2 comm -58.1%`)
 - `p2p-bench.exe --test-gate-fuse --emulate`: **2/2 PASS**
 - `p2p-bench.exe --test-fc2-overlap --emulate`: **4/4 PASS** (`stress_fail=(0,0)/30 abort_recover=PASS`)
-- `tela_bridge.py`: `py_compile` + 6 managed launch cases (`auto`/`branch`/`fold`/`fold_legacy`/env override/timeout clamping) + `IS_CHANGED` invalidation + `INPUT_TYPES` backward compatibility **ALL PASS**.
+- `tela_bridge.py`: `py_compile` + 6 managed launch cases (`auto`/`branch`/`fold`/`fold_legacy`/env override/timeout clamping) + `IS_CHANGED` invalidation + `INPUT_TYPES` backward compatibility + initial `/free` double-failure retry/warning/shared `is_resident=True` recovery **ALL PASS**.
+
+### 3.6 Post-Review Hardening Verification (3 P1 + 3 P2 End-to-End on RTX 2080 Ti)
+- **P1-1 (`scripts/kaggle_fold_vs_branch_serve.py`)**: Verified `cleanup_stale_spills()` sweeps only `CACHE_DIR/spill/shard_*.spill` while preserving `.telafold` caches; `validate_start()` rejects `executed_fp32=0 bf16_fallback=200` and `cached_bf16_fallback=1`, while validating both `miss` (`executed_fp32=200 bf16_fallback=0`) and `hit` (`cached_fp32=200 cached_bf16_fallback=0 executed_fp32=0 bf16_fallback=0`); added `run_checked_group()` for separate-process restart cache-hit verification.
+- **P1-2 (Full 100%-Byte Checkpoint Digest + Strict Hash)**: Copied the full `19.53 GiB` INT8 checkpoint and flipped **1 single byte at 17% offset (`3,564,964,941`, outside the former 4×256 KiB windows)** — `tela.exe` computed a brand-new key (`40e8596eea74` vs `92594aac63af`, `cache=miss`, **0 false cache hit**). Verified `.ckpt_digests/*.ckptdigest` stat-indexed reuse on unchanged restarts and `TELA_FOLD_CACHE_STRICT_HASH=1` full re-hash producing the exact same key (`cache=hit`, `strict_rehit=37.02s`).
+- **P1-3 (Cross-Process Build Lock + Safe Temp Sweeping)**: Launched two simultaneous `tela.exe serve` processes (`race_A` + `race_B`) on an empty cache dir with planted live-PID and dead-PID `.telafold.tmp.*` files. One process acquired `FoldKeyLock` and built (`cache=miss`, `ready=64.22s`), while the peer waited (`waiting for another process building cache ...`) and immediately hit (`cache=hit`, `ready=70.37s`); live-PID temp file survived untouched and dead-PID temp file was swept.
+- **P2-1 (Bridge Initial `/free` Failure Handling)**: `_ensure_managed_tela_serve()` checks `free_vram()`, retries once on failure, logs an explicit warning, and keeps shared `is_resident=True` so ComfyUI's VRAM hook retries automatically on demand (unit-tested with simulated `free_vram() -> False`).
+- **P2-2 & P2-3 (Hit Log Semantics & Header Corrupt Re-Hit)**: Confirmed `cache=hit` logs `cached_fp32=200 cached_bf16_fallback=0 executed_fp32=0 bf16_fallback=0 cache=hit`; verified header 1-byte flip triggers `discarding invalid cache` -> `cache=miss` rebuild (`53.42s`) -> subsequent fresh process restart `cache=hit`.
 
 ---
 
 ## 4. Patch & Privacy Audit
 - **Base upstream commit**: `3fe81c8`
 - **Unified patch**: `tela-patch/tela_2gpu_tp_eval.patch`
-  - **64 files changed** (`11,317` insertions, `436` deletions), including **8 new files** (`p2p_bench.cu`, `h3_profiler.{h,cpp}`, `peer_comm.{h,cu}`, `dit_tp.h`, `fold_cache.{h,cpp}`).
-  - **SHA-256**: `ef9b86d8a21b3e6453cdc8771d4175ede0f0bb94dc44dddcc55e0699a4e4184e`
+  - **64 files changed** (`11,661` insertions, `436` deletions), including **8 new files** (`p2p_bench.cu`, `h3_profiler.{h,cpp}`, `peer_comm.{h,cu}`, `dit_tp.h`, `fold_cache.{h,cpp}`).
+  - **SHA-256**: `05d356901af69151607293384944a0d3d2bb5d995dbd2ba8a268458b57c97b64`
   - Verified clean `git apply --check` and `git apply` onto a fresh `git archive` of `3fe81c8`.
 - **Privacy audit**: `0` personal paths/usernames/identifiers across `tela.exe`, `p2p-bench.exe`, `tela.dll`, `tela_2gpu_tp_eval.patch`, `tela_bridge.py`, `kaggle_fold_vs_branch_serve.py`, and this document.

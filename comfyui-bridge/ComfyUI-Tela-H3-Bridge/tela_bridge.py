@@ -1647,12 +1647,34 @@ def _ensure_managed_tela_serve(
                 if auto_free_vram and not split_isolated:
                     # Park immediately so Qwen3-VL encodes with full GPU 0 VRAM on the first prompt.
                     t_free0 = time.perf_counter()
-                    TelaClient(base_url, timeout_s=initial_free_timeout_s, auto_free_vram=True).free_vram()
-                    logger.info(
-                        "[TelaBridge] Initial /free completed in %.2fs (timeout=%.0fs)",
-                        time.perf_counter() - t_free0,
-                        initial_free_timeout_s,
+                    free_cli = _register_client(
+                        TelaClient(base_url, timeout_s=initial_free_timeout_s, auto_free_vram=True)
                     )
+                    free_ok = bool(free_cli.free_vram())
+                    if not free_ok:
+                        logger.warning(
+                            "[TelaBridge] Initial /free failed after %.2fs (timeout=%.0fs); retrying once...",
+                            time.perf_counter() - t_free0,
+                            initial_free_timeout_s,
+                        )
+                        free_ok = bool(free_cli.free_vram())
+                    if free_ok:
+                        logger.info(
+                            "[TelaBridge] Initial /free completed in %.2fs (timeout=%.0fs)",
+                            time.perf_counter() - t_free0,
+                            initial_free_timeout_s,
+                        )
+                    else:
+                        # Keep shared client marked resident so ComfyUI's VRAM hook retries /free on demand.
+                        free_cli.is_resident = True
+                        logger.warning(
+                            "[TelaBridge] WARNING: Initial /free failed twice (%.2fs, timeout=%.0fs). "
+                            "DiT weights may remain resident in GPU VRAM until the next VRAM hook retry; "
+                            "if text encoding OOMs, raise timeout_s or free VRAM manually. Check log: %s",
+                            time.perf_counter() - t_free0,
+                            initial_free_timeout_s,
+                            log_path,
+                        )
                 elif split_isolated and split_plan is not None:
                     logger.info(
                         "[TelaBridge] Split Mode isolated (DiT=GPU%d, Aux=GPU%d): skipping initial /free so DiT stays permanently hot.",

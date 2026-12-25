@@ -10292,7 +10292,7 @@ index 0000000..537ba8b
 +
 +}
 diff --git a/native/src/models/h3/dit_weights.cpp b/native/src/models/h3/dit_weights.cpp
-index 2bcf66f..8d3b49c 100644
+index 2bcf66f..b6ca778 100644
 --- a/native/src/models/h3/dit_weights.cpp
 +++ b/native/src/models/h3/dit_weights.cpp
 @@ -1,6 +1,8 @@
@@ -10847,9 +10847,9 @@ index 2bcf66f..8d3b49c 100644
 +      const detail::FoldCacheLayout layout =
 +          (w4a4.tp_world <= 1) ? detail::FoldCacheLayout::single
 +                               : (is_sp_mode ? detail::FoldCacheLayout::sp2 : detail::FoldCacheLayout::tp2);
-+      const std::string key_hex =
-+          detail::compute_h3_fold_cache_key(l.file, l.overlay, l.stack, blk_gemms, layout, fp32_on);
 +      const std::filesystem::path cache_dir = detail::fold_cache_dir();
++      const std::string key_hex =
++          detail::compute_h3_fold_cache_key(l.file, l.overlay, l.stack, blk_gemms, layout, fp32_on, cache_dir);
 +      fold_cache = detail::try_open_h3_fold_cache(cache_dir, key_hex, layout, fp32_on, blk_gemms);
 +      if (fold_cache) {
 +        cache_tag_out = "hit";
@@ -10870,7 +10870,7 @@ index 2bcf66f..8d3b49c 100644
 +        l.values = nullptr, l.stage = nullptr, l.factors = nullptr;
 +        l.fold_scratch = nullptr, l.fold_scratch_bytes = 0, l.fold_out_stage = nullptr;
 +        if (fold_cache) {
-+          cache_tag_out = "miss";
++          cache_tag_out = build_stats.waited_and_hit ? "hit" : "miss";
 +          l.fold_ms += build_stats.fold_ms;
 +          l.slice_io_ms += build_stats.slice_io_ms;
 +        }
@@ -10954,7 +10954,7 @@ index 2bcf66f..8d3b49c 100644
          [&](int i) {
            w.blocks[i].format = target;
            if (w4a4.on_calibrate) {
-@@ -872,7 +1359,36 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+@@ -872,7 +1359,47 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
              w4a4.on_calibrate(i + 1, block_count, ms, load_label);
            }
          },
@@ -10967,32 +10967,43 @@ index 2bcf66f..8d3b49c 100644
 +    }
 +
 +    if (model.tp_rank == 0 && plan.blk_factor_bytes > 0 && target == Format::int8) {
-+      std::uint32_t exec_fp32 = l.fold_fp32_count;
-+      std::uint32_t exec_bf16 = l.fold_bf16_count;
 +      if (cache_tag_out == "hit" && fold_cache) {
-+        exec_fp32 = fold_cache->actual_fp32_count;
-+        exec_bf16 = fold_cache->actual_bf16_count;
-+      } else if (cache_tag_out == "miss") {
-+        exec_fp32 = build_stats.actual_fp32_count;
-+        exec_bf16 = build_stats.actual_bf16_count;
-+      }
-+      if (exec_fp32 + exec_bf16 > 0) {
-+        if (fp32_on) {
-+          log("lora_fold",
-+              std::format("h3_int8_fp32=ON (TELA_H3_INT8_FOLD_FP32=1; {} INT8 block matrices executed_fp32={} "
-+                          "bf16_fallback={} cache={})",
-+                          exec_fp32 + exec_bf16, exec_fp32, exec_bf16, cache_tag_out));
-+        } else {
-+          log("lora_fold",
-+              std::format("h3_int8_fp32=OFF ({} INT8 block matrices executed_fp32={} bf16_fallback={} cache={})",
-+                          exec_fp32 + exec_bf16, exec_fp32, exec_bf16, cache_tag_out));
++        const std::uint32_t cached_fp32 = fold_cache->actual_fp32_count;
++        const std::uint32_t cached_bf16 = fold_cache->actual_bf16_count;
++        if (cached_fp32 + cached_bf16 > 0) {
++          if (fp32_on) {
++            log("lora_fold",
++                std::format("h3_int8_fp32=ON (TELA_H3_INT8_FOLD_FP32=1; {} INT8 block matrices cached_fp32={} "
++                            "cached_bf16_fallback={} executed_fp32=0 bf16_fallback=0 cache=hit)",
++                            cached_fp32 + cached_bf16, cached_fp32, cached_bf16));
++          } else {
++            log("lora_fold",
++                std::format("h3_int8_fp32=OFF ({} INT8 block matrices cached_fp32={} cached_bf16_fallback={} "
++                            "executed_fp32=0 bf16_fallback=0 cache=hit)",
++                            cached_fp32 + cached_bf16, cached_fp32, cached_bf16));
++          }
++        }
++      } else {
++        const std::uint32_t exec_fp32 = (cache_tag_out == "miss") ? build_stats.actual_fp32_count : l.fold_fp32_count;
++        const std::uint32_t exec_bf16 = (cache_tag_out == "miss") ? build_stats.actual_bf16_count : l.fold_bf16_count;
++        if (exec_fp32 + exec_bf16 > 0) {
++          if (fp32_on) {
++            log("lora_fold",
++                std::format("h3_int8_fp32=ON (TELA_H3_INT8_FOLD_FP32=1; {} INT8 block matrices executed_fp32={} "
++                            "bf16_fallback={} cache={})",
++                            exec_fp32 + exec_bf16, exec_fp32, exec_bf16, cache_tag_out));
++          } else {
++            log("lora_fold",
++                std::format("h3_int8_fp32=OFF ({} INT8 block matrices executed_fp32={} bf16_fallback={} cache={})",
++                            exec_fp32 + exec_bf16, exec_fp32, exec_bf16, cache_tag_out));
++          }
 +        }
 +      }
 +    }
    }
  
    model.resident_blocks = resident;
-@@ -894,10 +1410,9 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
+@@ -894,10 +1421,9 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
    }
  }
  
@@ -11006,7 +11017,7 @@ index 2bcf66f..8d3b49c 100644
    using bf16 = __nv_bfloat16;
    using linear::Format;
  
-@@ -929,10 +1444,19 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -929,10 +1455,19 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    model.stream_pieces = {};
    model.heap.reset();
    model.refiner_pinned.reset();
@@ -11026,7 +11037,7 @@ index 2bcf66f..8d3b49c 100644
    const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
    const PddConfig pdd = detail::detect_pdd_config(file, l);
    const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
-@@ -941,7 +1465,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -941,7 +1476,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
  
    Heap scratch;
    void* ref_out_stage = nullptr;
@@ -11035,7 +11046,7 @@ index 2bcf66f..8d3b49c 100644
      l.values = static_cast<float*>(scratch.alloc(plan.ref_value_bytes));
      l.stage = scratch.alloc(plan.ref_stage_bytes);
      if (plan.ref_factor_bytes > 0) {
-@@ -952,60 +1476,65 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -952,60 +1487,65 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
      if (plan.offload_refiner && plan.ref_out_bytes > 0) ref_out_stage = scratch.alloc(plan.ref_out_bytes);
    }
  
@@ -11141,7 +11152,7 @@ index 2bcf66f..8d3b49c 100644
    for (int i = 0; i < block_count; ++i) {
      w.blocks[i].base_adaln = w.blocks[i].adaln;
      w.blocks[i].base_adaln_bias = w.blocks[i].adaln_bias;
-@@ -1016,6 +1545,73 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -1016,6 +1556,73 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
    }
    uploader.drain();
    gpu::sync_setup(stream);
@@ -11215,7 +11226,7 @@ index 2bcf66f..8d3b49c 100644
    if (os::plan_host_tier(file.total_bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
      file.advise_dontneed();
      os::trim_working_set(std::size_t(256) << 20);
-@@ -1023,3 +1619,32 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
+@@ -1023,3 +1630,32 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
  }
  
  }
@@ -11276,10 +11287,10 @@ index 4b6bd07..0515d4f 100644
  const T* upload(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
 diff --git a/native/src/models/h3/fold_cache.cpp b/native/src/models/h3/fold_cache.cpp
 new file mode 100644
-index 0000000..a8fe0d9
+index 0000000..7fb1ddb
 --- /dev/null
 +++ b/native/src/models/h3/fold_cache.cpp
-@@ -0,0 +1,751 @@
+@@ -0,0 +1,1081 @@
 +#include "models/h3/fold_cache.h"
 +#include "models/h3/dit_weights_internal.h"
 +
@@ -11299,6 +11310,22 @@ index 0000000..a8fe0d9
 +#include <format>
 +#include <limits>
 +#include <utility>
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#else
++#include <cerrno>
++#include <fcntl.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
 +
 +namespace tela::model::detail {
 +namespace {
@@ -11402,10 +11429,249 @@ index 0000000..a8fe0d9
 +  return {mix64(s0 ^ s2), mix64(s1 ^ s3), mix64(s2 ^ rotl64(s0, 17)), mix64(s3 ^ rotl64(s1, 23))};
 +}
 +
-+void hash_safetensors_fingerprint(Sha256& h, const Safetensors& st, bool full_file_content) {
++struct FileIdentity {
++  std::uint64_t vol_or_dev = 0;
++  std::uint64_t file_id_hi = 0;
++  std::uint64_t file_id_lo = 0;
++  std::uint64_t file_size = 0;
++  std::int64_t mtime_ticks = 0;
++  std::int64_t ctime_ticks = 0;
++  bool valid = false;
++};
++
++FileIdentity query_file_identity(const fs::path& p) noexcept {
++  FileIdentity id{};
++  if (p.empty()) return id;
++#ifdef _WIN32
++  HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (h == INVALID_HANDLE_VALUE) return id;
++  BY_HANDLE_FILE_INFORMATION info{};
++  const BOOL ok = GetFileInformationByHandle(h, &info);
++  CloseHandle(h);
++  if (!ok) return id;
++  id.vol_or_dev = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
++  id.file_id_hi = static_cast<std::uint64_t>(info.nFileIndexHigh);
++  id.file_id_lo = static_cast<std::uint64_t>(info.nFileIndexLow);
++  id.file_size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
++                 static_cast<std::uint64_t>(info.nFileSizeLow);
++  id.mtime_ticks = static_cast<std::int64_t>((static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
++                                             static_cast<std::uint64_t>(info.ftLastWriteTime.dwLowDateTime));
++  id.ctime_ticks = static_cast<std::int64_t>((static_cast<std::uint64_t>(info.ftCreationTime.dwHighDateTime) << 32) |
++                                             static_cast<std::uint64_t>(info.ftCreationTime.dwLowDateTime));
++  id.valid = true;
++#else
++  struct stat st{};
++  if (::stat(p.c_str(), &st) != 0) return id;
++  id.vol_or_dev = static_cast<std::uint64_t>(st.st_dev);
++  id.file_id_hi = 0;
++  id.file_id_lo = static_cast<std::uint64_t>(st.st_ino);
++  id.file_size = static_cast<std::uint64_t>(st.st_size);
++#ifdef __APPLE__
++  id.mtime_ticks = static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
++                   static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
++  id.ctime_ticks = static_cast<std::int64_t>(st.st_ctimespec.tv_sec) * 1000000000LL +
++                   static_cast<std::int64_t>(st.st_ctimespec.tv_nsec);
++#else
++  id.mtime_ticks = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
++                   static_cast<std::int64_t>(st.st_mtim.tv_nsec);
++  id.ctime_ticks = static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1000000000LL +
++                   static_cast<std::int64_t>(st.st_ctim.tv_nsec);
++#endif
++  id.valid = true;
++#endif
++  return id;
++}
++
++constexpr char k_digest_magic[16] = {'T', 'E', 'L', 'A', 'C', 'K', 'P', 'T', 'D', 'I', 'G', 'E', 'S', 'T', '0', '1'};
++constexpr std::uint32_t k_digest_version = 1;
++
++struct CkptDigestRecord {
++  char magic[16];
++  std::uint32_t version;
++  std::uint32_t reserved;
++  std::uint64_t vol_or_dev;
++  std::uint64_t file_id_hi;
++  std::uint64_t file_id_lo;
++  std::uint64_t file_size;
++  std::int64_t mtime_ticks;
++  std::int64_t ctime_ticks;
++  std::uint64_t full_digest[4];
++  std::uint8_t record_sha256[32];
++};
++
++fs::path ckpt_digest_record_path(const fs::path& cache_dir, const fs::path& file_path) {
++  std::error_code ec;
++  fs::path norm = fs::weakly_canonical(file_path, ec);
++  if (ec || norm.empty()) norm = file_path;
++  const std::u8string u8 = norm.u8string();
++  Sha256 h;
++  h.update_len_str("tela_ckpt_digest_path_v1");
++  h.update(u8.data(), u8.size());
++  return cache_dir / ".ckpt_digests" / (h.hex() + ".ckptdigest");
++}
++
++bool try_load_ckpt_digest(const fs::path& rec_path, const FileIdentity& want,
++                          std::array<std::uint64_t, 4>& out_digest) noexcept {
++  if (!want.valid) return false;
++  try {
++    std::error_code ec;
++    if (!fs::is_regular_file(rec_path, ec) || ec) return false;
++    if (fs::file_size(rec_path, ec) != sizeof(CkptDigestRecord) || ec) return false;
++#ifdef _WIN32
++    std::FILE* fp = _wfopen(rec_path.c_str(), L"rb");
++#else
++    std::FILE* fp = std::fopen(rec_path.c_str(), "rb");
++#endif
++    FileGuard fg{fp};
++    if (!fg.fp) return false;
++    CkptDigestRecord rec{};
++    if (std::fread(&rec, 1, sizeof(rec), fg.fp) != sizeof(rec)) return false;
++    if (std::memcmp(rec.magic, k_digest_magic, sizeof(k_digest_magic)) != 0 || rec.version != k_digest_version)
++      return false;
++    const auto sha = Sha256::bytes(&rec, offsetof(CkptDigestRecord, record_sha256));
++    if (std::memcmp(sha.data(), rec.record_sha256, 32) != 0) return false;
++    if (rec.vol_or_dev != want.vol_or_dev || rec.file_id_hi != want.file_id_hi || rec.file_id_lo != want.file_id_lo ||
++        rec.file_size != want.file_size || rec.mtime_ticks != want.mtime_ticks || rec.ctime_ticks != want.ctime_ticks)
++      return false;
++    for (int i = 0; i < 4; ++i) out_digest[i] = rec.full_digest[i];
++    return true;
++  } catch (...) {
++    return false;
++  }
++}
++
++void save_ckpt_digest(const fs::path& rec_path, const FileIdentity& id,
++                      const std::array<std::uint64_t, 4>& digest) noexcept {
++  if (!id.valid) return;
++  try {
++    std::error_code ec;
++    fs::create_directories(rec_path.parent_path(), ec);
++    if (ec) return;
++    CkptDigestRecord rec{};
++    std::memcpy(rec.magic, k_digest_magic, sizeof(k_digest_magic));
++    rec.version = k_digest_version;
++    rec.vol_or_dev = id.vol_or_dev;
++    rec.file_id_hi = id.file_id_hi;
++    rec.file_id_lo = id.file_id_lo;
++    rec.file_size = id.file_size;
++    rec.mtime_ticks = id.mtime_ticks;
++    rec.ctime_ticks = id.ctime_ticks;
++    for (int i = 0; i < 4; ++i) rec.full_digest[i] = digest[i];
++    const auto sha = Sha256::bytes(&rec, offsetof(CkptDigestRecord, record_sha256));
++    std::memcpy(rec.record_sha256, sha.data(), 32);
++
++    static std::atomic<std::uint64_t> s_dseq{0};
++    const fs::path tmp = rec_path.parent_path() /
++                         std::format("{}.tmp.{}.{}", rec_path.filename().string(), os::process_id(),
++                                     s_dseq.fetch_add(1, std::memory_order_relaxed));
++    {
++      FileGuard fg{os::open_file_write(tmp)};
++      if (!fg.fp) return;
++      if (std::fwrite(&rec, 1, sizeof(rec), fg.fp) != sizeof(rec)) {
++        std::fclose(std::exchange(fg.fp, nullptr));
++        fs::remove(tmp, ec);
++        return;
++      }
++      (void)std::fflush(fg.fp);
++      os::sync_file(fg.fp, tmp);
++    }
++    os::atomic_replace(tmp, rec_path, true);
++  } catch (...) {
++  }
++}
++
++class FoldKeyLock {
++ public:
++  FoldKeyLock() noexcept = default;
++  ~FoldKeyLock() noexcept { release(); }
++  FoldKeyLock(const FoldKeyLock&) = delete;
++  FoldKeyLock& operator=(const FoldKeyLock&) = delete;
++
++  bool acquire(const fs::path& cache_dir, const std::string& key_hex) noexcept {
++    release();
++    std::error_code ec;
++    fs::create_directories(cache_dir, ec);
++    if (ec) return false;
++    const fs::path lock_path = cache_dir / (key_hex + ".telafold.lock");
++#ifdef _WIN32
++    HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
++                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (h == INVALID_HANDLE_VALUE) return false;
++    OVERLAPPED ov{};
++    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
++      const DWORD err = GetLastError();
++      if (err == ERROR_LOCK_VIOLATION) {
++        log("fold_cache",
++            std::format("waiting for another process building cache {}...", key_hex.substr(0, 12)));
++        OVERLAPPED ov_wait{};
++        if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov_wait)) {
++          CloseHandle(h);
++          return false;
++        }
++      } else {
++        CloseHandle(h);
++        return false;
++      }
++    }
++    handle_ = h;
++    return true;
++#else
++    const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0666);
++    if (fd < 0) return false;
++    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
++      if (errno == EWOULDBLOCK || errno == EAGAIN) {
++        log("fold_cache",
++            std::format("waiting for another process building cache {}...", key_hex.substr(0, 12)));
++        while (::flock(fd, LOCK_EX) != 0) {
++          if (errno != EINTR) {
++            ::close(fd);
++            return false;
++          }
++        }
++      } else {
++        ::close(fd);
++        return false;
++      }
++    }
++    fd_ = fd;
++    return true;
++#endif
++  }
++
++  void release() noexcept {
++#ifdef _WIN32
++    if (handle_ != nullptr) {
++      OVERLAPPED ov{};
++      UnlockFileEx(static_cast<HANDLE>(handle_), 0, MAXDWORD, MAXDWORD, &ov);
++      CloseHandle(static_cast<HANDLE>(handle_));
++      handle_ = nullptr;
++    }
++#else
++    if (fd_ >= 0) {
++      (void)::flock(fd_, LOCK_UN);
++      ::close(fd_);
++      fd_ = -1;
++    }
++#endif
++  }
++
++ private:
++#ifdef _WIN32
++  void* handle_ = nullptr;
++#else
++  int fd_ = -1;
++#endif
++};
++
++void hash_safetensors_fingerprint(Sha256& h, const Safetensors& st, bool allow_stat_index,
++                                  const fs::path* cache_dir) {
 +  const std::size_t n_shards = st.shard_count();
 +  h.update_val(n_shards);
 +  std::vector<std::byte> buf;
++  const bool strict_hash = fold_cache_strict_hash_enabled();
 +  for (std::size_t s = 0; s < n_shards; ++s) {
 +    const os::MappedFile& mf = st.shard(s);
 +    const std::uint64_t sz = mf.size();
@@ -11423,7 +11689,8 @@ index 0000000..a8fe0d9
 +    std::uint64_t hdr_len = 0;
 +    if (sz >= 8) {
 +      std::memcpy(&hdr_len, read_span(0, 8), 8);
-+      const std::size_t hdr_total = static_cast<std::size_t>(std::min<std::uint64_t>(sz, 8 + std::min<std::uint64_t>(hdr_len, std::uint64_t(64) << 20)));
++      const std::size_t hdr_total = static_cast<std::size_t>(
++          std::min<std::uint64_t>(sz, 8 + std::min<std::uint64_t>(hdr_len, std::uint64_t(64) << 20)));
 +      constexpr std::size_t k_step = std::size_t(1) << 20;
 +      for (std::size_t off = 0; off < hdr_total; off += k_step) {
 +        const std::size_t take = std::min(k_step, hdr_total - off);
@@ -11431,35 +11698,49 @@ index 0000000..a8fe0d9
 +      }
 +    }
 +
-+    if (full_file_content) {
-+      if (sz <= (std::size_t(64) << 20)) {
-+        constexpr std::size_t k_step = std::size_t(4) << 20;
-+        for (std::size_t off = 0; off < sz; off += k_step) {
-+          const std::size_t take = std::min(k_step, static_cast<std::size_t>(sz - off));
-+          h.update(read_span(off, take), take);
-+        }
-+      } else {
-+        const auto d256 = full_content_hash256(mf);
-+        h.update(d256.data(), sizeof(d256));
-+      }
-+    } else {
-+      // Checkpoint (~18 GiB): sample 4 deterministic 256 KiB payload windows across the shard.
-+      constexpr std::size_t k_win = std::size_t(256) << 10;
-+      const std::size_t data_off = (sz >= 8 && 8 + hdr_len < sz) ? static_cast<std::size_t>(8 + hdr_len) : 0;
-+      const std::size_t data_len = static_cast<std::size_t>(sz) - data_off;
-+      const std::size_t offsets[4] = {
-+          data_off,
-+          data_off + data_len / 3,
-+          data_off + (data_len * 2) / 3,
-+          static_cast<std::size_t>(sz) > k_win ? (static_cast<std::size_t>(sz) - k_win) : 0,
-+      };
-+      for (std::size_t off : offsets) {
-+        if (off >= sz) continue;
-+        const std::size_t take = std::min(k_win, static_cast<std::size_t>(sz - off));
-+        h.update_val(off);
++    if (sz <= (std::size_t(64) << 20)) {
++      constexpr std::size_t k_step = std::size_t(4) << 20;
++      for (std::size_t off = 0; off < sz; off += k_step) {
++        const std::size_t take = std::min(k_step, static_cast<std::size_t>(sz - off));
 +        h.update(read_span(off, take), take);
 +      }
++      continue;
 +    }
++
++    // Large safetensors (>64 MiB): ALWAYS cover 100% of shard bytes (no partial window sampling).
++    // For checkpoints when allow_stat_index && !strict_hash, reuse a persisted stat-verified full digest.
++    std::array<std::uint64_t, 4> d256{};
++    bool loaded_cached = false;
++    FileIdentity id{};
++    fs::path rec_path;
++    if (allow_stat_index && cache_dir && !cache_dir->empty() && !mf.path().empty()) {
++      id = query_file_identity(mf.path());
++      if (id.valid && id.file_size == sz) {
++        rec_path = ckpt_digest_record_path(*cache_dir, mf.path());
++        if (!strict_hash && try_load_ckpt_digest(rec_path, id, d256)) {
++          loaded_cached = true;
++        }
++      }
++    }
++    if (!loaded_cached) {
++      const auto t0 = std::chrono::steady_clock::now();
++      d256 = full_content_hash256(mf);
++      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++      if (allow_stat_index && !rec_path.empty() && id.valid) {
++        save_ckpt_digest(rec_path, id, d256);
++      }
++      if (allow_stat_index) {
++        log("fold_cache",
++            std::format("checkpoint full digest {} ({:.2f} GiB in {:.2f}s, mode={})",
++                        mf.path().filename().string(), double(sz) / double(std::size_t(1) << 30), ms / 1000.0,
++                        strict_hash ? "strict_recomputed" : "computed_and_indexed"));
++      }
++    } else if (allow_stat_index) {
++      log("fold_cache",
++          std::format("checkpoint full digest {} (stat-indexed hit, {:.2f} GiB)",
++                      mf.path().filename().string(), double(sz) / double(std::size_t(1) << 30)));
++    }
++    h.update(d256.data(), sizeof(d256));
 +  }
 +}
 +
@@ -11519,14 +11800,55 @@ index 0000000..a8fe0d9
 +  }
 +}
 +
++std::optional<std::uint64_t> parse_temp_owner_pid(std::string_view name) noexcept {
++  constexpr std::string_view k_marker = ".telafold.tmp.";
++  const std::size_t pos = name.find(k_marker);
++  if (pos == std::string_view::npos) return std::nullopt;
++  std::string_view rest = name.substr(pos + k_marker.size());
++  const std::size_t dot = rest.find('.');
++  const std::string_view pid_sv = (dot == std::string_view::npos) ? rest : rest.substr(0, dot);
++  if (pid_sv.empty()) return std::nullopt;
++  std::uint64_t pid = 0;
++  for (char c : pid_sv) {
++    if (c < '0' || c > '9') return std::nullopt;
++    const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
++    if (pid > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) return std::nullopt;
++    pid = pid * 10 + digit;
++  }
++  return pid > 0 ? std::optional<std::uint64_t>(pid) : std::nullopt;
++}
++
 +void sweep_stale_fold_temps(const fs::path& dir) noexcept {
 +  try {
 +    std::error_code ec;
 +    if (!fs::is_directory(dir, ec) || ec) return;
++    const auto now_ft = fs::file_time_type::clock::now();
++    const std::uint64_t self_pid = os::process_id();
 +    for (const auto& de : fs::directory_iterator(dir, ec)) {
 +      if (ec) break;
 +      const std::string name = de.path().filename().string();
-+      if (name.find(".telafold.tmp.") != std::string::npos) {
++      if (name.find(".telafold.tmp.") == std::string::npos) continue;
++
++      std::error_code fec;
++      const auto mt = de.last_write_time(fec);
++      const bool too_old = (!fec && now_ft > mt && (now_ft - mt) > std::chrono::hours(24));
++      const bool stale_unparsed = (!fec && now_ft > mt && (now_ft - mt) > std::chrono::hours(2));
++
++      const auto owner_pid = parse_temp_owner_pid(name);
++      bool should_remove = false;
++      if (owner_pid.has_value()) {
++        if (*owner_pid == self_pid) {
++          should_remove = false;
++        } else if (!os::is_process_alive(*owner_pid)) {
++          should_remove = true;
++        } else if (too_old) {
++          should_remove = true;
++        }
++      } else if (stale_unparsed) {
++        should_remove = true;
++      }
++
++      if (should_remove) {
 +        std::error_code rec;
 +        fs::remove(de.path(), rec);
 +      }
@@ -11617,6 +11939,11 @@ index 0000000..a8fe0d9
 +  return true;
 +}
 +
++bool fold_cache_strict_hash_enabled() noexcept {
++  const std::string env = parse::ascii_lower(std::string(parse::trim(os::env_var("TELA_FOLD_CACHE_STRICT_HASH"))));
++  return env == "1" || env == "on" || env == "true";
++}
++
 +fs::path fold_cache_dir() {
 +  if (const std::string env = os::env_var("TELA_FOLD_CACHE_DIR"); !env.empty()) {
 +    return parse::path_from_utf8(env);
@@ -11658,9 +11985,9 @@ index 0000000..a8fe0d9
 +
 +std::string compute_h3_fold_cache_key(const Safetensors& ckpt, const Safetensors* overlay, const lora::Stack& stack,
 +                                      std::span<const lora::Linear> blk_gemms, FoldCacheLayout layout,
-+                                      bool fp32_enabled) {
++                                      bool fp32_enabled, const fs::path& cache_dir) {
 +  Sha256 h;
-+  h.update_len_str("tela_h3_int8_fold_cache_v1");
++  h.update_len_str("tela_h3_int8_fold_cache_v2");
 +  const std::uint32_t layout_u32 = static_cast<std::uint32_t>(layout);
 +  const std::uint32_t fp32_u32 = fp32_enabled ? 1u : 0u;
 +  const std::uint32_t blk_cnt = static_cast<std::uint32_t>(block_count);
@@ -11670,10 +11997,10 @@ index 0000000..a8fe0d9
 +  h.update_val(layout_u32).update_val(fp32_u32).update_val(blk_cnt).update_val(hid_u32).update_val(heads_u32)
 +      .update_val(hdim_u32);
 +
-+  hash_safetensors_fingerprint(h, ckpt, false);
++  hash_safetensors_fingerprint(h, ckpt, true, &cache_dir);
 +  const std::uint8_t has_ov = overlay ? 1u : 0u;
 +  h.update_val(has_ov);
-+  if (overlay) hash_safetensors_fingerprint(h, *overlay, true);
++  if (overlay) hash_safetensors_fingerprint(h, *overlay, false, nullptr);
 +
 +  std::uint32_t fold_file_count = 0;
 +  for (const lora::File& lf : stack.files) {
@@ -11686,7 +12013,7 @@ index 0000000..a8fe0d9
 +    std::uint32_t str_bits = 0;
 +    std::memcpy(&str_bits, &lf.strength, sizeof(str_bits));
 +    h.update_val(str_bits);
-+    hash_safetensors_fingerprint(h, stack.maps[idx], true);
++    hash_safetensors_fingerprint(h, stack.maps[idx], false, nullptr);
 +  }
 +
 +  const std::uint32_t n_lin = static_cast<std::uint32_t>(blk_gemms.size());
@@ -11817,6 +12144,20 @@ index 0000000..a8fe0d9
 +  if (ec) {
 +    log("fold_cache", std::format("skip build: cannot create dir {} ({})", cache_dir.string(), ec.message()));
 +    return nullptr;
++  }
++
++  // Acquire per-key cross-process exclusive lock so concurrent processes never race or duplicate builds.
++  FoldKeyLock key_lock;
++  const bool locked = key_lock.acquire(cache_dir, key_hex);
++  if (!locked) {
++    log("fold_cache", std::format("warning: could not acquire lock for {}; continuing with isolated temp file",
++                                  key_hex.substr(0, 12)));
++  }
++
++  // Re-check target cache after acquiring lock (a peer builder may have just published it!).
++  if (auto existing = try_open_h3_fold_cache(cache_dir, key_hex, layout, fp32_enabled, blk_gemms)) {
++    stats_out.waited_and_hit = true;
++    return existing;
 +  }
 +  sweep_stale_fold_temps(cache_dir);
 +
@@ -12033,10 +12374,10 @@ index 0000000..a8fe0d9
 +}  // namespace tela::model::detail
 diff --git a/native/src/models/h3/fold_cache.h b/native/src/models/h3/fold_cache.h
 new file mode 100644
-index 0000000..5dcc360
+index 0000000..d6afa5e
 --- /dev/null
 +++ b/native/src/models/h3/fold_cache.h
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,111 @@
 +#pragma once
 +
 +#include "core/os.h"
@@ -12119,9 +12460,11 @@ index 0000000..5dcc360
 +  double slice_io_ms = 0.0;
 +  std::uint32_t actual_fp32_count = 0;
 +  std::uint32_t actual_bf16_count = 0;
++  bool waited_and_hit = false;
 +};
 +
 +bool fold_cache_enabled() noexcept;
++bool fold_cache_strict_hash_enabled() noexcept;
 +std::filesystem::path fold_cache_dir();
 +std::size_t fold_cache_max_bytes() noexcept;
 +
@@ -12129,7 +12472,8 @@ index 0000000..5dcc360
 +
 +std::string compute_h3_fold_cache_key(const Safetensors& ckpt, const Safetensors* overlay,
 +                                      const lora::Stack& stack, std::span<const lora::Linear> blk_gemms,
-+                                      FoldCacheLayout layout, bool fp32_enabled);
++                                      FoldCacheLayout layout, bool fp32_enabled,
++                                      const std::filesystem::path& cache_dir);
 +
 +std::shared_ptr<FoldCacheView> try_open_h3_fold_cache(const std::filesystem::path& cache_dir,
 +                                                      const std::string& key_hex, FoldCacheLayout layout,

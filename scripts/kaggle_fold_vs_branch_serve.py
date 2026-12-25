@@ -38,6 +38,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,7 +47,7 @@ from pathlib import Path
 
 RELEASE_BRANCH = os.environ.get("TELA_RELEASE_BRANCH", "feat/v0.5.0-fold-lifecycle")
 RELEASE_REF = os.environ.get("TELA_RELEASE_REF", RELEASE_BRANCH)
-EXPECTED_PATCH_SHA256 = "ef9b86d8a21b3e6453cdc8771d4175ede0f0bb94dc44dddcc55e0699a4e4184e"
+EXPECTED_PATCH_SHA256 = "05d356901af69151607293384944a0d3d2bb5d995dbd2ba8a268458b57c97b64"
 UPSTREAM_COMMIT = "3fe81c8"
 
 WORK = Path("/kaggle/working/fold_vs_branch_serve")
@@ -74,11 +75,12 @@ PROMPT = (
 
 
 def cleanup_stale_spills():
-    """Remove leftover >100 MiB weight-spill files in CACHE_DIR while preserving small prompt caches."""
+    """Only sweep large spill shards in Tela's dedicated spill directory (never delete .telafold caches)."""
     removed = 0
     freed_mb = 0.0
-    if CACHE_DIR.exists():
-        for p in CACHE_DIR.rglob("*"):
+    spill_dir = CACHE_DIR / "spill"
+    if spill_dir.exists():
+        for p in spill_dir.rglob("shard_*.spill"):
             try:
                 if p.is_file():
                     sz = p.stat().st_size
@@ -302,6 +304,9 @@ def parse_segment_metrics(seg: str):
     m_ready = re.findall(r"ready_s=([\d.]+)", seg)
     m_dual = re.findall(r"dual_swiglu=(\S+)", seg)
     m_fold = re.findall(r"^lora_fold\s+(.*)$", seg, re.MULTILINE)
+    m_park = re.findall(r"^dit_park\s+(.*)$", seg, re.MULTILINE)
+    m_timing = re.findall(r"^dit_load_timing\s+(.*)$", seg, re.MULTILINE)
+    m_spill_added = [float(x) for x in re.findall(r"spill_added_mib=([\d.]+)", seg)]
     m_ag = last1(r"ag_ms=([\d.]+)", "0")
     m_a2a = last1(r"a2a_ms=([\d.]+)", "0")
 
@@ -310,8 +315,11 @@ def parse_segment_metrics(seg: str):
         "swiglu_quant": "",
         "dual_swiglu": m_dual[-1] if m_dual else "",
         "lora_fold_logs": m_fold,
+        "dit_park_logs": m_park,
+        "dit_load_timing_logs": m_timing,
+        "spill_added_mib_sum": round(sum(m_spill_added), 1),
         "has_host_reg_fallback": int("cudaHostRegister" in seg),
-        "has_spill": int("spill" in seg.lower()),
+        "has_spill": int(any(x > 0.0 for x in m_spill_added) or ("spill_session" in seg.lower())),
         "streamed_blocks": "",
         "load_s": 0.0,
         "enc_s": 0.0,
@@ -413,12 +421,36 @@ def validate_start(health, mode, apply, logs):
     actual = tuple(health.get(k) for k in ("ready", "parallel_mode", "tp_world", "tp_mode", "tp_dev0", "tp_dev1"))
     if actual != expected:
         raise RuntimeError(f"Wrong topology: {actual}, expected {expected}")
-    counts = [int(x) for line in logs if "h3_int8_fp32=ON" in line
-              for x in re.findall(r"(\d+) INT8 block matrices", line)]
-    if apply == "fold" and counts != [200]:
-        raise RuntimeError(f"Expected 200 candidates on rank 0 for the pinned Turbo file: {logs}")
+    if apply == "fold":
+        found_hit = [
+            m.groups()
+            for line in logs if "h3_int8_fp32=ON" in line
+            for m in re.finditer(
+                r"(\d+) INT8 block matrices cached_fp32=(\d+) cached_bf16_fallback=(\d+) "
+                r"executed_fp32=(\d+) bf16_fallback=(\d+) cache=(hit)\b",
+                line,
+            )
+        ]
+        found_exec = [
+            m.groups()
+            for line in logs if "h3_int8_fp32=ON" in line
+            for m in re.finditer(
+                r"(\d+) INT8 block matrices executed_fp32=(\d+) bf16_fallback=(\d+) cache=(miss|off)\b",
+                line,
+            )
+        ]
+        if len(found_hit) + len(found_exec) != 1:
+            raise RuntimeError(f"Expected exactly 1 structured FP32 lora_fold log line: {logs}")
+        if found_hit:
+            if found_hit[0][:5] != ("200", "200", "0", "0", "0"):
+                raise RuntimeError(f"Unexpected FP32 Fold cache=hit counts: {found_hit[0]} | {logs}")
+            return found_hit[0][5]
+        if found_exec[0][:3] != ("200", "200", "0"):
+            raise RuntimeError(f"Expected 200 FP32-folded matrices and zero BF16 fallback: {found_exec[0]} | {logs}")
+        return found_exec[0][3]
     if apply == "branch" and any("h3_int8_fp32=ON" in line for line in logs):
         raise RuntimeError("Unexpected FP32 Fold in branch group")
+    return None
 
 
 def validate_render(pm, seg, mode, profile):
@@ -616,6 +648,45 @@ def submit_video_and_wait(base_url: str, out_mp4: Path, seed: int = 42, timeout_
             raise RuntimeError(f"Video job {vid} failed: {st}")
 
 
+def run_checked_group(results, gid, mode, apply, lora_name, phases, patch_sha, profile, writer, csv_f):
+    key = "prof" if profile else "main"
+    with tempfile.TemporaryDirectory(prefix="m27_", dir=CACHE_DIR) as fold_dir:
+        kwargs = dict(
+            patch_sha=patch_sha,
+            profile=profile,
+            csv_writer=writer,
+            csv_file=csv_f,
+            fold_dir=fold_dir,
+        )
+        start = run_serve_group(
+            gid, mode, apply, lora_name, phases,
+            expected_fold="miss" if apply == "fold" else None,
+            **kwargs,
+        )
+        results[key][gid] = start
+        if apply != "fold" or profile:
+            return
+        JSON_PATH.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        # Separate process with unchanged models and the exact same on-disk .telafold cache.
+        restart = run_serve_group(
+            gid + "_hit", mode, apply, lora_name,
+            [("first", 42), ("after_free", 42)],
+            expected_fold="hit",
+            **kwargs,
+        )
+        results.setdefault("restart", {})[gid] = restart
+        ref = start["phases"]["first"]
+        for name, row in restart["phases"].items():
+            if row["sha256"] != ref["sha256"] and not streams_equal(ref["mp4"], row["mp4"]):
+                raise RuntimeError(f"{gid} output changed on cache hit: {name}")
+        print(
+            f"[FOLD RESTART] {gid} miss={start['ready_s']}s hit={restart['ready_s']}s "
+            f"free={restart.get('free_s')}s spill_mib={restart.get('free_spill_mib', 0.0)} "
+            f"after_free={restart['phases']['after_free']['wall_s']}s",
+            flush=True,
+        )
+
+
 def run_serve_group(
     group_id: str,
     mode: str,
@@ -626,9 +697,13 @@ def run_serve_group(
     profile: bool = False,
     csv_writer=None,
     csv_file=None,
+    fold_dir=None,
+    expected_fold=None,
 ):
     tag = f"{group_id}{'_prof' if profile else ''}"
     cleanup_stale_spills()
+    spill_dir = CACHE_DIR / "spill"
+    spill_dir.mkdir(parents=True, exist_ok=True)
     fp32_flag = "1" if lora_apply == "fold" else "0"
     print(f"\n================ {tag}: mode={mode} lora={lora_apply} fp32={fp32_flag} prof={int(profile)} ================", flush=True)
     port = find_free_port()
@@ -642,6 +717,7 @@ def run_serve_group(
         str(TELA_BIN), "serve",
         "--listen", f"127.0.0.1:{port}",
         "--work-dir", str(work_dir),
+        "--spill-dir", str(spill_dir),
         "--offline",
         "--models", str(MODELS_DIR),
         "--tokenizer", str(TOKENIZER_DIR),
@@ -666,6 +742,9 @@ def run_serve_group(
     env["TELA_MODELS"] = str(MODELS_DIR)
     env["TELA_CACHE"] = str(CACHE_DIR)
     env["TELA_OVERWRITE"] = "1"
+    if fold_dir is not None:
+        env["TELA_FOLD_CACHE"] = "1"
+        env["TELA_FOLD_CACHE_DIR"] = str(fold_dir)
     env["TELA_H3_INT8_FOLD_FP32"] = fp32_flag
     print(f"[FOLD  ] {tag} TELA_H3_INT8_FOLD_FP32={fp32_flag} patch={patch_sha[:12]} ram_before={avail_ram_gib():.1f}G", flush=True)
     if profile:
@@ -705,7 +784,10 @@ def run_serve_group(
         startup_mem = query_gpu_mem_mib()
         startup_m = parse_segment_metrics(logbuf.since(0))
         has_fp32_log = any("h3_int8_fp32=ON" in x for x in startup_m["lora_fold_logs"])
-        validate_start(health, mode, lora_apply, startup_m["lora_fold_logs"])
+        fold_state = validate_start(health, mode, lora_apply, startup_m["lora_fold_logs"])
+        res["fold_cache_state"] = fold_state
+        if expected_fold is not None and fold_state != expected_fold:
+            raise RuntimeError(f"{tag}: expected fold cache={expected_fold}, got {fold_state}")
 
         res["ready_s"] = round(ready_s, 2)
         res["health_startup"] = health
@@ -723,17 +805,22 @@ def run_serve_group(
 
         for ph_name, seed in phases:
             if ph_name == "after_free":
+                cf = logbuf.cursor()
                 t_f0 = time.time()
                 code, fb = http_json("POST", f"{base_url}/free", timeout=300.0)
                 if code != 200:
                     raise RuntimeError(f"POST /free failed: HTTP {code} {fb}")
                 free_s = round(time.time() - t_f0, 2)
                 after_free_mem = query_gpu_mem_mib()
+                free_m = parse_segment_metrics(logbuf.since(cf))
                 res["free_s"] = free_s
                 res["free_resp"] = fb
                 res["free_gpu_mib"] = after_free_mem
+                res["free_park_logs"] = free_m["dit_park_logs"]
+                res["free_spill_mib"] = free_m["spill_added_mib_sum"]
                 print(
-                    f"[FREE  ] {tag:8s} free_s={free_s:.2f}s | gpu_mib=({after_free_mem.get(0,0):.0f},{after_free_mem.get(1,0):.0f})",
+                    f"[FREE  ] {tag:8s} free_s={free_s:.2f}s spill_mib={res['free_spill_mib']:.1f} "
+                    f"| gpu_mib=({after_free_mem.get(0,0):.0f},{after_free_mem.get(1,0):.0f})",
                     flush=True,
                 )
 
@@ -960,10 +1047,7 @@ def main():
     print("\n================ STAGE 3: 4-GROUP PERSISTENT `tela serve` MAIN SUITE (Profiler OFF) ================", flush=True)
     audio_formats = set()
     for gid, mode, lora_apply in groups:
-        all_res["main"][gid] = run_serve_group(
-            gid, mode, lora_apply, lora_name, main_phases, patch_sha=patch_sha,
-            profile=False, csv_writer=writer, csv_file=csv_f
-        )
+        run_checked_group(all_res, gid, mode, lora_apply, lora_name, main_phases, patch_sha, False, writer, csv_f)
 
         JSON_PATH.write_text(json.dumps(all_res, indent=2), encoding="utf-8")
         phases = all_res["main"][gid]["phases"]
@@ -996,10 +1080,7 @@ def main():
 
     print("\n================ STAGE 5: PROFILER-ON DIAGNOSTIC PASS (1 run per group) ================", flush=True)
     for gid, mode, lora_apply in groups:
-        all_res["prof"][gid] = run_serve_group(
-            gid, mode, lora_apply, lora_name, [("prof", 42)], patch_sha=patch_sha,
-            profile=True, csv_writer=writer, csv_file=csv_f
-        )
+        run_checked_group(all_res, gid, mode, lora_apply, lora_name, [("prof", 42)], patch_sha, True, writer, csv_f)
 
     csv_f.close()
     if TE_OFFLOAD_DIR.exists():
