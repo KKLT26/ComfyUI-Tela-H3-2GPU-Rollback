@@ -1,8 +1,8 @@
 # Milestone M2.8: Native Dual-GPU Video VAE Temporal Parallel Decode & Standalone `/v1/h3/vae_decode` ComfyUI Proxy (`feat/v0.5.0-vae-parallel`)
 
 > **Scope & Verification Boundary**
-> - All measurements in Section 3 are local **Windows 11 + single NVIDIA GeForce RTX 2080 Ti (21.78 GiB usable WDDM, SM75)** single-GPU & 2-rank emulation tests (`--tp-emulate 2`, `TELA_VAE_PARALLEL=0` vs `1`), standalone CUDA regressions (`p2p-bench.exe`), ComfyUI Bridge unit tests, and live `TelaH3RemoteVAEProxy <-> tela.exe serve` tests.
-> - **Physical dual-GPU (`2× Tesla T4`) wall-clock speedup has NOT been measured yet**; `scripts/kaggle_vae_parallel_bench.py` is ready for the next Kaggle physical 2× T4 run after review.
+> - Section 3 records local **Windows 11 + single NVIDIA GeForce RTX 2080 Ti (21.78 GiB usable WDDM, SM75)** single-GPU & 2-rank emulation tests (`--tp-emulate 2`, `TELA_VAE_PARALLEL=0` vs `1`), standalone CUDA regressions (`p2p-bench.exe`), ComfyUI Bridge unit tests, and live `TelaH3RemoteVAEProxy <-> tela.exe serve` tests.
+> - **Section 6 records the completed physical `2× Tesla T4` (15 GiB × 2, PHB, Linux SM75) verification** via `scripts/kaggle_vae_parallel_bench.py` on `feat/v0.5.0-vae-parallel @ 6b90d8c` (**100% PASS**: Stage 0 17/17 CUDA self-tests, Stage 1 bit-exact `/v1/h3/vae_decode` up to `1.84×`, Stage 2 E2E warm 73f 672p decode **`1.92×` (TP2) / `2.02×` (SP2)** and E2E wall **`164.06 s` (TP2) / `162.57 s` (SP2)** with **100% byte-identical MP4 SHA-256**).
 > - Default behavior: `TELA_VAE_PARALLEL=auto` enables 2-GPU parallel Video VAE decode **only on physical 2-GPU runs** (`!emulate`, `dev1 != dev0`) with `num_chunks >= 2`, and stays single-GPU on 1-GPU / `--tp-emulate 2` unless explicitly set to `TELA_VAE_PARALLEL=1`.
 
 ---
@@ -122,4 +122,53 @@ In addition to M2.8 dual-GPU Video VAE parallel decode and `/v1/h3/vae_decode`, 
   - **Upstream Base**: `sfumato-ai/tela @ 3fe81c8` (`git apply --check` & `git apply`: **68 files changed, +12426 / -471 lines**, 8 new files verified)
   - **SHA-256**: `2964a25f6e7cfedf18c967c9f528f9964e52a7a96c23096df1acf621abd9731d`
   - **Privacy Audit**: 0 leaks across `tela.exe`, `p2p-bench.exe`, `tela.dll`, patch, Bridge (including `bidirectional_bridge.py`), scripts, and docs.
-- **Next Validation Step**: Run [`scripts/kaggle_vae_parallel_bench.py`](../scripts/kaggle_vae_parallel_bench.py) on physical `2× Tesla T4` (Stage 0 Kaggle bootstrap + SM75 build + CUDA self-tests + Stage 1 `/v1/h3/vae_decode` 1-GPU vs 2-GPU across `t=12/14/17/22/27` + Stage 2 end-to-end 8-step 73f 672p `TP2 :fold` & `SP2 :fold` A/B with `.telafold` disk purge between TP2/SP2 and bit-exact warm MP4 SHA-256 check).
+- **Physical `2× Tesla T4` Verification**: **COMPLETE & PASSED** on `feat/v0.5.0-vae-parallel @ 6b90d8c` (total Kaggle run `4005.784 s`, `ALL M2.8 PHYSICAL 2x T4 BENCHMARKS PASSED!`). Full breakdown in Section 6 below.
+
+---
+
+## 6. Physical `2× Tesla T4` Verification Results (`6b90d8c`)
+
+Executed via [`scripts/kaggle_vae_parallel_bench.py`](../scripts/kaggle_vae_parallel_bench.py) on Kaggle physical `2× Tesla T4` (15 GiB × 2, PCIe PHB, SM75, Ubuntu Linux, `g++-13`, patch SHA-256 `2964a25f6e7cfedf18c967c9f528f9964e52a7a96c23096df1acf621abd9731d`). All hardened physical topology checks (`devs=0,1`, `host_exchange`), per-request `[tela:vae] parallel=2gpu` log assertions, `.telafold` disk purge between TP2 and SP2, and bit-exact SHA-256 checks passed.
+
+### 6.1 Stage 0: Physical SM75 T4 CUDA Self-Tests (`17/17 PASS`)
+
+| Suite | Cases Passed | Notes |
+|---|---:|---|
+| `p2p-bench --test-fold-fp32` | **4 / 4 PASS** | `low_alpha_int8` (`pre_gain=1.0000`, `post_gain=1.0129`, `max_abs=2.24e-08`), `row_offset_odd`, `dora_fallback`, `mixed_loha_fallback` |
+| `p2p-bench --test-sp2-comm` | **6 / 6 PASS** | `host_exchange_odd_400`, `host_exchange_checked_400`, `host_pipeline_odd`, `host_exchange_scalar_odd_cols`, `host_bounce_odd`, physical **`p2p_odd`** (`ag_err=0 a2a_err=0 g10_err=0`) |
+| `p2p-bench --test-int8-swiglu-branch` | **7 / 7 PASS** | All 7 shape/rank/bias checks passed; `4096×28672×5376 R=64` bench: `plain=24.426 ms`, `dual_swiglu(1br)=27.496 ms` |
+
+### 6.2 Stage 1: Standalone `POST /v1/h3/vae_decode` (`1-GPU` vs Physical `2-GPU`)
+
+All 5 parked-DiT shapes (`1184×672`, U8 & F32) plus DiT-resident 73f U8 achieved **100% identical U8 & F32 SHA-256** between 1-GPU and physical 2-GPU:
+
+| Case | Frames | Chunks (`split`) | `1-GPU` U8 (ms) | `2-GPU` U8 (ms) | U8 Speedup | `1-GPU` F32 (ms) | `2-GPU` F32 (ms) | F32 Speedup | `[tela:vae]` U8 Kernel (`gpu0 \| gpu1 \| seam` ms) | Parity |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|---|
+| `t12_39f_672p` * | 39 | `0 \| 1` | `17,462.9` | `21,801.3` | `0.80×` (`+24.8%`) | `17,056.9` | `21,379.8` | `0.80×` (`+25.3%`) | `10,633.0` (`10,492.4 \| 9,172.6 \| 9.3`) | **bit-exact** |
+| `t14_47f_672p_pad3` | 47 | `0 \| 1..2` | `23,197.1` | `14,704.1` | **`1.58×`** (`-36.6%`) | `24,047.1` | `15,202.5` | **`1.58×`** (`-36.8%`) | `13,346.3` (`8,428.1 \| 13,196.7 \| 9.1`) | **bit-exact** |
+| `t17_56f_672p_odd` | 56 | `0 \| 1..2` | `23,939.3` | `15,052.8` | **`1.59×`** (`-37.1%`) | `23,864.0` | `15,925.7` | **`1.50×`** (`-33.3%`) | `13,665.7` (`7,800.5 \| 13,517.2 \| 9.1`) | **bit-exact** |
+| **`t22_73f_672p_x3`** (×3 med) | **73** | **`0..1 \| 2..3`** | **`31,110.0`** | **`17,435.2`** | **`1.78×`** (`-44.0%`, `-13.67 s`) | **`31,136.6`** | **`16,964.6`** | **`1.84×`** (`-45.5%`, `-14.17 s`) | **`15,049.1–16,480.8`** (`14,863.6 \| 13,872.5 \| 9.3`) | **bit-exact** |
+| `t27_90f_672p_odd` | 90 | `0..1 \| 2..4` | `38,959.1` | `23,398.0` | **`1.67×`** (`-39.9%`, `-15.56 s`) | `38,126.1` | `23,919.6` | **`1.59×`** (`-37.3%`, `-14.21 s`) | `22,009.0` (`15,667.5 \| 21,780.2 \| 9.8`) | **bit-exact** |
+| `resident_73f` (cold VAE + DiT) | 73 | `0..1 \| 2..3` | `38,461.3` | `28,867.0` | **`1.33×`** (`-24.9%`, `-9.59 s`) | — | — | — | `17,592.5` (`17,406.5 \| 14,994.4 \| 9.3`) | **bit-exact** |
+
+> \* **Transparency note on `t12_39f_672p`**: `t12` was the very first pair of calls immediately after `POST /free` parked the DiT, so `server_ms` (`21,801.3 ms` U8 / `21,379.8 ms` F32) included ~`9.3–11.2 s` of one-time post-`/free` peer staging/restaging overhead outside the decoder kernel. Inside `ViT3DDecoder`, the actual `[tela:vae]` kernel time on `t12` was **`10,633.0 ms`** (`1.64×` faster than `1-GPU`'s `17,462.9 ms`), and every subsequent shape (`t14`, `t17`, `t22`, `t27`) immediately realized **`1.50×–1.84×`** end-to-end HTTP speedup with only `~1.3–1.4 s` framing/copy overhead.
+
+### 6.3 Stage 2: End-to-End 8-Step 73f `1184×672` `audio=generate` (`:fold`, `host_exchange 16 MiB`)
+
+Every group ran `r0` (fresh server, `prompt_cache_hit=false`) followed by `r1` (steady-state warm, `prompt_cache_hit=true`). All 4 TP2 renders (`1gpu r0/r1`, `2gpu r0/r1`) produced **100% byte-identical MP4 SHA-256** (`57e89e676dd615bab4c4b3c697f67c1de32cf492d7b6105812e07d76e531b926`), and all 4 SP2 renders produced **100% byte-identical MP4 SHA-256** (`a65738e8a2d840bc441df00db66db4776c81cea2649f2b1aa57e01d271c8e50a`):
+
+| Mode | VAE | Run | Ready (s) | DiT (s) | Decode (s) | Wall (s) | `[tela:vae]` Kernel (`gpu0 \| gpu1 \| seam` ms) | MP4 SHA-256 (12 hex) |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| TP2 `:fold` | `vae_1gpu` | `r0` | `31.59` | `144.64` | `29.30` | `229.87` | — (`1gpu`, `encode=51.04 s`) | `57e89e676dd6` |
+| TP2 `:fold` | `vae_1gpu` | **`r1` (warm)** | `31.59` | `147.18` | `29.07` | `180.69` | — (`1gpu`) | `57e89e676dd6` |
+| TP2 `:fold` | `vae_2gpu` | `r0` | `37.59` | `147.40` | `22.82` | `174.60` | `22,520.9` (`22,332.2 \| 21,887.3 \| 9.4`) | **`57e89e676dd6`** |
+| **TP2 `:fold`** | **`vae_2gpu`** | **`r1` (warm)** | `37.59` | **`144.49`** | **`15.11`** (**`1.92×`**, `-48.0%`, `-13.97 s`) | **`164.06`** (**`-9.2%`**, `-16.63 s`) | **`14,840.0`** (`14,653.3 \| 14,364.5 \| 9.4`) | **`57e89e676dd6`** |
+| SP2 `:fold` | `vae_1gpu` | `r0` | `280.11` | `145.13` | `30.04` | `180.27` | — (`1gpu`, cold SP2 fold) | `a65738e8a2d8` |
+| SP2 `:fold` | `vae_1gpu` | **`r1` (warm)** | `280.11` | `143.42` | `30.28` | `178.63` | — (`1gpu`) | `a65738e8a2d8` |
+| SP2 `:fold` | `vae_2gpu` | `r0` | `32.10` | `145.05` | `24.07` | `173.96` | `23,818.5` (`23,627.8 \| 23,054.3 \| 9.2`) | **`a65738e8a2d8`** |
+| **SP2 `:fold`** | **`vae_2gpu`** | **`r1` (warm)** | **`32.10`** | **`141.87`** | **`15.01`** (**`2.02×`**, `-50.4%`, `-15.27 s`) | **`162.57`** (**`-9.0%`**, `-16.06 s`) | **`14,753.5`** (`14,588.3 \| 14,251.0 \| 9.4`) | **`a65738e8a2d8`** |
+
+- **Key Takeaways**:
+  1. **Steady-state decode speedup**: **`1.92×` on TP2** (`29.07 s -> 15.11 s`, `-13.97 s`) and **`2.02×` on SP2** (`30.28 s -> 15.01 s`, `-15.27 s`), with only **`9.4 ms` seam blend (`0.06%`)** and **100% byte-identical MP4 output**.
+  2. **First-call (`r0`) warmup**: On a newly started server, `r0` decode took `22.82 s` (TP2, `1.28×`) / `24.07 s` (SP2, `1.25×`) due to one-time CUDA/cuBLASLt/peer initialization on GPU 1, before settling to `~15.0–15.1 s` (`~1.92×–2.02×`) from `r1` onward.
+  3. **End-to-end milestone result**: Physical `2× Tesla T4` 8-step 73f `1184×672` warm generation dropped to **`164.06 s` (TP2)** / **`162.57 s` (SP2)** — **`-47.73 s` (`-22.5%`) / `-48.43 s` (`-23.0%`)** faster than `v0.5.0` `:branch`, and **`1.85×–1.87×` faster (`-46.0%` to `-46.5%`)** than the `v0.3.0-beta.1` `host_bounce` baseline (`303.89 s`).
