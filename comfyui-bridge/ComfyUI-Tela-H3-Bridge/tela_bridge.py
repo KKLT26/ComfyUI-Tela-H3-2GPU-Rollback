@@ -142,6 +142,58 @@ class TelaClient:
                     continue
         raise RuntimeError(f"tela serve ({self.base_url}{path}) connection failed: {last_err}") from last_err
 
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[int, bytearray]:
+        full_path = f"{self.base_path}{path}"
+        hdrs = {"Connection": "keep-alive"}
+        if headers:
+            hdrs.update(headers)
+        last_err: Exception | None = None
+        for attempt in range(2):
+            conn = self._get_conn(timeout_s=timeout_s)
+            try:
+                conn.request(method, full_path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                cl_raw = resp.getheader("Content-Length")
+                if cl_raw is not None:
+                    cl_s = cl_raw.strip()
+                    try:
+                        total = int(cl_s)
+                    except ValueError as exc:
+                        self._reset_conn()
+                        raise http.client.HTTPException(f"invalid Content-Length header: {cl_raw!r}") from exc
+                    if total < 0:
+                        self._reset_conn()
+                        raise http.client.HTTPException(f"negative Content-Length header: {total}")
+                    buf = bytearray(total)
+                    pos = 0
+                    mv = memoryview(buf)
+                    try:
+                        while pos < total:
+                            n = resp.readinto(mv[pos:])
+                            if not n:
+                                break
+                            pos += n
+                    finally:
+                        mv.release()
+                    if pos != total:
+                        self._reset_conn()
+                        raise http.client.IncompleteRead(bytes(buf[: min(pos, 64)]), total - pos)
+                    return resp.status, buf
+                return resp.status, bytearray(resp.read())
+            except (http.client.HTTPException, OSError) as exc:
+                last_err = exc
+                self._reset_conn()
+                if attempt == 0:
+                    continue
+        raise RuntimeError(f"tela serve ({self.base_url}{path}) connection failed: {last_err}") from last_err
+
     def health(self, timeout_s: float | None = None) -> dict[str, Any]:
         with self._lock:
             status, data = self._request("GET", "/health", timeout_s=timeout_s)
@@ -200,6 +252,21 @@ class TelaClient:
             )
             if status != 200:
                 msg = data.decode("utf-8", errors="replace")[:512]
+                raise RuntimeError(f"tela serve /v1/h3/vae_decode HTTP {status}: {msg}")
+            return data
+
+    def vae_decode_raw(self, req_bytes: bytes, timeout_s: float | None = None) -> bytearray:
+        """Read /v1/h3/vae_decode response into one pre-allocated bytearray to reduce copies."""
+        with self._lock:
+            status, data = self._request_raw(
+                "POST",
+                "/v1/h3/vae_decode",
+                body=req_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout_s=timeout_s,
+            )
+            if status != 200:
+                msg = bytes(data[:512]).decode("utf-8", errors="replace")
                 raise RuntimeError(f"tela serve /v1/h3/vae_decode HTTP {status}: {msg}")
             return data
 
@@ -280,6 +347,15 @@ def _register_client(client: TelaClient, *, update_policy: bool = True) -> Any:
             except TypeError:
                 return self._shared.vae_decode(req_bytes)
 
+        def vae_decode_raw(self, req_bytes: bytes) -> bytearray | bytes:
+            fn = getattr(self._shared, "vae_decode_raw", None)
+            if fn is not None:
+                try:
+                    return fn(req_bytes, timeout_s=self.timeout_s)
+                except TypeError:
+                    return fn(req_bytes)
+            return self.vae_decode(req_bytes)
+
     return _PerLoaderTelaClient(
         shared,
         timeout_s=getattr(client, "timeout_s", 600.0),
@@ -333,6 +409,14 @@ def _install_free_memory_hook() -> None:
                         clients = list(_ACTIVE_CLIENTS.values())
                     for cli in clients:
                         if getattr(cli, "_last_auto_free_vram", cli.auto_free_vram) and cli.is_resident and (req_idx in cli.gpu_indices):
+                            logger.info(
+                                "[TelaBridge] VRAM hook requesting /free on cuda:%d (req=%.0f MiB, real_free=%.0f MiB, target=%.0f MiB, for_dynamic=%s)",
+                                req_idx,
+                                float(memory_required) / (1024.0 ** 2),
+                                float(real_free) / (1024.0 ** 2),
+                                float(target) / (1024.0 ** 2),
+                                bool(for_dynamic),
+                            )
                             cli.free_vram()
                             comfy.model_management.soft_empty_cache()
                             try:
@@ -458,6 +542,8 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
         self._tela_spark: str = "on"
         self._cond_cache_key: tuple[Any, ...] | None = None
         self._cond_cache_val: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None)
+        self._last_pass1_sig: tuple[int, int, int, float, float] | None = None
+        self._active_pass2_skip_dense: bool = False
 
     def preprocess_text_embeds(self, text_states: torch.Tensor) -> torch.Tensor:
         return text_states
@@ -579,10 +665,14 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             total_steps = max(1, int(ss.numel()) - 1)
             step_idx = min(step_idx, total_steps - 1)
             sigma_next = float(ss[min(step_idx + 1, int(ss.numel()) - 1)].item())
+            pass_start_sigma = float(ss[0].item())
+            pass_end_sigma = float(ss[-1].item())
         else:
             step_idx = 0
             total_steps = 1
             sigma_next = 0.0
+            pass_start_sigma = sigma_v
+            pass_end_sigma = 0.0
 
         t_v = 1.0 - sigma_v
         t_a = 1.0 - float(h3_model.time_shift_sigma(sigma_v, shift_v, shift_a))
@@ -648,6 +738,46 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             "total_steps": str(total_steps),
             "spark": self._tela_spark,
         }
+        # Opt-in experimental switch (DEFAULT OFF): skip Spark step-0 dense warmup ONLY for
+        # SelfLift Pass 2 (same duration, spatially upscaled from a preceding Pass 1 that ended
+        # at matching mid-trajectory sigma < 0.95). Never affects default behavior, spark=off, or
+        # standalone low-denoise img2vid passes.
+        skip_dense_env = os.environ.get("TELA_SPARK_PASS2_SKIP_DENSE", "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        )
+        if step_idx == 0:
+            self._active_pass2_skip_dense = False
+            if (
+                skip_dense_env
+                and self._tela_spark != "off"
+                and pass_start_sigma < 0.95
+                and self._last_pass1_sig is not None
+            ):
+                p1_t, p1_h, p1_w, p1_end_sigma, p1_ts = self._last_pass1_sig
+                if (
+                    p1_t == latent_t
+                    and (lat_h > p1_h or lat_w > p1_w)
+                    and (lat_h * lat_w > p1_h * p1_w)
+                    and abs(pass_start_sigma - p1_end_sigma) <= 0.02
+                    and (time.monotonic() - p1_ts) <= 600.0
+                ):
+                    self._active_pass2_skip_dense = True
+                    logger.info(
+                        "[TelaBridge] Experimental TELA_SPARK_PASS2_SKIP_DENSE=1 active for SelfLift Pass 2 "
+                        "(shape=%dx%dx%d, prev=%dx%dx%d, start_sigma=%.4f)",
+                        latent_t,
+                        lat_h,
+                        lat_w,
+                        p1_t,
+                        p1_h,
+                        p1_w,
+                        pass_start_sigma,
+                    )
+        if self._active_pass2_skip_dense and skip_dense_env and self._tela_spark != "off":
+            metadata["spark_warmup"] = "0"
 
         if self._tela_client.auto_free_vram and not self._tela_client.is_resident and not self._tela_client.is_split_isolated:
             for tela_dev_idx in sorted(self._tela_client.gpu_indices):
@@ -675,6 +805,7 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
         tp_devs_m = str(resp_meta.get("tp_devs", ""))
         res0_m = str(resp_meta.get("resident_blocks", "?"))
         res1_m = str(resp_meta.get("peer_resident_blocks", ""))
+        attn_m = str(resp_meta.get("attn_mode", ""))
         if tp_world_m != "1" and tp_devs_m:
             tp_tag = f"{label_m}={tp_world_m}({tp_mode_m},{tp_devs_m})"
             res_tag = f"{res0_m}+{res1_m}" if (res1_m and res1_m != "-1") else res0_m
@@ -683,7 +814,7 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             res_tag = res0_m
 
         logger.info(
-            "[TelaBridge] step=%d/%d %s sigma=%.4f->%.4f shape=%dx%dx%d rows=%d wall=%.1fms (prep=%sms ref=%sms eval=%sms res=%s)",
+            "[TelaBridge] step=%d/%d %s sigma=%.4f->%.4f shape=%dx%dx%d rows=%d wall=%.1fms (prep=%sms ref=%sms eval=%sms res=%s%s)",
             step_idx + 1,
             total_steps,
             tp_tag,
@@ -698,7 +829,15 @@ class TelaRemoteMiniMaxH3Model(nn.Module):
             resp_meta.get("refiner_ms", "?"),
             resp_meta.get("eval_ms", "?"),
             res_tag,
+            f" attn={attn_m}" if attn_m else "",
         )
+
+        if step_idx >= total_steps - 1:
+            if pass_start_sigma >= 0.95 and pass_end_sigma > 0.05:
+                self._last_pass1_sig = (latent_t, lat_h, lat_w, pass_end_sigma, time.monotonic())
+            else:
+                self._last_pass1_sig = None
+            self._active_pass2_skip_dense = False
 
         v_out = resp["video_out"].unsqueeze(0)[:, :, :orig_t, :orig_h, :orig_w].to(device=device, dtype=video_x.dtype)
         if audio_x is not None and audio_t > 0:
@@ -2457,6 +2596,64 @@ def _parse_safetensors_meta(data: bytes) -> dict[str, Any]:
         return {}
 
 
+def _load_safetensors_tensor_zerocopy(
+    buf: bytearray | bytes,
+    key: str,
+) -> tuple[dict[str, Any], torch.Tensor | None]:
+    """Parse safetensors header and wrap a single tensor over `buf` with strict validation."""
+    buf_len = len(buf)
+    if buf_len < 8:
+        raise ValueError(f"safetensors payload truncated ({buf_len} bytes)")
+    hdr_len = struct.unpack_from("<Q", buf, 0)[0]
+    data_base = 8 + hdr_len
+    if hdr_len == 0 or data_base > buf_len:
+        raise ValueError(f"safetensors invalid header length {hdr_len} (payload {buf_len} bytes)")
+    hdr = json.loads(bytes(memoryview(buf)[8:data_base]).decode("utf-8"))
+    if not isinstance(hdr, dict):
+        raise ValueError("safetensors header must be a JSON object")
+    meta = hdr.get("__metadata__", {})
+    if not isinstance(meta, dict):
+        meta = {}
+    info = hdr.get(key)
+    if not isinstance(info, dict):
+        return meta, None
+    dtype_map = {
+        "U8": (torch.uint8, 1),
+        "F32": (torch.float32, 4),
+        "F16": (torch.float16, 2),
+        "BF16": (torch.bfloat16, 2),
+    }
+    dt_pair = dtype_map.get(str(info.get("dtype", "")))
+    if dt_pair is None or not isinstance(buf, bytearray):
+        return meta, st_load_bytes(bytes(buf)).get(key)
+    dt, itemsize = dt_pair
+    raw_shape = info.get("shape")
+    raw_offs = info.get("data_offsets")
+    if not isinstance(raw_shape, list) or not isinstance(raw_offs, list) or len(raw_offs) != 2:
+        raise ValueError(f"safetensors malformed tensor descriptor for {key!r}")
+    shape = [int(x) for x in raw_shape]
+    if any(d < 0 for d in shape):
+        raise ValueError(f"safetensors negative dimension in shape {shape} for {key!r}")
+    start_off, end_off = int(raw_offs[0]), int(raw_offs[1])
+    if start_off < 0 or end_off < start_off or data_base + end_off > buf_len:
+        raise ValueError(
+            f"safetensors invalid data_offsets [{start_off}, {end_off}] for {key!r} (data_size={buf_len - data_base})"
+        )
+    nbytes = end_off - start_off
+    numel = 1
+    for d in shape:
+        numel *= d
+    expected_bytes = numel * itemsize
+    if nbytes != expected_bytes:
+        raise ValueError(
+            f"safetensors byte length mismatch for {key!r}: got {nbytes}, expected {expected_bytes} (shape={shape}, dtype={info.get('dtype')})"
+        )
+    if nbytes == 0:
+        return meta, torch.empty(shape, dtype=dt)
+    t = torch.frombuffer(buf, dtype=dt, count=numel, offset=data_base + start_off).view(*shape)
+    return meta, t
+
+
 class _TelaRemoteVAEProxy:
     """Drop-in ComfyUI VAE wrapper that routes 5D H3 video latents to `tela serve` `/v1/h3/vae_decode`.
 
@@ -2538,21 +2735,27 @@ class _TelaRemoteVAEProxy:
                     {"latent": lat_cpu},
                     metadata={"return_dtype": self._return_dtype},
                 )
-                resp_bytes = self._client.vae_decode(req_bytes)
-                last_meta = _parse_safetensors_meta(resp_bytes)
-                tensors = st_load_bytes(resp_bytes)
-                frames = tensors.get("frames")
+                raw_fn = getattr(self._client, "vae_decode_raw", None)
+                if raw_fn is not None:
+                    resp_buf = raw_fn(req_bytes)
+                    last_meta, frames = _load_safetensors_tensor_zerocopy(resp_buf, "frames")
+                else:
+                    resp_bytes = self._client.vae_decode(req_bytes)
+                    last_meta = _parse_safetensors_meta(resp_bytes)
+                    frames = st_load_bytes(resp_bytes).get("frames")
                 if frames is None or frames.ndim != 4 or int(frames.shape[-1]) != 3:
                     raise RuntimeError(
                         f"unexpected /v1/h3/vae_decode frames shape={None if frames is None else tuple(frames.shape)}"
                     )
                 if frames.dtype == torch.uint8:
                     frames_f32 = frames.to(dtype=torch.float32).div_(255.0)
+                elif frames.dtype == torch.float32:
+                    frames_f32 = frames if frames.is_contiguous() else frames.contiguous()
                 else:
                     frames_f32 = frames.to(dtype=torch.float32)
                 batch_frames.append(frames_f32.unsqueeze(0))
 
-            out = torch.cat(batch_frames, dim=0)
+            out = batch_frames[0] if len(batch_frames) == 1 else torch.cat(batch_frames, dim=0)
             out_dev = getattr(self._native_vae, "output_device", None)
             if out_dev is not None and out.device != out_dev:
                 out = out.to(device=out_dev)
