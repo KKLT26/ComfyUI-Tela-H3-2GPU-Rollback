@@ -50,8 +50,8 @@ tela serve (--tp-devices 0,1 or --sp-devices 0,1, --preload-codecs off, --video-
 | Hardware Topology | Parallel Mode (`auto`) | Non-P2P Comm (`auto`) | LoRA Mode (`auto`) | Spark & SM75 Kernels | Video VAE (`TelaH3RemoteVAEProxy`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Single GPU** (e.g. 2080 Ti 22G / 3090 / 4090 / 5090) | Single GPU 0 | — | **`fold` (FP32 exact fold + `.telafold` cache)** | ON (SM75 auto enables 16 KiB Spark + optimized INT8 GEMM) | Tela native C++ INT8/FP16 VAE |
-| **Dual GPU ≥ 20 GiB** (2× 2080 Ti 22G / 3090 / 4090 / 5090) | **SP2 Sequence Parallel** (`-58.3%` theoretical volume / `-58.1%` comm micro-bench; actual residency depends on resolution/length/LoRA) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
-| **Dual GPU 15–16 GiB** (2× T4 / 4060 Ti 16G / 4080 16G) | **TP2 Tensor Parallel** (50/50 weight residency) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
+| **Dual GPU ≥ 20 GiB** (2× 2080 Ti 22G / 3090 / 4090 / 5090) | **SP2 Sequence Parallel** (ComfyUI managed auto policy; `-58.3%` theoretical volume, physical 2× T4 micro-bench `host_exchange -53.7%` / `p2p -58.2%`; standalone PS1 launcher uses TP2) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
+| **Dual GPU 15–16 GiB** (2× T4 / 4060 Ti 16G / 4080 16G) | **TP2 Tensor Parallel** (`50/50` weight residency under tested 2× T4 workload) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
 | **Heterogeneous Pair** (e.g. 4090+3060 / 5090+3090) | **Split Mode** (Main GPU DiT, Aux GPU CLIP+VAE) | — | **`fold` (FP32 + cache)** | ON | Bypassed by default when isolated (keeps DiT hot) |
 
 > **Operational Notes**:

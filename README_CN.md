@@ -50,8 +50,8 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 | 硬件场景 | 并行模式（`auto`） | 非 P2P 双卡通信（`auto`） | LoRA 模式（`auto`） | Spark & SM75 优化 | 视频 VAE（`TelaH3RemoteVAEProxy`） |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **单卡**（如 2080 Ti 22G / 3090 / 4090 / 5090） | 单卡 GPU 0 | — | **`fold`（FP32 精确折叠 + `.telafold` 缓存）** | ON（SM75 自动启用 16 KiB Spark + 优化 INT8 GEMM） | Tela 原生 C++ INT8/FP16 VAE |
-| **双卡 ≥ 20 GiB**（双 2080 Ti 22G / 3090 / 4090 / 5090） | **SP2 序列并行**（理论激活通信量 `-58.3%`，实测微基准 `-58.1%`；是否全驻留视分辨率/时长/LoRA 而定） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
-| **双卡 15–16 GiB**（双 T4 / 4060 Ti 16G / 4080 16G） | **TP2 张量并行**（保 50/50 权重全驻留） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
+| **双卡 ≥ 20 GiB**（双 2080 Ti 22G / 3090 / 4090 / 5090） | **SP2 序列并行**（ComfyUI 托管自动策略；理论激活通信量 `-58.3%`，物理双 T4 微基准 `host_exchange -53.7%` / `p2p -58.2%`；独立 PS1 启动器仍走 TP2） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
+| **双卡 15–16 GiB**（双 T4 / 4060 Ti 16G / 4080 16G） | **TP2 张量并行**（双 T4 指定测试配置下实现 `50/50` 权重常驻） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
 | **异构双卡**（如 4090+3060 / 5090+3090） | **Split Mode**（主卡常驻 DiT，副卡 CLIP+VAE） | — | **`fold`（FP32 + 缓存）** | ON | 隔离模式下默认旁路（保主卡 DiT 热驻留） |
 
 > **关键调优与注意事项**：

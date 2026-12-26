@@ -307,7 +307,10 @@ if ($action -eq "1") {
     $envRam = "$env:TELA_RAM_BUDGET".Trim()
     $envSpill = "$env:TELA_SPILL_DIR".Trim().Trim('"')
     $ramLow = $envRam.ToLowerInvariant()
-    if ($ramLow -notin @("off", "none", "0", "auto")) {
+    if ($ramLow -notin @("off", "none", "0")) {
+        if ($ramLow -eq "auto") {
+            $envRam = ""
+        }
         $spillDir = if ($envSpill) { $envSpill } else { Join-Path $rootDir "tela_spill" }
         if ($envRam) {
             New-Item -ItemType Directory -Force -Path $spillDir | Out-Null
