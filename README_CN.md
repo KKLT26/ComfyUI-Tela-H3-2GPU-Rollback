@@ -2,7 +2,7 @@
 
 [English README](./README.md) · [安装与参数文档](./docs/USAGE_CN.md) · [无限画布接入（API + 补丁）](./integrations/infinite-canvas/README_CN.md) · [Kaggle 2× T4 评测](./kaggle/README.md)
 
-基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela)（`v0.5.24`，`sm_75 / 86 / 89 / 120`）的零 NCCL 双卡 Megatron 张量并行（TP）补丁与预编译包，配合独立 ComfyUI 插件 `ComfyUI-Tela-H3-Bridge`，为原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector)（H3 导演台，作者：拉拉拉的小黄瓜）提供纯潜空间 DiT 推理桥接（`POST /v1/h3/eval`）、17 帧潜空间回退（跳过 VAE 二次编码）与多段连续续接能力。
+基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela)（`v0.5.24`，`sm_75 / 86 / 89 / 120`）的零 NCCL 双卡 **TP2（张量并行）+ SP2（Ulysses 序列并行）+ 原生双卡并行 INT8 Video VAE** 补丁与预编译包，配合独立 ComfyUI 插件 `ComfyUI-Tela-H3-Bridge`，为原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector)（H3 导演台，作者：拉拉拉的小黄瓜）提供纯潜空间 DiT 推理桥接（`POST /v1/h3/eval`）、远程双卡 Video VAE 解码代理（`POST /v1/h3/vae_decode`），以及**三合一纯潜空间「直接续接 / 17 帧无损回退 / 前后拼接 A→B」单节点**（全流程跳过 VAE 二次编码）。
 
 ---
 
@@ -18,126 +18,131 @@
 
 ---
 
-## 系统架构
+## 系统架构（v0.5.0）
 
 ```text
 ComfyUI（原版 Songssx/ComfyUI-MiniMaxH3-TimelineDirector）
-├── [UNETLoader -> LoRA -> Attention] ──(lazy)──> [TelaH3RemoteModelLoader]
-│                                                        │
-│                                                        v
-│                                         MiniMaxH3FiniteSegmentVideoSampler
-│                                                        │
-│                                                        v
-│                                               [MiniMaxH3Archive17F] ──> SaveVideo
-│                                                        │
-│                                                 (可选 -17f * k)
-│                                                        v
-│                                               [MiniMaxH3Rollback17F]
-│                                                 ├── 裁剪 MP4 与回退缓存
-│                                                 └── LATENT ──> [RollbackContinuePlan]
+├── [UNETLoader -> LoRA -> Attention] ──(lazy)──> [TelaH3RemoteModelLoader] (TP2 / SP2 / Split / Native)
+├── [Video VAELoader] ──────────────────────────> [TelaH3RemoteVAEProxy]    (1-GPU / 2-GPU 并行 INT8 解码)
+├── [MiniMaxH3TimelinePlanner] ──> [MiniMaxH3LatentContinueBridge]（三合一：新镜头 OFF / 直接续接·17f回退 / 前后拼接 A→B）
+│                                         │
+│                                         v
+│                          MiniMaxH3FiniteSegmentVideoSampler
+│                                         │
+│                                         v
+│                                [MiniMaxH3Archive17F] ──> SaveVideo
 │
-│  HTTP 127.0.0.1:8765  (POST /v1/h3/eval, safetensors 载荷)
+│  HTTP 127.0.0.1:8765  (POST /v1/h3/eval + POST /v1/h3/vae_decode + POST /free)
 v
-tela serve --tp-devices 0,1 --preload-codecs off
-├── GPU 0: 28 注意力头, 7168 FFN, :branch LoRA (~10.5 GB 权重)
-├── GPU 1: 28 注意力头, 7168 FFN, :branch LoRA (~10.5 GB 权重)
-└── PeerChannel AllReduce (CUDA P2P / NVLink -> Pinned Host Bounce 回退)
+tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video-vae-decode ...)
+├── TP2（<20 GiB 双卡默认）：56→28 头 + 14336→7168 FFN，每卡 ~10.5 GB（50/50 全常驻）
+├── SP2（≥20 GiB 双卡默认）：序列对半切分 + AllGather/AllToAll，每层激活通信量 -58.3%（与单卡逐位一致）
+├── PeerChannel：CUDA P2P 自动探测 → 非 P2P 默认 host_exchange（16 MiB 双工流水线）+ Gate 融合
+└── ViT3DDecoder：原生双卡时间分块并行解码（5 帧 FP16 接缝融合，与单卡 max_abs=0 逐像素一致）
 ```
 
 ---
 
-## 技术规格
+## v0.5.0 核心特性与默认策略
 
-### 张量并行引擎（`tela-patch/`）
-- **零 NCCL 通信层（`PeerChannel`）**：支持 Windows / Linux 双平台（`native/src/kernels/common/peer_comm.{h,cu}`），自动探测直连 CUDA P2P（NVLink / PCIe P2P），执行 256B P2P 往返探针校验；无 P2P / 跨主机桥（PHB）拓扑下提供三种锁页主机中转路径：`host_bounce`（经典 4 跳保底默认）、`host_pipeline`（RS+AG 分块流水线）与 **`host_exchange`（2 跳完整交换 + 独立 D2H/H2D 全双工分块流水线；实机物理 `2× Tesla T4` 诊断测速比 `host_bounce` 提速 `1.64×`、甚至略快于 PHB 直连 `p2p` `1.07×`，真实 672p 6 步生成通信耗时降 `41.0%`、成片像素 PSNR = `∞ dB` 比特级完全一致）**，均通过 `--tp-transport` / `TELA_TP_TRANSPORT` 与 `--tp-chunk-mb` / `TELA_TP_CHUNK_MB` 切换。
-- **双卡硬件诊断工具（`p2p-bench.exe --diag --markdown`）**：零新增 DLL 依赖动态调用 NVML，自动读取系统/WDDM/驱动、两张卡真实 PCIe 代际与通道宽度、P2P 探测、多轮独立数据双缓冲复用数值校验（覆盖 A/B、Chunk 扫测与多尺寸扫测，失败返回非零退出码 `2`）并输出一键可复制的 Markdown 诊断报告。
-- **长时间运行稳定性（v0.1.1+）**：`PeerChannel` 生产默认关闭 CUDA Event 通信计时（`--tp-timing off`；开启时在每次 `evaluate_step()` 自动结算并设上限），双卡线程同步采用异常安全 `run_with_peer`（主卡异常时必等待副卡线程收束），避免长会话 Event 累积或悬空引用。
-- **权重与计算切分**：双卡切分注意力头（`56 -> 28`）与 FFN 隐藏维（`14336 -> 7168`），单卡 DiT 权重占用由约 `21 GB` 降至约 `10.5 GB`，在 `2× 16 GB–24 GB` 设备上实现 `50/50` 全层常驻。
-- **双卡 `:branch` LoRA 并行**：支持跨卡 BF16 LoRA 分支计算（`dit_branch.cpp`），同时兼容 `:fold`。
-- **纯潜空间单步接口（`POST /v1/h3/eval`）**：配合 `--preload-codecs off`，仅在引擎侧分配 DiT 权重，支持单卡 CUDA Graph 与双卡 TP、Drift-Control 逐行时间步（`video_rows_t` / `audio_rows_t`）、PDD 与 HorizonBasis，`GET /health` 与每步响应头实时回报 `tp_world / tp_mode / tp_devs / resident_blocks / peer_resident_blocks`，Qwen3-VL 与 VAE 仍由 ComfyUI 管理。
-- **启用方式**：支持 `--tp-devices 0,1`、`--tp-host-bounce on`、`TELA_TP_DEVICES=0,1`、`TELA_TP_HOST_BOUNCE=1` 与 `TELA_TP_EMULATE=2`（覆盖 CLI、HTTP 服务及 C API）。
+### 1. 硬件自适应默认配置（开箱即用）
 
-### ComfyUI 桥接与 17 帧潜空间回退插件（`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`）
-- **惰性后端调度（`TelaH3RemoteModelLoader`）**：支持 `auto` / `tela` / `native` 切换。在默认 `auto` 模式下，只要本地服务在线或已放置 `bin/tela.exe`（且通过 Windows CUDA 13 / VC++ 运行库预检，`auto_launch=True`），即通过 ComfyUI Lazy Input 跳过上游 PyTorch UNet 分配（`0 VRAM`），自动解析上游 `UNETLoader` 与启用中的 `LoraLoaderModelOnly`，无窗口托管后台 `bin/tela.exe` 子进程，推理前自动清理 ComfyUI `comfy-aimdo` 显存缓冲，并在推理间隔调用 `/free` 释放显存；未放置 `tela.exe` 或缺少 `cublasLt64_13.dll` 时零报错自动回退至原生 `spark-attn` 链路（并给出明确提示）。
-- **同构双卡 TP + 异构双卡分工（Split Mode）与真实遥测**：`tp_devices = auto` 自动校验两张卡的 SM 架构、显存与 SM 数量比例——同构双卡自动开启 2-GPU TP（`0,1`），异构混插（如 `4090 + 3060 12G`、`5090 + 3090`、`3090 + 2080 Ti`、甚至 `4090 + 1080 Ti`）自动切入 **Split Mode（主卡常驻 Tela DiT，副卡承担 Qwen3-VL 文本编码与视频/音频 VAE）**。节点通过结构化 `TELA_DEVICE_PLAN` 输出（零全局共享状态）直连默认工作流已内置的 `TelaH3SplitDeviceBind`（遵循 ComfyUI 官方 `deepclone_multigpu` + `register_load_device` 规范；在 `single` / `tp` / `native` 或单卡环境下严格原样透传不改设备），配合按实际连线校验的 GPU 显存隔离钩子，实现主卡 50/50 热驻留不反复 `/free`、副卡编解码不被驱逐（仍保留 latent/条件经本机 HTTP 的轻量传输）。每步日志与 `active_backend` 实时显示 `TP=2(...)` 或 `SPLIT(dit=GPU0,aux=GPU1,hot)` 状态。
-- **全量潜空间归档（`MiniMaxH3Archive17F`）**：将单段与多段合并输出的视频、音频及 SelfLift 潜空间持久化至 `ComfyUI/user/h3_full_latents/`（`h3_multi_seg_v1`）。
-- **17 帧潜空间回退（`MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan`）**：
-  - 按 `17 × k` 帧边界直接裁切归档潜空间，跳过 VAE 二次编码，直接注入 `MiniMaxH3TimelinePlanner`（`Segment Plan`）。
-  - 与推理引擎解耦：在分辨率与 `lowres_scale` 保持一致的条件下，支持 `tela <-> native` 与 `2-Pass <-> 单采` 跨模式续接。
-  - 当 `enable = False` 或 `rollback_steps = 0` 时，通过 `ExecutionBlocker` 跳过下游预览保存，避免重复落盘。
-  - 基于 H.264 裸流 SHA-256（`cut_stream_`）关联历史缓存，改名或重封装后仍可匹配，并支持将帧精确裁剪后的 MP4 导出至 `ComfyUI/output/h3_director_cuts/`。
+| 硬件场景 | 并行模式（`auto`） | 非 P2P 双卡通信（`auto`） | LoRA 模式（`auto`） | Spark & SM75 优化 | 视频 VAE（`TelaH3RemoteVAEProxy`） |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **单卡**（如 2080 Ti 22G / 3090 / 4090 / 5090） | 单卡 GPU 0 | — | **`fold`（FP32 精确折叠 + `.telafold` 缓存）** | ON（SM75 自动启用 16 KiB Spark + 优化 INT8 GEMM） | Tela 原生 C++ INT8/FP16 VAE |
+| **双卡 ≥ 20 GiB**（双 2080 Ti 22G / 3090 / 4090 / 5090） | **SP2 序列并行**（`-58%` 通信 + 50/50 全常驻） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
+| **双卡 15–16 GiB**（双 T4 / 4060 Ti 16G / 4080 16G） | **TP2 张量并行**（保 50/50 权重全驻留） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
+| **异构双卡**（如 4090+3060 / 5090+3090） | **Split Mode**（主卡常驻 DiT，副卡 CLIP+VAE） | — | **`fold`（FP32 + 缓存）** | ON | 隔离模式下默认旁路（保主卡 DiT 热驻留） |
+
+> **关键调优与注意事项**：
+> 1. **双卡固定 Turbo LoRA 批量出片提速（`lora_mode = fold`）**：双卡 `auto` 刻意保守走 `branch`（零重定量化差异、无冷启折叠等待、不占 ~19.5 GiB 缓存盘）；若双卡固定使用同一底模 + Turbo 8 步 LoRA 连续批量出片，手动将 `lora_mode` 改为 **`fold`** 可额外提速 **~12%–13%**（首次会折叠并落盘 `.telafold` 缓存，后续重启 ~25s 秒命中）。若使用**预融合底模**并旁路 `LoraLoaderModelOnly`，`auto` 即为满速。
+> 2. **内存分档 `--ram-budget` 与 Windows WDDM 单卡提示**：托管启动按宿主机内存自动分档——`> 72 GiB` 不限、`48–72 GiB`（64 GB 内存）默认 **`12gb`**（防止 10 秒高分流式换入反复读盘）、`< 48 GiB`（32 GB 内存）默认 **`4gb`**，可用 `TELA_RAM_BUDGET`（如 `off` / `16gb`）覆盖。Windows 亮机单卡跑 10 秒高分二采（SelfLift）时，请避免浏览器挂过多高清预览占用显存触发 WDDM 共享内存降速，必要时可设 `TELA_VRAM_BUDGET`（如 `20gb`）预留显示余量。
+> 3. **步数搭配**：开启导演台二采（`secondPass = true`）推荐 **`12` 步**（8 低分 + 4 高分）；关闭二采单阶段配合 8 步 Turbo LoRA 改 **`8` 步**即可。
+
+### 2. 三合一纯潜空间控制器（`MiniMaxH3LatentContinueBridge`）
+
+已集成至新版统一工作流 [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json)（原双节点 `MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan` 与独立 `Prepare/Splice` 节点全部保留向后兼容）：
+- **🟢 新镜头 OFF**：正常从头生成新镜头，零开销透传并自动跳过裁切预览 `SaveVideo`。
+- **➡ 直接续接 / 17 帧无损回退**：`trim_a_steps_17f = 0` 直接拿镜头 A 末尾潜变量无损续接；`≥ 1` 往前按 `N × 17` 帧精确回退，内置视频预览、末帧定位与一键 `✂ 导出裁剪`（`cut_stream_` H.264 裸流哈希匹配，改名/重封装不丢失）。
+- **🌉 前后纯潜空间拼接 A→B**：双栏预览前段 A（尾锚）+ 后段 B（头锚），直接锁定两段原片潜空间，跳过 VAE 二次编码；默认 **`full_spliced` 一步出全片**（纯潜空间拼合 `A前 + 过渡 + B后` 后一次性解码，`A/B` 区域像素相对原片 **`PSNR = ∞ dB`**），兼容 1-Pass 与 2-Pass SelfLift 及双卡并行 VAE。
+- **使用硬条件与锚点建议**：
+  - 锚点长度默认 **`22f (7 tok)`**（~0.92s 动作/声音惯性，适配 `≥ 56f` 桥接，推荐 `73f/90f`）；长上下文 **`39f (12 tok)`** 需搭配 **`≥ 90f`** 桥接（推荐 `107f/124f` 或 10 秒）；紧凑 **`5f (2 tok)`** 适配极短过渡。
+  - 前后拼接 A→B 要求镜头 A 与镜头 B **分辨率一致**且经 `MiniMaxH3Archive17F` 归档，导演台分段数设为 **`1`**（单段）。
+
+---
+
+## 画质影响透明度清单（哪些零损，哪些有差异）
+
+| 优化项 | 是否影响画质 / 内容 | 实测对齐指标 | 说明与回退方式 |
+| :--- | :---: | :--- | :--- |
+| **`host_exchange` 通信 + Gate 融合（M2.3-A）+ 实验性 FC2 重叠（M2.3-B）** | **❌ 零影响（逐位无损）** | 视频 `PSNR = ∞ dB`，音频 `max_abs = 0` | 纯通信调度与无损融合；`host_exchange` 已默认用于非 P2P 双卡。 |
+| **SM75 Spark `16 KiB` 共享内存内核（M1）** | **❌ 零影响（逐位无损）** | 视频 `PSNR = ∞ dB`，音频 `max_abs = 0` | 保持原版选块与 INT8 数学不变，仅降 SMEM 提占用率；可设 `TELA_SM75_SPARK_MODE=baseline`。 |
+| **SM75 INT8 MMA GEMM `v2_auto`（M2）** | **❌ 零影响（逐位无损）** | 视频 `PSNR = ∞ dB`，音频 `max_abs = 0` | 双缓冲与 L2 Swizzle 优化；可设 `TELA_SM75_GEMM_MODE=baseline`。 |
+| **SM75 `:branch` LoRA 算子优化（M2.4）** | **❌ 零影响（逐位无损）** | 视频/音频逐位一致 | 纯共享内存与访存流水优化；可设 `TELA_SM75_LORA_OPT=off`。 |
+| **SP2 双卡序列并行（M2.5，含对称 Reblock 缓存协调）** | **❌ 零影响（与单卡逐位一致）** | 对比单卡 **MP4 SHA-256 100% 相同** | 不拆单头/MLP 归约顺序，连双卡浮点顺序差都消除。 |
+| **权重借用 `/free` 零落盘 & `.telafold` 缓存 & 内存分档（M2.7）** | **❌ 零影响（逐位无损）** | 冷/热/`/free` 前后 **MP4 SHA-256 相同** | 纯权重生命周期与磁盘缓存；可设 `TELA_FOLD_CACHE=off`。 |
+| **原生双卡并行 INT8 Video VAE（M2.8）** | **❌ 零影响（相对单卡 Tela VAE）** | U8 & F32 **`max_abs = 0`**，MP4 逐字节一致 | 保留原版 5 帧时序融合顺序；可设 `TELA_VAE_PARALLEL=0` 或关闭代理节点回原生 PyTorch VAE。 |
+| **17 帧回退 & 双向纯潜空间拼接 A→B（A/B 保留区）** | **✅ 正向保护画质** | `A前/A锚/B锚/B后` **`PSNR = ∞ dB`** | 绕过 MP4→RGB→VAE 重编码，无二代画质衰减。 |
+| **TP2 张量并行 vs 单卡** | **⚠️ 同档画质，存在微小数值偏移** | 对比单卡 PSNR `34.35 dB` / SSIM `0.950` | 跨卡 AllReduce 的 BF16 舍入与加法顺序差导致随机轨迹微漂，**非画质下降**；需逐位对齐单卡请选 `parallel_mode = sp2`。 |
+| **`spark = on` 稀疏注意力 vs `spark = off` Dense** | **⚠️ 极轻微近似（肉眼极难分辨）** | 5s 672p 对比 Dense PSNR `40.46 dB` / SSIM `0.9791` | 保留 Top-K 20% 关键块换 ~1.5×–1.8× 提速；极致保真可切 `spark = off`。 |
+| **`lora_mode = fold`（FP32 精确折叠）vs `branch`（BF16 旁路）** | **⚠️ 会改变画面细节分布与部分音频轨迹** | 对比 `branch` PSNR `19.5–21 dB`（原版 BF16 舍入 bug 仅 `14.3 dB`）；部分种子音频相似度偏低 | 折叠后必须重新做一次 INT8 量化带来重定量化噪声；FP32 累加已彻底修复原版模糊/失真，主体质感与动作接近，但背景细部和音轨会变化。画质基准优先请用 **`branch`**（双卡默认）。 |
+
+---
+
+## 引擎与插件组件明细
+
+### 引擎补丁（`tela-patch/`，`68` 个文件，基于上游 `3fe81c8`）
+- **零 NCCL 通信层（`PeerChannel`）**：Windows / Linux 跨平台，自动探测直连 CUDA P2P（256B 探针自检）；无 P2P / PHB 拓扑下 `auto` **默认启用 `host_exchange`（16 MiB 分块双工流水线 + AR#2/MLP Gate 融合）**，同时保留 `host_pipeline` / `host_bounce` 切换（`--tp-transport` / `TELA_TP_TRANSPORT`）。
+- **双模式并行（TP2 + SP2）**：`--tp-devices 0,1`（权重对半切分，双 16 GB 全驻留）与 `--sp-devices 0,1`（Ulysses 序列并行，通信量 `-58.3%`，带对称 Reblock 缓存协调与单卡逐位一致）。
+- **FP32 精确 INT8 Fold & `.telafold` 持久化缓存（M2.6 / M2.7）**：修复原版 INT8 ConvRot `:fold` 的 BF16 累加吞噬 LoRA 缺陷（`TELA_H3_INT8_FOLD_FP32=1`），并在 `/free` 挂起期间直接借用 `.telafold` / 原底模实现 **0 MiB 磁盘重写**。
+- **双卡并行 Video VAE 与独立 HTTP 端点（M2.8）**：`ViT3DDecoder` 连续时间分块双卡并行（`TELA_VAE_PARALLEL=auto|1|0`）+ `POST /v1/h3/vae_decode`（惰性跳过文本编码器检查，缺 INT8 VAE 时自动回退 `minimax_h3_video_vae_fp16.safetensors`）。
+- **SM75（Turing）深度优化与四层 Profiler**：16 KiB Spark 内核、双缓冲自适应 Swizzle INT8 GEMM、SM75 `:branch` LoRA 优化、按卡独立 CUDA Event 池的四层 Profiler（`TELA_H3_PROFILE=1`）与 `p2p-bench.exe --diag --markdown` 硬件诊断工具。
+
+### ComfyUI 插件（`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`）
+- **`TelaH3RemoteModelLoader`**：惰性 `auto / tela / native` 切换，托管无窗口后台 `bin/tela.exe`，自动识别 `TP2` / `SP2`（`parallel_mode`）/ 异构 `Split Mode`（输出 `TELA_DEVICE_PLAN`），自动发现 `--video-vae-decode`，内置 3 档 `--ram-budget` 与 Windows CUDA 13 / VC++ DLL 预检。
+- **`TelaH3RemoteVAEProxy`**：即插即用包装 ComfyUI `VAELoader`，在线时走 Tela 远程（双卡并行）INT8 解码，离线/`native`/Split 隔离模式下自动无感回退原生 VAE。
+- **`TelaH3SplitDeviceBind`**：异构双卡副卡绑定节点（`deepclone_multigpu` + `register_load_device`），同构双卡/单卡严格原样透传。
+- **`MiniMaxH3LatentContinueBridge`**：三合一纯潜空间控制器（新镜头 OFF / 直接续接·17 帧回退 / 前后拼接 A→B），零侵入挂接原版导演台并保留全部旧版独立节点兼容。
+- **`MiniMaxH3Archive17F`**：单段与多段全量音视频 + SelfLift 潜空间持久化归档（`ComfyUI/user/h3_full_latents/`）。
 
 ---
 
 ## 基准测试结果
 
-### 1. 双卡张量并行加速（Kaggle `2× Tesla T4`，15 GB × 2，`sm_75`，Pinned Bounce）
+### 1. 物理 `2× Tesla T4` 端到端演进（`1184×672, 73f, 8 步, Turbo LoRA 0.75`, `host_exchange 16 MiB`）
 
-| 测试项 | `1× T4` | `2× T4 TP` | 加速比 | 权重驻留 |
-| :--- | :---: | :---: | :---: | :---: |
-| `832×480`, `73f` DiT | `104.8 s` | `62.9 s` | `1.67×` | `31/50 -> 50/50` |
-| `1184×672`, `73f` DiT | `221.3 s` | `126.2 s` | `1.75×` | `31/50 -> 50/50` |
-| `tela serve` 热启动端到端（`:branch` 8 步） | `225.8 s` | `113.2 s` | `2.00×` | `31/50 -> 50/50` |
-| `1184×672`, `124f` (`5.17 s`), `:branch` | — | `通信占比 14.9%` | — | `50/50` |
+| 里程碑 / 配置 | 并行与 LoRA 模式 | 权重驻留 | DiT 热跑中位数 | 整片端到端热跑 | `/free` 耗时 & 落盘 | 备注 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `v0.3.0-beta.1` 基线 | TP2 `:branch` (`host_bounce`) | `50/50` | `197.63 s` | `303.89 s` | — | 初始通信基线 |
+| `v0.3.0-beta.1` | TP2 `:branch` (`host_exchange`) | `50/50` | `187.42 s` | `294.04 s` | — | 通信降 `41%`，PSNR `∞` |
+| `v0.4.0-beta.1` | TP2 `:branch` (SM75 M1+M2+Gate) | `50/50` | `173.66 s` | `283.7 s` (CLI) | — | 跨会话历史对照 |
+| `v0.5.0` M2.5/M2.7 | TP2 `:branch`（`tela serve` 热跑） | `50/50` | `177.26 s` | `211.79 s` | `1.12 s` / `0 MiB` | 画质逐位基准 |
+| `v0.5.0` M2.5/M2.7 | SP2 `:branch`（`tela serve` 热跑） | `37/50` | `175.55 s` | `211.00 s` | `0.85 s` / `0 MiB` | 通信 `-43.2%`，与单卡逐位一致 |
+| **`v0.5.0` M2.7** | **TP2 FP32 `:fold` + `.telafold`** | **`50/50`** | **`150.80 s`** | **`186.69 s`** | **`1.34 s` / `0 MiB`** | **比 TP2 `:branch` 快 `25.1 s`（`-11.9%`）** |
+| **`v0.5.0` M2.7** | **SP2 FP32 `:fold` + `.telafold`** | **`40/50`** | **`147.26 s`** | **`184.19 s`** | **`0.77 s` / `0 MiB`** | **比 SP2 `:branch` 快 `26.8 s`（`-12.7%`）** |
 
-- 双卡与单卡输出一致性（`1184×672`, `73f`）：PSNR `34.35 dB`，SSIM `0.950`。
+- **M2.8 双卡并行 Video VAE（`TELA_VAE_PARALLEL`）**：本机 RTX 2080 Ti `emulate2` 全边界验证 `7/7` 形状（`t=1/6/12/14/17/22/27`）U8 & F32 均 **`max_abs = 0`**，672p 73 帧接缝融合仅 `6.2 ms`（`0.08%`）；物理 `2× T4` 实测脚本 [`scripts/kaggle_vae_parallel_bench.py`](./scripts/kaggle_vae_parallel_bench.py) 就绪待终审跑分。详细各里程碑报告见 `docs/V040_*` 与 `docs/V050_*`。
 
-#### 物理 `2× Tesla T4` 四种通信路径实测对比（`v0.3.0-beta.1`, `p2p-bench --diag`, `205.1 MiB`）
+### 2. 单卡 `RTX 2080 Ti 22 GB` 实测参考
 
-| 通信方式 | 单次 AllReduce | 100 次（1 步） | 有效带宽（单向 / 双向） | 相对 `host_bounce` | 数值校验 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `host_bounce`（v0.1.1 默认） | `68.708 ms` | `6,870.8 ms` | `3.13 / 6.26 GB/s` | `1.00×` | `PASS` |
-| `host_pipeline`（RS+AG 流水线） | `56.882 ms` | `5,688.2 ms` | `3.78 / 7.56 GB/s` | `1.21×` | `PASS` |
-| `p2p`（PCIe PHB 直连） | `44.797 ms` | `4,479.7 ms` | `4.80 / 9.60 GB/s` | `1.53×` | `PASS` |
-| **`host_exchange`（`16 MiB` 分块）** | **`41.783 ms`** | **`4,178.3 ms`** | **`5.15 / 10.29 GB/s`** | **`1.64×`** | **`PASS`** |
-
-- **物理 `2× T4` 真实 `1184×672, 73f` 生成对比（`seed=42`, `50/50` 常驻）**：
-  - 无 LoRA 6 步：`host_bounce` 通信 `35.85 s`（占 DiT `27.7%`，带宽 `3.16 GB/s`，DiT `129.40 s`）→ **`host_exchange` 通信 `21.14 s`（占 DiT `17.1%`，通信降 `41.0%`，带宽 `5.35 GB/s` / `1.69×`，DiT 降 `4.5%` 至 `123.58 s`）**，解码视频帧像素完全一致（`PSNR = inf dB`）。
-  - Turbo 8 步 `:branch` LoRA（`0.75`）：`host_bounce` DiT `197.63 s`（总 `303.89 s`）→ **`host_exchange` DiT `187.42 s`（省 `10.21 s` / `-5.2%`，总 `294.04 s`，峰值显存 `12.81 GiB`）**，解码视频帧像素完全一致（`PSNR = inf dB`）。
-- **Windows 单卡模拟参考（`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM）**：`host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms`（通信层 `1.44×–1.46×`；真实 Windows 物理双卡实测数据持续征集中）。
-
-#### `v0.4.0-beta.1` SM75 底层算子加速、四层 Profiler 与 M2.3 实测
-- **默认开关策略**：
-  - **SM75 Spark INT8 `16 KiB` 内核（`sm75_16k_sb2`）**：Turing（`sm_75`）**默认开启**，消除 `33 KiB > 32 KiB` 共享内存占用悬崖（`2 blk/SM`、0 寄存器溢出；可用 `TELA_SM75_SPARK_MODE=16k|32k|baseline` 切换），详见 [`docs/V040_M1_BENCHMARK.md`](./docs/V040_M1_BENCHMARK.md)。
-  - **SM75 INT8 MMA GEMM（`v2_auto(sw4/sw8)`）**：Turing（`sm_75`）**默认开启**，双缓冲寄存器流水线 + 自适应 Swizzle 将全部 12 组 H3/VAE GEMM 推至实测峰值的 `81.0%–94.8%`（可用 `TELA_SM75_GEMM_MODE=auto|baseline|v2|v2s8` 切换），详见 [`docs/V040_M2_BENCHMARK.md`](./docs/V040_M2_BENCHMARK.md)。
-  - **`host_exchange` AR#2 + MLP 残差 Gate 融合（M2.3-A）**：`host_exchange` 下**默认开启**（`TELA_TP_AR_GATE_FUSE=auto|on|off`），详见 [`docs/V040_M23A_BENCHMARK.md`](./docs/V040_M23A_BENCHMARK.md)。
-  - **FC2 分块计算通信重叠（M2.3-B）**：**默认关闭（实验性）**，需显式 `TELA_TP_FC2_OVERLAP=on`（可选 `TELA_TP_OVERLAP_ROWS=<n>`），详见 [`docs/V040_M23B_BENCHMARK.md`](./docs/V040_M23B_BENCHMARK.md)。
-  - **四层 H3 DiT + Spark + 双卡 Profiler**：**默认关闭**（`TELA_H3_PROFILE=1` 开启）。
-  - **SM80+（RTX 30 / 40 / 50）**：本次 SM75 优化不改变这些架构的 Spark 和 INT8 GEMM 调度。双卡通信改动也适用于这些架构。
-- **单卡 RTX 2080 Ti 2×2 消融实测（`1184×672, 129f, 8 步, --qkv-chunk 4096 --vram-budget 19gb`, Profiler OFF）**：
-  - 原版基线（`A`）：DiT `173.4 s` / 整片 `203.6 s` → Spark `16k`（`B`）：`166.3 s`（`-4.1%`）→ GEMM `v2_auto`（`C`）：`158.4 s`（`-8.7%`）→ **组合默认（`D`）**：**DiT `156.7 s`（`-9.6%`）/ 整片 `185.3 s`（`-9.0%`）**；解码视频 `PSNR = inf dB`，解码 `f32le` 音频（`376,000` 采样）`max_abs = 0, bit_exact = True`。
-- **物理 `2× Tesla T4` 实测（`bab71d7`, `1184×672, 73f, 8 步, :branch LoRA, 50/50 全常驻`）**：
-  - B 组显式指定 `--tp-transport host_exchange --tp-chunk-mb 16`，启用 Gate 融合并关闭 Profiler。自动模式优先探测 P2P，不可用时回退至 `host_bounce`。B 组结果：DiT **`173.662 s`**（`CLI 283.7 s`），相比历史同配置 `v0.3.0-beta.1` `host_exchange`（`187.42 s`，跨会话历史对照）描述性下降 **`7.34%`**。
-  - 实验性 FC2 重叠（`C/E/F/G`）：`AR#2` 末尾暴露等待降 `52.2%–60.5%`（C 对 B，E/F/G 对 D） 且 14/14 音视频解码哈希逐位一致，但同 chunk 墙钟 DiT 变化在 `-0.22%` 至 `+0.82%` 区间内（因此 `TELA_TP_FC2_OVERLAP` 保持默认关闭）。
-
-### 2. 纯潜空间对齐与连续续接（`RTX 2080 Ti 22 GB`）
-
-| 测试项 | Video Cosine | Audio Cosine | 说明 |
-| :--- | :---: | :---: | :--- |
-| T2VA 单步（`--spark off`, `attn-dense=f16`） | `0.9981` | `0.9999` | `1,195 ms` vs. 原生 `3,355 ms` |
-| Ref2VA + 标签单步 | `0.9926` | `0.9998` | — |
-| Drift-Control 动态掩码单步 | `0.9881` | `0.9933` | — |
-| `/free` 显存释放前后一致性 | `1.0000` | `1.0000` | `max_abs = 0.00000` |
-
-- **三镜连续续接（`1184×672`, 2-Pass `8+4`）**：第 1 镜（`124f` -> `-17f` -> `107f`）+ 第 2 镜 C1（`102f`）+ 第 3 镜 C1（`102f`, `steps = 0`）= `311f`（`12.96 s`），音画偏移 `< 0.03 ms`。
-- **单卡 10 s 冷启动参考（`RTX 2080 Ti 22 GB`, `1184×672`, `243f`, 2-Pass `8+4`, Turbo LoRA `0.75`）**：
-  - 旧版 ComfyUI `v0.46.2` 原生（Dense）：DiT 采样 `7m 55s`（`475 s`），冷启动总计 `12m 06s`
-  - 新版 ComfyUI `v0.49.0` 原生（`spark-attn`）：DiT 采样 `6m 29s`（`389 s`，比 Dense 快 `18%`）
-  - 本插件 Tela 节点（`:fold` + `spark = on` + 自动清显存）：DiT 采样 `5m 19s`（`319 s`，采样快 `1.49×`），冷启动总计 `7m 07s`（总计快 `1.70×`）
-- **单卡 5 s 参考（`1184×672`, `124f`, 2-Pass `8+4`, Turbo LoRA `0.75`）**：ComfyUI 原生 BF16 端到端 `227.4 s`（DiT `166.6 s`）；Tela `:fold` Dense `201.7 s` / Spark `179.8 s`（Spark 对比 Dense：PSNR `40.46 dB`，SSIM `0.9791`；`:fold` 存在 INT8 重定量化导致的细节软化）。
+- **SM75 M1+M2 消融（`1184×672, 129f, 8 步`, Profiler OFF）**：原版 DiT `173.4 s` / 总 `203.6 s` → 默认组合 **`156.7 s`（`-9.6%`）/ `185.3 s`（`-9.0%`）**，视频 PSNR `∞ dB`，音频 `max_abs = 0`。
+- **ComfyUI 导演台 10 秒 `1184×672` 二采（`243f`, `8+4` 步, 1 参考图 + 音频, Turbo LoRA `0.75`）**：
+  - `.telafold` 缓存命中后后台启动就绪仅 **`24.8 s`**（首次建缓存 `120.0 s`）；
+  - 开启 `--ram-budget 12gb`（64 GB 内存默认）+ `TelaH3RemoteVAEProxy`（243 帧解码 `32.1 s`），第 2 段 10 秒无损续接端到端 **`406.05 s`（`6 分 46 秒`）**，稳定快于早期 v0.1.0（`~7 分 10 秒`）及 ComfyUI 原生。
+- **双向纯潜空间拼接 E2E 验证（`--sp-emulate 2`, `22f` 双锚点, `73f` 桥接 → `175f` 一步拼合解码）**：`A前 / A锚 / B锚 / B后` 相对原片解码 **`PSNR = ∞ dB`**。
 
 ---
 
 ## 硬件支持矩阵
 
-> **双卡搭配建议**：建议使用**两张同型号显卡**（显存与算力一致），避免张量并行在每层同步时出现木桶效应；消费级双卡在不同主板 PCIe 拓扑（如 ×8/×8 vs 芯片组 ×4）下的实际加速比受通信带宽影响，建议先运行附带的 `p2p-bench.exe` 实测跨卡带宽。
+> **双卡搭配建议**：同构双卡（同型号/同显存）适合 TP2 / SP2；异构双卡（如 `4090 + 3060`）请使用内置的 Split Mode（配合 `TelaH3SplitDeviceBind`）。建议先运行 `p2p-bench.exe --diag --markdown` 实测主板 PCIe 跨卡带宽。
 >
-> **Windows 预编译版运行库要求**：预编译 `tela.exe` 依赖 **CUDA 13 运行库（`cublasLt64_13.dll`）** 与 **Microsoft Visual C++ 2015–2022 Redistributable (x64)**。若你的 ComfyUI 已使用 PyTorch `cu130+` 或系统已装 CUDA Toolkit 13.x 即可直接运行；若仍为 CUDA 12 环境，可安装 `pip install nvidia-cublas`（CUDA 13）或 CUDA Toolkit 13.x，`backend = auto` 模式下缺库时会自动提示并无缝回退 ComfyUI 原生。
+> **Windows 运行库要求**：预编译 `tela.exe` 动态链接 **CUDA 13（`cublasLt64_13.dll`）** 与 **Microsoft Visual C++ 2015–2022 Redistributable (x64)**。PyTorch `cu130+` 或已装 CUDA Toolkit 13.x 可直接运行；CUDA 12 环境可执行 `pip install nvidia-cublas`（CUDA 13）或装 CUDA 13 运行库（`backend = auto` 缺库时自动提示并平滑回退原生 ComfyUI）。
 
 | 目标组件 | 支持架构 | 不支持架构 |
 | :--- | :--- | :--- |
-| 预编译 `tela.exe` / `tela.dll` | `sm_75`, `sm_86`, `sm_89`, `sm_120`（RTX 20/30/40/50、T4、A5000、A40、L4、L40S） | `sm_70`（V100，无 INT8 Tensor Core）、`sm_61`（P40）、`sm_80`（A100，上游限制） |
-| `ComfyUI-Tela-H3-Bridge`（`backend = native`） | 所有 ComfyUI 支持的 CUDA 设备 | 无（回退与归档不依赖 `tela.exe`） |
+| 预编译 `tela.exe` / `tela.dll` | `sm_75`, `sm_86`, `sm_89`, `sm_120`（RTX 20/30/40/50、T4、A5000、A40、L4、L40S） | `sm_70`（V100）、`sm_61`（P40）、`sm_80`（A100，上游限制） |
+| `ComfyUI-Tela-H3-Bridge`（`backend = native`） | 所有 ComfyUI 支持的 CUDA 设备 | 无（归档、回退与前后拼接均不依赖 `tela.exe`） |
 
 ---
 
@@ -147,12 +152,12 @@ tela serve --tp-devices 0,1 --preload-codecs off
 
 1. 将原版 [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) 安装至 `ComfyUI/custom_nodes/`。
 2. 将 `comfyui-bridge/ComfyUI-Tela-H3-Bridge/` 复制至 `ComfyUI/custom_nodes/`。
-3. 如需使用双卡 / Tela 后端，从 [Releases](../../releases) 下载 `tela-2gpu-tp-win64-sm75_86_89_120.zip`，将 `tela.exe` 放置于：
+3. 如需使用 Tela / 双卡加速，从 [Releases](../../releases) 下载预编译包，将 `tela.exe` 放置于：
    ```text
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
-4. 重启 ComfyUI 并导入 [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json)。
-5. 如需接入开源无限画布（支持网页导入 API JSON、针对 [ZhuYichuan/infinite-canvas](https://github.com/ZhuYichuan/infinite-canvas) 的一键 `.patch` 补丁，或由 AI 编程智能体接入任意画布），见 [`integrations/infinite-canvas/README_CN.md`](./integrations/infinite-canvas/README_CN.md)。
+4. 重启 ComfyUI，推荐导入全新合一工作流 [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json)（原版双节点工作流 [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json) 亦保留兼容）。
+5. 如需接入开源无限画布，见 [`integrations/infinite-canvas/README_CN.md`](./integrations/infinite-canvas/README_CN.md)。
 
 ---
 

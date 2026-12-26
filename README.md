@@ -2,7 +2,7 @@
 
 [中文文档](./README_CN.md) · [Usage Guide (ZH)](./docs/USAGE_CN.md) · [Infinite Canvas Integration](./integrations/infinite-canvas/README.md) · [Kaggle 2× T4 Evaluation](./kaggle/README.md)
 
-Zero-NCCL 2-GPU Megatron tensor parallelism for [sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.24`, `sm_75 / 86 / 89 / 120`) and a standalone ComfyUI bridge (`ComfyUI-Tela-H3-Bridge`) supporting pure-latent DiT execution (`POST /v1/h3/eval`), 17-frame latent rollback (bypassing VAE re-encoding), and multi-segment continuation for [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
+Zero-NCCL 2-GPU **TP2 (Megatron Tensor Parallelism) + SP2 (Ulysses Sequence Parallelism) + Native Dual-GPU Parallel INT8 Video VAE** patch and prebuilt binaries for [sfumato-ai/tela](https://github.com/sfumato-ai/tela) (`v0.5.24`, `sm_75 / 86 / 89 / 120`), paired with a standalone ComfyUI bridge (`ComfyUI-Tela-H3-Bridge`) for unmodified [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) featuring pure-latent DiT RPC (`POST /v1/h3/eval`), remote dual-GPU Video VAE decode (`POST /v1/h3/vae_decode`), and an **all-in-one pure-latent Continue / 17-Frame Rollback / Bidirectional A→B Shot Bridge node** (zero VAE re-encoding).
 
 ---
 
@@ -18,126 +18,111 @@ Zero-NCCL 2-GPU Megatron tensor parallelism for [sfumato-ai/tela](https://github
 
 ---
 
-## Architecture
+## Architecture (v0.5.0)
 
 ```text
 ComfyUI (Stock Songssx/ComfyUI-MiniMaxH3-TimelineDirector)
-├── [UNETLoader -> LoRA -> Attention] ──(lazy)──> [TelaH3RemoteModelLoader]
-│                                                        │
-│                                                        v
-│                                         MiniMaxH3FiniteSegmentVideoSampler
-│                                                        │
-│                                                        v
-│                                               [MiniMaxH3Archive17F] ──> SaveVideo
-│                                                        │
-│                                                (optional -17f * k)
-│                                                        v
-│                                               [MiniMaxH3Rollback17F]
-│                                                 ├── Trimmed MP4 + Cut Cache
-│                                                 └── LATENT ──> [RollbackContinuePlan]
+├── [UNETLoader -> LoRA -> Attention] ──(lazy)──> [TelaH3RemoteModelLoader] (TP2 / SP2 / Split / Native)
+├── [Video VAELoader] ──────────────────────────> [TelaH3RemoteVAEProxy]    (1-GPU / 2-GPU Parallel INT8 VAE)
+├── [MiniMaxH3TimelinePlanner] ──> [MiniMaxH3LatentContinueBridge] (Fresh OFF / Continue·17f Rollback / A→B Bridge)
+│                                         │
+│                                         v
+│                          MiniMaxH3FiniteSegmentVideoSampler
+│                                         │
+│                                         v
+│                                [MiniMaxH3Archive17F] ──> SaveVideo
 │
-│  HTTP 127.0.0.1:8765  (POST /v1/h3/eval, safetensors payload)
+│  HTTP 127.0.0.1:8765  (POST /v1/h3/eval + POST /v1/h3/vae_decode + POST /free)
 v
-tela serve --tp-devices 0,1 --preload-codecs off
-├── GPU 0: 28 attn heads, 7168 FFN, :branch LoRA (~10.5 GB weights)
-├── GPU 1: 28 attn heads, 7168 FFN, :branch LoRA (~10.5 GB weights)
-└── PeerChannel AllReduce (CUDA P2P / NVLink -> Pinned Host Bounce fallback)
+tela serve (--tp-devices 0,1 or --sp-devices 0,1, --preload-codecs off, --video-vae-decode ...)
+├── TP2 (<20 GiB pairs default): 56->28 heads + 14336->7168 FFN (~10.5 GB/GPU, 50/50 resident)
+├── SP2 (>=20 GiB pairs default): half-sequence split + AllGather/AllToAll (-58.3% comm, bit-exact vs 1-GPU)
+├── PeerChannel: auto CUDA P2P probe -> non-P2P defaults to host_exchange (16 MiB full-duplex) + Gate fusion
+└── ViT3DDecoder: contiguous 2-GPU temporal parallel decode (5f FP16 seam blend, max_abs=0 vs 1-GPU)
 ```
 
 ---
 
-## Technical Specifications
+## v0.5.0 Default Policies & Practical Tips
 
-### Tensor Parallel Engine (`tela-patch/`)
-- **Transport (`PeerChannel`)**: Cross-platform Windows/Linux AllReduce without NCCL (`native/src/kernels/common/peer_comm.{h,cu}`). Automatically probes direct CUDA P2P with a non-throwing 256 B round-trip self-test, and provides three non-P2P pinned host transports selectable via `--tp-transport` / `TELA_TP_TRANSPORT` and `--tp-chunk-mb` / `TELA_TP_CHUNK_MB`: `host_bounce` (classic 4-hop default), `host_pipeline` (chunked RS+AG pipeline), and **`host_exchange` (2-hop full-exchange chunked full-duplex pipeline with dedicated D2H/H2D streams — measured `1.64×` faster than `host_bounce` and `1.07×` faster than PCIe PHB direct `p2p` on physical `2× Tesla T4`, cutting real 672p render communication time by `41.0%` with bit-identical `PSNR = inf dB` video output)**.
-- **Dual-GPU Diagnostics (`p2p-bench.exe --diag --markdown`)**: Dynamically loads NVML with zero extra DLL dependencies to report OS/WDDM/driver, per-GPU PCIe link gen × width, P2P matrix, pre- and post-loop double-buffer reuse numerical verification across A/B, chunk-size, and multi-size (`32–205 MiB`) sweeps (exits with code `2` on any numerical failure), and a copy-pasteable Markdown report.
-- **Long-Session Stability (`v0.1.1+`)**: Communication timing CUDA Events default to off in production (`--tp-timing off`; bounded & flushed every `evaluate_step()` when enabled), and dual-GPU block execution uses exception-safe `run_with_peer` so peer threads always join cleanly on GPU 0 errors.
-- **Model Sharding**: Partitions attention heads (`56 -> 28`) and FFN hidden width (`14336 -> 7168`) across 2 GPUs, reducing per-GPU DiT weight footprint from ~21 GB to ~10.5 GB (`50/50` block residency on `2× 16 GB–24 GB` devices).
-- **LoRA Parallelism**: Supports sharded `:branch` BF16 LoRA evaluation (`dit_branch.cpp`) alongside `:fold`.
-- **Pure-Latent RPC (`POST /v1/h3/eval`)**: Single-step velocity evaluation over local HTTP (`--preload-codecs off`). Supports 1-GPU CUDA Graph and 2-GPU TP execution, Drift-Control per-row timesteps (`video_rows_t` / `audio_rows_t`), PDD, and HorizonBasis heads, reporting live `tp_world`, `tp_mode`, `tp_devs`, `resident_blocks`, and `peer_resident_blocks` via both `GET /health` and per-step safetensors metadata while keeping Qwen3-VL and VAEs in ComfyUI.
-- **Activation**: `--tp-devices 0,1`, `--tp-host-bounce on`, `TELA_TP_DEVICES=0,1`, `TELA_TP_HOST_BOUNCE=1`, and `TELA_TP_EMULATE=2` (CLI, HTTP server, and C API).
+### 1. Hardware-Adaptive Defaults (Out of the Box)
 
-### ComfyUI Bridge & Rollback Nodes (`comfyui-bridge/ComfyUI-Tela-H3-Bridge/`)
-- **Lazy Backend Dispatch (`TelaH3RemoteModelLoader`)**: Switches among `auto`, `tela`, and `native`. Under `auto` (default), if `tela serve` is online or `bin/tela.exe` is installed (and passes Windows CUDA 13 / VC++ DLL pre-flight check) with `auto_launch=True`, ComfyUI lazy evaluation skips upstream PyTorch UNet allocation (`0 VRAM`), inherits upstream `UNETLoader` / active `LoraLoaderModelOnly` metadata, manages a background `bin/tela.exe` subprocess (`CREATE_NO_WINDOW`), flushes ComfyUI `comfy-aimdo` cast buffers before eval, and calls `/free` between runs; if `tela.exe` or `cublasLt64_13.dll` is missing, it warns clearly and falls back cleanly to the native ComfyUI `spark-attn` chain.
-- **Homogeneous TP + Heterogeneous Split Mode & Live Telemetry**: Under `tp_devices = auto`, verifies matching SM architecture, VRAM balance, and SM count ratio—enabling `0,1` 2-GPU TP on homogeneous pairs and automatically engaging **Heterogeneous Split Mode** (Tela DiT on the strongest Tela-compatible GPU; Qwen3-VL + Video/Audio VAEs on the secondary GPU, e.g., `4090 + 3060 12GB`, `5090 + 3090`, `3090 + 2080 Ti`, or `4090 + 1080 Ti`). `TelaH3RemoteModelLoader` emits a per-execution `TELA_DEVICE_PLAN` dict (zero global shared state) wired directly into `TelaH3SplitDeviceBind` in both bundled workflows (built on ComfyUI's `deepclone_multigpu` + `register_load_device` contract; strict no-op pass-through under `tp`, `single`, `native`, or single-GPU setups). Paired with graph-verified device-scoped VRAM isolation hooks, DiT stays 50/50 permanently hot without repeated `/free` parking while CLIP/VAEs stay resident on the aux GPU (lightweight latent/conditioning transfer still occurs per step over local HTTP). Logs live `TP=2(...)` or `SPLIT(dit=GPU0,aux=GPU1,hot)` status and warns on external server mismatch.
-- **Latent Archival (`MiniMaxH3Archive17F`)**: Persists full video/audio/SelfLift latents to `ComfyUI/user/h3_full_latents/` for both single-segment and multi-segment TimelineDirector outputs (`h3_multi_seg_v1`).
-- **17-Frame Latent Rollback (`MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`)**:
-  - Slices archived latents at `17 × k` frame boundaries while bypassing VAE re-encoding; injects directly into `MiniMaxH3TimelinePlanner` (`Segment Plan`).
-  - Engine-agnostic: supports continuation across `tela <-> native` and `2-Pass <-> Single-Pass` provided spatial resolution and `lowres_scale` remain fixed.
-  - Uses `ExecutionBlocker` to bypass downstream preview `SaveVideo` when `enable = False` or `rollback_steps = 0`.
-  - Matches clips by H.264 packet-stream SHA-256 (`cut_stream_`) across renames and remuxing, and exports frame-accurate trimmed MP4 files to `ComfyUI/output/h3_director_cuts/`.
+| Hardware Topology | Parallel Mode (`auto`) | Non-P2P Comm (`auto`) | LoRA Mode (`auto`) | Spark & SM75 Kernels | Video VAE (`TelaH3RemoteVAEProxy`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Single GPU** (e.g. 2080 Ti 22G / 3090 / 4090 / 5090) | Single GPU 0 | — | **`fold` (FP32 exact fold + `.telafold` cache)** | ON (SM75 auto enables 16 KiB Spark + optimized INT8 GEMM) | Tela native C++ INT8/FP16 VAE |
+| **Dual GPU ≥ 20 GiB** (2× 2080 Ti 22G / 3090 / 4090 / 5090) | **SP2 Sequence Parallel** (`-58%` PCIe traffic + 50/50 resident) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
+| **Dual GPU 15–16 GiB** (2× T4 / 4060 Ti 16G / 4080 16G) | **TP2 Tensor Parallel** (50/50 weight residency) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
+| **Heterogeneous Pair** (e.g. 4090+3060 / 5090+3090) | **Split Mode** (Main GPU DiT, Aux GPU CLIP+VAE) | — | **`fold` (FP32 + cache)** | ON | Bypassed by default when isolated (keeps DiT hot) |
+
+> **Operational Notes**:
+> 1. **Dual-GPU Fixed Turbo LoRA Batch Speedup (`lora_mode = fold`)**: Dual-GPU `auto` intentionally defaults to `branch` (zero re-quantization drift, fast cold start, no ~19.5 GiB disk cache). For repeated batch runs on a fixed base + Turbo 8-step LoRA, switch `lora_mode` to **`fold`** for an extra **~12%–13%** E2E speedup (first run builds `.telafold` disk cache; subsequent restarts hit cache in ~25 s). Pre-fused checkpoints (with `LoraLoaderModelOnly` bypassed) run at full speed under `auto`.
+> 2. **Tiered Host `--ram-budget` & Windows WDDM Single-GPU Tip**: Managed `tela serve` automatically tiers `--ram-budget` by host RAM — `> 72 GiB`: unlimited, `48–72 GiB` (64 GB hosts): **`12gb`** (prevents high-res streaming NVMe thrashing), `< 48 GiB` (32 GB hosts): **`4gb`**, overridable via `TELA_RAM_BUDGET` (`off` / `16gb` / etc.). On a Windows display-driving single GPU running 10 s 2-pass SelfLift, avoid keeping multiple HD preview players open in the browser; if WDDM shared-memory paging occurs, set `TELA_VRAM_BUDGET` (e.g. `20gb`) to reserve display headroom.
+> 3. **Step Count Pairing**: Use **`12` steps** (`8` low-res + `4` high-res) with TimelineDirector 2-pass SelfLift enabled; switch to **`8` steps** for single-pass Turbo LoRA generation.
+
+### 2. Unified Pure-Latent Controller (`MiniMaxH3LatentContinueBridge`)
+
+Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json) (all legacy `MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`, and standalone `Prepare`/`Splice` nodes remain registered for backward compatibility):
+- **`off`**: Normal fresh shot (zero-overhead passthrough, skips rollback preview `SaveVideo`).
+- **`continue_17f`**: Direct continuation (`trim_a_steps_17f = 0`) or `N × 17`-frame lossless rollback (`≥ 1`), with inline preview, cut-frame seek, and one-click `✂ Export Cut` (`cut_stream_` H.264 packet-hash matching).
+- **`bidirectional_bridge` (A→B)**: Dual side-by-side preview of Shot A (tail anchor) & Shot B (head anchor), locking raw AV latents on both ends with zero VAE re-encoding. Default `full_spliced` outputs `A_prefix + bridge + B_suffix` in one decode pass (**`PSNR = ∞ dB`** on A/B regions), compatible with both 1-pass and 2-pass SelfLift and 2-GPU parallel VAE.
+- **Anchor & Guard Rules**: Default **`22f (7 tok)`** anchor (~0.92 s context; `≥ 56f` bridge, best `73f/90f`); **`39f (12 tok)`** long-context requires `≥ 90f` bridge (best `107f/124f` or 10 s); **`5f (2 tok)`** compact. Shot A and Shot B must share identical spatial resolution and have `MiniMaxH3Archive17F` archives, with TimelineDirector set to `1` segment.
+
+---
+
+## Quality Impact Matrix (Bit-Exact Lossless vs. Approximate)
+
+| Optimization | Visual / Audio Impact | Verified Parity Metric | Notes & Override |
+| :--- | :---: | :--- | :--- |
+| **`host_exchange` + Gate Fusion (M2.3-A) + Opt-In FC2 Overlap (M2.3-B)** | **None (Bit-Exact)** | Video `PSNR = ∞ dB`, Audio `max_abs = 0` | Pure transport & lossless epilogue fusion; `host_exchange` default on non-P2P. |
+| **SM75 Spark `16 KiB` SMEM Kernel (M1)** | **None (Bit-Exact)** | Video `PSNR = ∞ dB`, Audio `max_abs = 0` | Identical block selection & INT8 math; override `TELA_SM75_SPARK_MODE=baseline`. |
+| **SM75 INT8 MMA GEMM `v2_auto` (M2)** | **None (Bit-Exact)** | Video `PSNR = ∞ dB`, Audio `max_abs = 0` | Double-buffered pipeline + L2 swizzle; override `TELA_SM75_GEMM_MODE=baseline`. |
+| **SM75 `:branch` LoRA Kernel Opt (M2.4)** | **None (Bit-Exact)** | Video & audio bit-identical | Shared-memory & pipeline optimization; override `TELA_SM75_LORA_OPT=off`. |
+| **SP2 Dual-GPU Sequence Parallel (M2.5 + Symmetric Reblock Cache)** | **None (Bit-Exact vs 1-GPU)** | **100% identical MP4 SHA-256** vs single GPU | Preserves per-head & MLP reduction order identically to 1-GPU. |
+| **Weight Borrowing `/free` & `.telafold` Cache & RAM Tiers (M2.7)** | **None (Bit-Exact)** | **Identical MP4 SHA-256** across cold/warm/`/free` | Pure weight lifecycle & disk cache; override `TELA_FOLD_CACHE=off`. |
+| **Native 2-GPU Parallel INT8 Video VAE (M2.8)** | **None (vs 1-GPU Tela VAE)** | U8 & F32 **`max_abs = 0`**, byte-identical MP4 | Exact 5-frame temporal blend order; override `TELA_VAE_PARALLEL=0`. |
+| **17f Rollback & Bidirectional A→B Pure-Latent Splice (A/B regions)** | **Preserves Quality** | `A_prefix/A_anchor/B_anchor/B_suffix` **`PSNR = ∞ dB`** | Eliminates MP4→RGB→VAE generational loss. |
+| **TP2 Tensor Parallel vs 1-GPU** | **Same quality tier, minor numeric drift** | PSNR `34.35 dB` / SSIM `0.950` vs 1-GPU | Cross-GPU AllReduce BF16 rounding / reduction order variance; use `parallel_mode = sp2` for 1-GPU bit-exactness. |
+| **`spark = on` Sparse Attention vs `spark = off` Dense** | **Negligible approximation** | 5 s 672p PSNR `40.46 dB` / SSIM `0.9791` vs Dense | Top-K 20% sparse blocks (~1.5×–1.8× faster); set `spark = off` for exact Dense. |
+| **`lora_mode = fold` (FP32 Fold) vs `branch` (BF16 Bypass)** | **Visible detail / audio trajectory shift** | PSNR `19.5–21 dB` vs `branch` (legacy BF16 bug was `14.3 dB`); audio cosine varies per seed | Folding into INT8 incurs one re-quantization step. FP32 accumulation fixes legacy blur/artifacts and preserves subject fidelity, while fine background details & audio waveform can shift. Use **`branch`** (2-GPU default) when strict parity matters most. |
 
 ---
 
 ## Benchmarks
 
-### 1. Dual-GPU Tensor Parallelism (`2× Tesla T4`, 15 GB × 2, `sm_75`, Pinned Bounce)
+### 1. Physical `2× Tesla T4` Progression (`1184×672, 73f, 8 steps, Turbo LoRA 0.75`, `host_exchange 16 MiB`)
 
-| Workload | `1× T4` | `2× T4 TP` | Speedup | Residency |
-| :--- | :---: | :---: | :---: | :---: |
-| `832×480`, `73f` DiT | `104.8 s` | `62.9 s` | `1.67×` | `31/50 -> 50/50` |
-| `1184×672`, `73f` DiT | `221.3 s` | `126.2 s` | `1.75×` | `31/50 -> 50/50` |
-| `tela serve` warm E2E (`:branch`, 8-step) | `225.8 s` | `113.2 s` | `2.00×` | `31/50 -> 50/50` |
-| `1184×672`, `124f` (`5.17 s`), `:branch` | — | `comm 14.9%` | — | `50/50` |
+| Milestone / Config | Parallel & LoRA Mode | Residency | Warm DiT Median | Warm E2E Median | `/free` Time & Spill | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `v0.3.0-beta.1` Baseline | TP2 `:branch` (`host_bounce`) | `50/50` | `197.63 s` | `303.89 s` | — | Initial comm baseline |
+| `v0.3.0-beta.1` | TP2 `:branch` (`host_exchange`) | `50/50` | `187.42 s` | `294.04 s` | — | `-41%` comm, `PSNR = ∞` |
+| `v0.4.0-beta.1` | TP2 `:branch` (SM75 M1+M2+Gate) | `50/50` | `173.66 s` | `283.7 s` (CLI) | — | Cross-session historical reference |
+| `v0.5.0` M2.5/M2.7 | TP2 `:branch` (`tela serve` warm) | `50/50` | `177.26 s` | `211.79 s` | `1.12 s` / `0 MiB` | Strict accuracy baseline |
+| `v0.5.0` M2.5/M2.7 | SP2 `:branch` (`tela serve` warm) | `37/50` | `175.55 s` | `211.00 s` | `0.85 s` / `0 MiB` | `-43.2%` comm, bit-exact vs 1-GPU |
+| **`v0.5.0` M2.7** | **TP2 FP32 `:fold` + `.telafold`** | **`50/50`** | **`150.80 s`** | **`186.69 s`** | **`1.34 s` / `0 MiB`** | **`-25.1 s` (`-11.9%`) vs TP2 `:branch`** |
+| **`v0.5.0` M2.7** | **SP2 FP32 `:fold` + `.telafold`** | **`40/50`** | **`147.26 s`** | **`184.19 s`** | **`0.77 s` / `0 MiB`** | **`-26.8 s` (`-12.7%`) vs SP2 `:branch`** |
 
-- TP2 vs. 1-GPU output parity (`1184×672`, `73f`): PSNR `34.35 dB`, SSIM `0.950`.
+- **M2.8 Dual-GPU Parallel Video VAE (`TELA_VAE_PARALLEL`)**: Verified bit-exact (`max_abs = 0` U8 & F32 across all 7 chunk shapes `t=1/6/12/14/17/22/27`, `6.2 ms` seam blend at 73f 672p) on local RTX 2080 Ti `emulate2`; physical `2× T4` wall-clock benchmark via [`scripts/kaggle_vae_parallel_bench.py`](./scripts/kaggle_vae_parallel_bench.py) pending final release verification. See `docs/V040_*` and `docs/V050_*` for complete milestone logs.
 
-#### Physical `2× Tesla T4` Transport A/B Benchmark (`v0.3.0-beta.1`, `p2p-bench --diag`, `205.1 MiB`)
+### 2. Single-GPU `RTX 2080 Ti 22 GB` Reference
 
-| Transport | Avg AllReduce | 100× (1 Step) | Eff BW (uni / bidir) | vs. `host_bounce` | Numerical Check |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `host_bounce` (v0.1.1 default) | `68.708 ms` | `6,870.8 ms` | `3.13 / 6.26 GB/s` | `1.00×` | `PASS` |
-| `host_pipeline` (RS+AG pipeline) | `56.882 ms` | `5,688.2 ms` | `3.78 / 7.56 GB/s` | `1.21×` | `PASS` |
-| `p2p` (PCIe PHB direct) | `44.797 ms` | `4,479.7 ms` | `4.80 / 9.60 GB/s` | `1.53×` | `PASS` |
-| **`host_exchange` (`16 MiB` chunk)** | **`41.783 ms`** | **`4,178.3 ms`** | **`5.15 / 10.29 GB/s`** | **`1.64×`** | **`PASS`** |
-
-- **Physical `2× T4` Real `1184×672, 73f` Render Parity (`seed=42`, `50/50` resident)**:
-  - 6-step base (no LoRA): `host_bounce` comm `35.85 s` (`27.7%` of DiT, `3.16 GB/s`, DiT `129.40 s`) → **`host_exchange` comm `21.14 s` (`17.1%` of DiT, `-41.0%` comm time, `5.35 GB/s` / `1.69×`, `-4.5%` DiT at `123.58 s`)**; decoded frames matched pixel-for-pixel (`PSNR = inf dB`).
-  - 8-step Turbo `:branch` LoRA (`0.75`): `host_bounce` DiT `197.63 s` (`303.89 s` total) → **`host_exchange` DiT `187.42 s` (`-10.21 s` / `-5.2%`, `294.04 s` total, `12.81 GiB` peak VRAM)**; decoded frames matched pixel-for-pixel (`PSNR = inf dB`).
-- **Windows Single-GPU Emulated Reference (`RTX 2080 Ti 22 GB`, PCIe Gen3 ×16 WDDM)**: `host_bounce 59.26 ms` → `host_pipeline 48.00 ms` → `host_exchange 40.85 ms` (`1.44×–1.46×` comm layer speedup; physical Windows dual-GPU community benchmarks welcome).
-
-#### `v0.4.0-beta.1` SM75 Kernel Optimization, Profiler & M2.3 Benchmarks
-- **Default Feature Policy**:
-  - **SM75 Spark INT8 `16 KiB` (`sm75_16k_sb2`)**: **Default ON** on Turing (`sm_75`), solving the `33 KiB > 32 KiB` shared-memory occupancy cliff (`2 blk/SM`, `0` spills; override via `TELA_SM75_SPARK_MODE=16k|32k|baseline`). See [`docs/V040_M1_BENCHMARK.md`](./docs/V040_M1_BENCHMARK.md).
-  - **SM75 INT8 MMA GEMM (`v2_auto(sw4/sw8)`)**: **Default ON** on Turing (`sm_75`), double-buffered fragment pipeline + adaptive swizzle pushing all 12 H3/VAE GEMMs to `81.0%–94.8%` of measured roofline (override via `TELA_SM75_GEMM_MODE=auto|baseline|v2|v2s8`). See [`docs/V040_M2_BENCHMARK.md`](./docs/V040_M2_BENCHMARK.md).
-  - **`host_exchange` AR#2 + MLP Gate Fusion (M2.3-A)**: **Default ON** for `host_exchange` (`TELA_TP_AR_GATE_FUSE=auto|on|off`). See [`docs/V040_M23A_BENCHMARK.md`](./docs/V040_M23A_BENCHMARK.md).
-  - **Chunked FC2 Compute-Comm Overlap (M2.3-B)**: **Default OFF (experimental)** — opt-in via `TELA_TP_FC2_OVERLAP=on` (optional `TELA_TP_OVERLAP_ROWS=<n>`). See [`docs/V040_M23B_BENCHMARK.md`](./docs/V040_M23B_BENCHMARK.md).
-  - **4-Layer H3 DiT + Spark + Dual-GPU Profiler**: **Default OFF** (`TELA_H3_PROFILE=1`).
-  - **SM80+ (RTX 30 / 40 / 50)**: The SM75 Spark and INT8 GEMM optimizations do not change SM80+ dispatch. The dual-GPU communication changes also apply to newer cards.
-- **Single-GPU RTX 2080 Ti `2×2` Ablation (`1184×672, 129f, 8 steps, --qkv-chunk 4096 --vram-budget 19gb`, Profiler OFF)**:
-  - Baseline (`A`): DiT `173.4 s` / Total `203.6 s` → Spark `16k` (`B`): `166.3 s` (`-4.1%`) → GEMM `v2_auto` (`C`): `158.4 s` (`-8.7%`) → **Combined (`D`, default)**: **`156.7 s` (`-9.6%` DiT) / `185.3 s` (`-9.0%` Total)**; decoded video `PSNR = inf dB`, decoded f32 PCM audio (`376,000` samples) `max_abs = 0, bit_exact = True`.
-- **Physical `2× Tesla T4` Evaluation (`bab71d7`, `1184×672, 73f, 8 steps, :branch LoRA, 50/50 resident`)**:
-  - Group B used explicit `--tp-transport host_exchange --tp-chunk-mb 16` with Gate fusion enabled and Profiler off. Automatic transport probes P2P and falls back to `host_bounce`. Group B results: DiT **`173.662 s`** (`CLI 283.7 s`), a descriptive **`-7.34%`** reduction versus the historical `v0.3.0-beta.1` `host_exchange` run (`187.42 s`, separate Kaggle session).
-  - Experimental FC2 overlap (`C/E/F/G`): reduced exposed `AR#2` barrier wait by `52.2%–60.5%` (C vs B and E/F/G vs D) with `14/14` identical decoded video & PCM audio digests, but matched-chunk Profiler-OFF DiT stayed within `-0.22%` to `+0.82%` on `2× T4` (`TELA_TP_FC2_OVERLAP` therefore stays `off` by default).
-
-### 2. Pure-Latent Parity & Continuation (`RTX 2080 Ti 22 GB`)
-
-| Test Case | Video Cosine | Audio Cosine | Notes |
-| :--- | :---: | :---: | :--- |
-| T2VA 1-step (`--spark off`, `attn-dense=f16`) | `0.9981` | `0.9999` | `1,195 ms` vs. `3,355 ms` native |
-| Ref2VA + tags 1-step | `0.9926` | `0.9998` | — |
-| Drift-Control dynamic mask 1-step | `0.9881` | `0.9933` | — |
-| Pre- vs. post-`/free` determinism | `1.0000` | `1.0000` | `max_abs = 0.00000` |
-
-- **3-Shot Rollback Continuation (`1184×672`, 2-Pass `8+4`)**: Shot 1 (`124f` -> `-17f` -> `107f`) + Shot 2 C1 (`102f`) + Shot 3 C1 (`102f`, `steps = 0`) = `311f` (`12.96 s`), AV drift `< 0.03 ms`.
-- **Single-GPU 10 s Cold-Start Reference (`RTX 2080 Ti 22 GB`, `1184×672`, `243f`, 2-Pass `8+4`, Turbo LoRA `0.75`)**:
-  - ComfyUI `v0.46.2` native (Dense): `7m 55s` (`475 s`) DiT, `12m 06s` cold E2E
-  - ComfyUI `v0.49.0` native (`spark-attn`): `6m 29s` (`389 s`) DiT (`-18%` vs. Dense)
-  - Tela bridge (`:fold` + `spark = on` + `auto_free_vram`): `5m 19s` (`319 s`) DiT (`1.49×` faster sampling), `7m 07s` cold E2E (`1.70×` faster E2E)
-- **Single-GPU 5 s Reference (`1184×672`, `124f`, 2-Pass `8+4`, Turbo LoRA `0.75`)**: ComfyUI native BF16 `227.4 s` E2E (`166.6 s` DiT) vs. Tela `:fold` Dense `201.7 s` / Spark `179.8 s` (Spark vs. Dense: PSNR `40.46 dB`, SSIM `0.9791`; `:fold` incurs INT8 re-quantization softening relative to native BF16).
+- **SM75 M1+M2 Ablation (`1184×672, 129f, 8 steps`, Profiler OFF)**: Baseline DiT `173.4 s` / Total `203.6 s` → Combined default **`156.7 s` (`-9.6%`) / `185.3 s` (`-9.0%`)**, video `PSNR = ∞ dB`, audio `max_abs = 0`.
+- **ComfyUI TimelineDirector 10 s `1184×672` 2-Pass SelfLift (`243f`, `8+4` steps, 1 Ref Image + Audio, Turbo LoRA `0.75`)**:
+  - `.telafold` cache hit startup: **`24.8 s`** (vs `120.0 s` initial fold);
+  - With tiered `--ram-budget 12gb` (64 GB default) + `TelaH3RemoteVAEProxy` (`32.1 s` for 243f): Shot 2 lossless continuation E2E **`406.05 s` (`6m 46s`)**.
+- **Bidirectional Pure-Latent Bridge E2E (`--sp-emulate 2`, `22f` dual anchors, `73f` bridge -> `175f` spliced decode)**: **`PSNR = ∞ dB`** across `A_prefix`, `A_anchor`, `B_anchor`, and `B_suffix`.
 
 ---
 
 ## Hardware Support
 
-> **Dual-GPU Recommendation**: Two **matching GPU models** (same VRAM and compute speed) are recommended to avoid per-layer tensor-parallel synchronization bottlenecks. Real-world speedup on consumer Windows boards depends on PCIe lane topology (e.g. ×8/×8 vs chipset ×4); run the bundled `p2p-bench.exe` to measure effective AllReduce bandwidth on your board.
+> **Dual-GPU Guidance**: Matching GPU pairs run TP2 (`<20 GiB`) or SP2 (`>=20 GiB`) automatically; heterogeneous pairs (`4090 + 3060`, etc.) run Split Mode via `TelaH3SplitDeviceBind`. Run `p2p-bench.exe --diag --markdown` to measure effective PCIe bandwidth on your motherboard.
 >
-> **Windows Prebuilt Runtime Requirements**: Prebuilt `tela.exe` links dynamically against **CUDA 13 (`cublasLt64_13.dll`)** and **Microsoft Visual C++ 2015–2022 Redistributable (x64)**. Works out of the box with PyTorch `cu130+` or CUDA Toolkit 13.x; on CUDA 12 ComfyUI setups, install `pip install nvidia-cublas` (CUDA 13) or CUDA Toolkit 13.x (under `backend = auto`, missing DLLs trigger a clear warning and clean fallback to native ComfyUI).
+> **Windows Prebuilt Runtime Requirements**: Prebuilt `tela.exe` links dynamically against **CUDA 13 (`cublasLt64_13.dll`)** and **Microsoft Visual C++ 2015–2022 Redistributable (x64)**. Works out of the box with PyTorch `cu130+` or CUDA Toolkit 13.x; on CUDA 12 setups, install `pip install nvidia-cublas` (CUDA 13) or CUDA Toolkit 13.x (`backend = auto` warns and falls back cleanly to native ComfyUI if missing).
 
 | Target | Supported Architectures | Excluded Architectures |
 | :--- | :--- | :--- |
-| Prebuilt `tela.exe` / `tela.dll` | `sm_75`, `sm_86`, `sm_89`, `sm_120` (RTX 20/30/40/50, T4, A5000, A40, L4, L40S) | `sm_70` (V100, lacks INT8 Tensor Cores), `sm_61` (P40), `sm_80` (A100, upstream gate) |
-| `ComfyUI-Tela-H3-Bridge` (`backend = native`) | All ComfyUI-supported CUDA GPUs | None (rollback and archival do not require `tela.exe`) |
+| Prebuilt `tela.exe` / `tela.dll` | `sm_75`, `sm_86`, `sm_89`, `sm_120` (RTX 20/30/40/50, T4, A5000, A40, L4, L40S) | `sm_70` (V100), `sm_61` (P40), `sm_80` (A100, upstream gate) |
+| `ComfyUI-Tela-H3-Bridge` (`backend = native`) | All ComfyUI-supported CUDA GPUs | None (archival, rollback & A→B bridging do not require `tela.exe`) |
 
 ---
 
@@ -145,46 +130,41 @@ tela serve --tp-devices 0,1 --preload-codecs off
 
 1. Install upstream [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) into `ComfyUI/custom_nodes/`.
 2. Copy `comfyui-bridge/ComfyUI-Tela-H3-Bridge/` into `ComfyUI/custom_nodes/`.
-3. For dual-GPU / Tela execution, extract `tela.exe` from `tela-2gpu-tp-win64-sm75_86_89_120.zip` ([Releases](../../releases)) into:
+3. For Tela / dual-GPU acceleration, extract `tela.exe` from [Releases](../../releases) into:
    ```text
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
-4. Restart ComfyUI and load [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json).
-5. For open-source infinite-canvas frontends (standalone API workflow JSON, `v0.26.0` git patch for [ZhuYichuan/infinite-canvas](https://github.com/ZhuYichuan/infinite-canvas), or AI-agent wiring for custom canvases), see [`integrations/infinite-canvas/README.md`](./integrations/infinite-canvas/README.md).
-
-Standalone server invocation (optional):
-```bash
-./tela serve --listen 127.0.0.1:8765 --models /path/to/ComfyUI/models --tp-devices 0,1 --preload-codecs off
-```
+4. Restart ComfyUI and load the unified v0.5.0 workflow [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json) (legacy [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json) remains fully supported).
+5. For open-source infinite-canvas frontends, see [`integrations/infinite-canvas/README.md`](./integrations/infinite-canvas/README.md).
 
 ---
 
 ## Repository Layout
 
 ```text
-├── README.md
-├── README_CN.md
+├── README.md / README_CN.md
 ├── LICENSE
 ├── .github/workflows/build-binaries.yml
 ├── docs/
 │   ├── USAGE_CN.md
+│   ├── V040_*.md / V041_*.md / V050_*.md
 │   └── images/
 ├── tela-patch/
 │   ├── LICENSE-BUSL-1.1
 │   ├── NOTICE.md
-│   └── tela_2gpu_tp_eval.patch
+│   └── tela_2gpu_tp_eval.patch          # 68 files on upstream 3fe81c8
 ├── comfyui-bridge/ComfyUI-Tela-H3-Bridge/
 │   ├── __init__.py
-│   ├── tela_bridge.py
-│   ├── split_device.py
-│   ├── rollback_17f.py
-│   └── js/h3_rollback_picker.js
-├── examples/director_2pass_tela_rollback17f_workflow.json
+│   ├── tela_bridge.py                   # TP2 / SP2 / Split / Remote VAE Proxy
+│   ├── split_device.py                  # Heterogeneous Split Aux GPU binder
+│   ├── rollback_17f.py                  # 17f archive, rollback & Director hooks
+│   ├── bidirectional_bridge.py          # Unified Continue/Bridge + standalone Prepare/Splice
+│   ├── canvas_bridge.py
+│   └── js/h3_rollback_picker.js         # Mode tabs, dual A/B preview & visual gallery
+├── examples/
+│   ├── director_2pass_tela_continue_bridge_workflow.json
+│   └── director_2pass_tela_rollback17f_workflow.json
 ├── integrations/infinite-canvas/
-│   ├── README_CN.md
-│   ├── README.md
-│   ├── video_minimax_h3_director_2pass_tela_api.json
-│   └── infinite_canvas_tela_rollback17f.patch
 ├── scripts/
 └── kaggle/
 ```
