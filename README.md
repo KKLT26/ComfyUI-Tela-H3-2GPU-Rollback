@@ -36,7 +36,7 @@ ComfyUI (Stock Songssx/ComfyUI-MiniMaxH3-TimelineDirector)
 v
 tela serve (--tp-devices 0,1 or --sp-devices 0,1, --preload-codecs off, --video-vae-decode ...)
 ├── TP2 (<20 GiB pairs default): 56->28 heads + 14336->7168 FFN (~10.5 GB/GPU, 50/50 resident)
-├── SP2 (>=20 GiB pairs default): half-sequence split + AllGather/AllToAll (-58.3% comm, bit-exact vs 1-GPU)
+├── SP2 (>=20 GiB pairs heuristic): half-sequence split + AllGather/AllToAll (-58.3% theoretical activation volume, bit-exact vs 1-GPU)
 ├── PeerChannel: auto CUDA P2P probe -> non-P2P defaults to host_exchange (16 MiB full-duplex) + Gate fusion
 └── ViT3DDecoder: contiguous 2-GPU temporal parallel decode (5f FP16 seam blend, max_abs=0 vs 1-GPU)
 ```
@@ -50,13 +50,13 @@ tela serve (--tp-devices 0,1 or --sp-devices 0,1, --preload-codecs off, --video-
 | Hardware Topology | Parallel Mode (`auto`) | Non-P2P Comm (`auto`) | LoRA Mode (`auto`) | Spark & SM75 Kernels | Video VAE (`TelaH3RemoteVAEProxy`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Single GPU** (e.g. 2080 Ti 22G / 3090 / 4090 / 5090) | Single GPU 0 | — | **`fold` (FP32 exact fold + `.telafold` cache)** | ON (SM75 auto enables 16 KiB Spark + optimized INT8 GEMM) | Tela native C++ INT8/FP16 VAE |
-| **Dual GPU ≥ 20 GiB** (2× 2080 Ti 22G / 3090 / 4090 / 5090) | **SP2 Sequence Parallel** (`-58%` PCIe traffic + 50/50 resident) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
+| **Dual GPU ≥ 20 GiB** (2× 2080 Ti 22G / 3090 / 4090 / 5090) | **SP2 Sequence Parallel** (`-58.3%` theoretical volume / `-58.1%` comm micro-bench; actual residency depends on resolution/length/LoRA) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
 | **Dual GPU 15–16 GiB** (2× T4 / 4060 Ti 16G / 4080 16G) | **TP2 Tensor Parallel** (50/50 weight residency) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
 | **Heterogeneous Pair** (e.g. 4090+3060 / 5090+3090) | **Split Mode** (Main GPU DiT, Aux GPU CLIP+VAE) | — | **`fold` (FP32 + cache)** | ON | Bypassed by default when isolated (keeps DiT hot) |
 
 > **Operational Notes**:
 > 1. **Dual-GPU Fixed Turbo LoRA Batch Speedup (`lora_mode = fold`)**: Dual-GPU `auto` intentionally defaults to `branch` (zero re-quantization drift, fast cold start, no ~19.5 GiB disk cache). For repeated batch runs on a fixed base + Turbo 8-step LoRA, switch `lora_mode` to **`fold`** for an extra **~12%–13%** E2E speedup (first run builds `.telafold` disk cache; subsequent restarts hit cache in ~25 s). Pre-fused checkpoints (with `LoraLoaderModelOnly` bypassed) run at full speed under `auto`.
-> 2. **Tiered Host `--ram-budget` & Windows WDDM Single-GPU Tip**: Managed `tela serve` automatically tiers `--ram-budget` by host RAM — `> 72 GiB`: unlimited, `48–72 GiB` (64 GB hosts): **`12gb`** (prevents high-res streaming NVMe thrashing), `< 48 GiB` (32 GB hosts): **`4gb`**, overridable via `TELA_RAM_BUDGET` (`off` / `16gb` / etc.). On a Windows display-driving single GPU running 10 s 2-pass SelfLift, avoid keeping multiple HD preview players open in the browser; if WDDM shared-memory paging occurs, set `TELA_VRAM_BUDGET` (e.g. `20gb`) to reserve display headroom.
+> 2. **Tiered Host `--ram-budget` & Windows WDDM Single-GPU Tip**: When the spill disk has **≥ 24 GiB free**, managed `tela serve` automatically tiers `--ram-budget` by host RAM — `> 72 GiB`: unlimited, `48–72 GiB` (64 GB hosts): **`12gb`** (prevents high-res streaming NVMe thrashing), `< 48 GiB` (32 GB hosts): **`4gb`** (auto-budget is skipped if `< 24 GiB` free), overridable via `TELA_RAM_BUDGET` (`off` / `16gb` / etc.). On a Windows display-driving single GPU running 10 s 2-pass SelfLift, avoid keeping multiple HD preview players open in the browser; if WDDM shared-memory paging occurs, set `TELA_VRAM_BUDGET` (e.g. `20gb` / `20480mb`) to reserve display headroom.
 > 3. **Step Count Pairing**: Use **`12` steps** (`8` low-res + `4` high-res) with TimelineDirector 2-pass SelfLift enabled; switch to **`8` steps** for single-pass Turbo LoRA generation.
 
 ### 2. Unified Pure-Latent Controller (`MiniMaxH3LatentContinueBridge`)
@@ -64,7 +64,7 @@ tela serve (--tp-devices 0,1 or --sp-devices 0,1, --preload-codecs off, --video-
 Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json) (all legacy `MiniMaxH3Rollback17F`, `MiniMaxH3RollbackContinuePlan`, and standalone `Prepare`/`Splice` nodes remain registered for backward compatibility):
 - **`off`**: Normal fresh shot (zero-overhead passthrough, skips rollback preview `SaveVideo`).
 - **`continue_17f`**: Direct continuation (`trim_a_steps_17f = 0`) or `N × 17`-frame lossless rollback (`≥ 1`), with inline preview, cut-frame seek, and one-click `✂ Export Cut` (`cut_stream_` H.264 packet-hash matching).
-- **`bidirectional_bridge` (A→B)**: Dual side-by-side preview of Shot A (tail anchor) & Shot B (head anchor), locking raw AV latents on both ends with zero VAE re-encoding. Default `full_spliced` outputs `A_prefix + bridge + B_suffix` in one decode pass (**`PSNR = ∞ dB`** on A/B regions), compatible with both 1-pass and 2-pass SelfLift and 2-GPU parallel VAE.
+- **`bidirectional_bridge` (A→B)**: Dual side-by-side preview of Shot A (tail anchor) & Shot B (head anchor), directly reusing raw AV latents on both ends without VAE re-encoding. Default `full_spliced` outputs `A_prefix + bridge + B_suffix` in one decode pass (in our 175-frame test sample, the inspected A/B preserved intervals matched independently decoded Shot A/B at `PSNR = ∞ dB`; immediate transition seam frames still warrant visual evaluation), compatible with both 1-pass and 2-pass SelfLift and 2-GPU parallel VAE. `bridge_trimmed` is an export-only middle transition mode for external NLEs.
 - **Anchor & Guard Rules**: Default **`22f (7 tok)`** anchor (~0.92 s context; `≥ 56f` bridge, best `73f/90f`); **`39f (12 tok)`** long-context requires `≥ 90f` bridge (best `107f/124f` or 10 s); **`5f (2 tok)`** compact. Shot A and Shot B must share identical spatial resolution and have `MiniMaxH3Archive17F` archives, with TimelineDirector set to `1` segment.
 
 ---
@@ -80,7 +80,7 @@ Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./ex
 | **SP2 Dual-GPU Sequence Parallel (M2.5 + Symmetric Reblock Cache)** | **None (Bit-Exact vs 1-GPU)** | **100% identical MP4 SHA-256** vs single GPU | Preserves per-head & MLP reduction order identically to 1-GPU. |
 | **Weight Borrowing `/free` & `.telafold` Cache & RAM Tiers (M2.7)** | **None (Bit-Exact)** | **Identical MP4 SHA-256** across cold/warm/`/free` | Pure weight lifecycle & disk cache; override `TELA_FOLD_CACHE=off`. |
 | **Native 2-GPU Parallel INT8 Video VAE (M2.8)** | **None (vs 1-GPU Tela VAE)** | U8 & F32 **`max_abs = 0`**, byte-identical MP4 | Exact 5-frame temporal blend order; override `TELA_VAE_PARALLEL=0`. |
-| **17f Rollback & Bidirectional A→B Pure-Latent Splice (A/B regions)** | **Preserves Quality** | `A_prefix/A_anchor/B_anchor/B_suffix` **`PSNR = ∞ dB`** | Eliminates MP4→RGB→VAE generational loss. |
+| **17f Rollback & Bidirectional A→B Pure-Latent Splice (A/B regions)** | **Preserves Quality** | Inspected A/B intervals in 175f test sample **`PSNR = ∞ dB`** (seam frames evaluated separately) | Directly reuses raw latents; eliminates MP4→RGB→VAE generational loss. |
 | **TP2 Tensor Parallel vs 1-GPU** | **Same quality tier, minor numeric drift** | PSNR `34.35 dB` / SSIM `0.950` vs 1-GPU | Cross-GPU AllReduce BF16 rounding / reduction order variance; use `parallel_mode = sp2` for 1-GPU bit-exactness. |
 | **`spark = on` Sparse Attention vs `spark = off` Dense** | **Negligible approximation** | 5 s 672p PSNR `40.46 dB` / SSIM `0.9791` vs Dense | Top-K 20% sparse blocks (~1.5×–1.8× faster); set `spark = off` for exact Dense. |
 | **`lora_mode = fold` (FP32 Fold) vs `branch` (BF16 Bypass)** | **Visible detail / audio trajectory shift** | PSNR `19.5–21 dB` vs `branch` (legacy BF16 bug was `14.3 dB`); audio cosine varies per seed | Folding into INT8 incurs one re-quantization step. FP32 accumulation fixes legacy blur/artifacts and preserves subject fidelity, while fine background details & audio waveform can shift. Use **`branch`** (2-GPU default) when strict parity matters most. |
@@ -109,7 +109,7 @@ Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./ex
 - **ComfyUI TimelineDirector 10 s `1184×672` 2-Pass SelfLift (`243f`, `8+4` steps, 1 Ref Image + Audio, Turbo LoRA `0.75`)**:
   - `.telafold` cache hit startup: **`24.8 s`** (vs `120.0 s` initial fold);
   - With tiered `--ram-budget 12gb` (64 GB default) + `TelaH3RemoteVAEProxy` (`32.1 s` for 243f): Shot 2 lossless continuation E2E **`406.05 s` (`6m 46s`)**.
-- **Bidirectional Pure-Latent Bridge E2E (`--sp-emulate 2`, `22f` dual anchors, `73f` bridge -> `175f` spliced decode)**: **`PSNR = ∞ dB`** across `A_prefix`, `A_anchor`, `B_anchor`, and `B_suffix`.
+- **Bidirectional Pure-Latent Bridge E2E (`--sp-emulate 2`, `22f` dual anchors, `73f` bridge -> `175f` spliced decode)**: Inspected preserved intervals (`A_prefix 0..50`, `A_anchor 51..67`, `B_anchor 107..123`, `B_suffix 124..174`) achieved **`PSNR = ∞ dB`** vs independently decoded Shot A/B (immediate seam frames `68..72` and `102..106` are not part of that metric and require visual review).
 
 ---
 

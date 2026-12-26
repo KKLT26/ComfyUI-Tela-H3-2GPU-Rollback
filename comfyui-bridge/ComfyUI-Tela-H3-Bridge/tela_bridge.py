@@ -1530,6 +1530,19 @@ def _resolve_managed_video_vae_decode(prompt: dict[str, Any] | None = None) -> s
     return ""
 
 
+def _normalize_vram_budget(raw: str) -> str:
+    value = raw.strip().lower()
+    if value in ("", "off", "none", "auto", "0"):
+        return value
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(gib|gb|g|mib|mb|m)", value)
+    if m:
+        gb = m[2].startswith("g")
+        if 0 < float(m[1]) <= (1024 if gb else 1048576):
+            return m[1] + ("gb" if gb else "mb")
+    logger.warning("[TelaBridge] Ignoring invalid TELA_VRAM_BUDGET=%r", raw)
+    return ""
+
+
 def _resolve_parallel_mode(parallel_mode: str, resolved_tp: str, log: bool = True) -> str:
     """Resolve managed 2-GPU parallel mode: `'single'`, `'tp2'`, or `'sp2'`.
 
@@ -1657,10 +1670,7 @@ def _ensure_managed_tela_serve(
     models_dir = str(Path(folder_paths.models_dir).resolve())
     resolved_video_vae_decode = _resolve_managed_video_vae_decode(prompt)
     ram_budget_arg, spill_dir_arg = _resolve_ram_budget_and_spill()
-    vram_budget_env = os.environ.get("TELA_VRAM_BUDGET", "").strip()
-    if vram_budget_env and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?\s*(?:gb|gib|mb|mib|g|m)?", vram_budget_env, re.IGNORECASE):
-        logger.warning("[TelaBridge] Ignoring invalid TELA_VRAM_BUDGET=%r", vram_budget_env)
-        vram_budget_env = ""
+    vram_budget_env = _normalize_vram_budget(os.environ.get("TELA_VRAM_BUDGET", ""))
 
     fold_cache_env = os.environ.get("TELA_FOLD_CACHE", "").strip().lower()
     fold_cache_dir_env = os.environ.get("TELA_FOLD_CACHE_DIR", "").strip()
@@ -1733,6 +1743,7 @@ def _ensure_managed_tela_serve(
         assert exe is not None
         child_env = _build_tela_child_env(exe)
         fp32_fold_val = _resolve_fp32_fold_env(cur_lora_specs)
+        child_env.pop("TELA_VRAM_BUDGET", None)  # Validated CLI option is authoritative.
         child_env["TELA_H3_INT8_FOLD_FP32"] = fp32_fold_val
         missing_dlls = _check_windows_runtime_dlls(exe, child_env)
         if missing_dlls:
@@ -2090,6 +2101,9 @@ class TelaH3RemoteModelLoader:
         else:
             iso_sig = ()
         env_sig = (
+            os.environ.get("TELA_VRAM_BUDGET", "").strip(),
+            os.environ.get("TELA_RAM_BUDGET", "").strip(),
+            os.environ.get("TELA_SPILL_DIR", "").strip(),
             os.environ.get("TELA_H3_INT8_FOLD_FP32", "").strip(),
             os.environ.get("TELA_FOLD_CACHE", "").strip().lower(),
             os.environ.get("TELA_FOLD_CACHE_DIR", "").strip(),

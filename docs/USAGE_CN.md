@@ -32,10 +32,10 @@
 | `tela_url` | `http://127.0.0.1:8765` | `tela serve` 服务地址。 |
 | `auto_launch` | `True` | `backend` 为 `auto` 或 `tela` 且指向本机地址时，自动在后台无窗口托管 `bin/tela.exe` 生命周期，并自动发现 `--video-vae-decode`（优先 `int8_convrot`，缺省回退 `fp16`）。 |
 | `tp_devices` | `auto` / `0,1` / `split (...)` / `0` / `1` / `emulate2` | GPU 拓扑：`auto` 在同构双卡下启用双卡并行（`0,1`），异构双卡自动切入 **Split Mode（主卡常驻 DiT，副卡跑 Qwen3-VL / VAE）**，单卡走 GPU 0。v0.5.0 起非 P2P 双卡默认启用 **`host_exchange`（16 MiB）+ Gate 融合**，无需额外环境变量。 |
-| `parallel_mode` | `auto` / `tp2` / `sp2` | 双卡并行算法（可选输入）：`auto`（默认）在两卡显存均 `≥ 20 GiB`（如双 2080 Ti 22G / 3090 / 4090 / 5090）自动启用 **SP2（`--sp-devices 0,1`，通信量 `-58%`，与单卡逐位一致）**；任一卡 `< 20 GiB`（如双 T4 / 4060 Ti 16G）自动启用 **TP2（`--tp-devices 0,1`，保 50/50 权重全驻留）**。亦可用环境变量 `TELA_PARALLEL_MODE` 覆盖。 |
+| `parallel_mode` | `auto` / `tp2` / `sp2` | 双卡并行算法（可选输入）：`auto`（默认）在两卡显存均 `≥ 20 GiB`（经验阈值，如双 2080 Ti 22G / 3090 / 4090 / 5090）自动启用 **SP2（`--sp-devices 0,1`，理论激活通信量 `-58.3%`、实测模拟微基准 `-58.1%`、双 T4 实测 DiT 通信 `-43.2%`，与单卡逐位一致；实际驻留率仍取决于分辨率/时长/LoRA）**；任一卡 `< 20 GiB`（如双 T4 / 4060 Ti 16G）自动启用 **TP2（`--tp-devices 0,1`，优先保权重驻留）**。亦可用环境变量 `TELA_PARALLEL_MODE` 覆盖。 |
 | `lora_mode` | `auto` / `branch` / `fold` / `fold_legacy` | 默认 `auto`：单卡自动走 **FP32 `fold` + `.telafold` 持久化缓存**；双卡默认走 **`branch`（BF16 旁路，画质逐位基准，无冷启折叠耗时）**。**双卡固定 Turbo LoRA 连续批量出片**时，手动切 **`fold`** 可额外提速 ~12%–13%（首次生成 `.telafold` 缓存后重启 ~25s 秒命中）。`fold_legacy` 仅为旧版 BF16 舍入兼容调试项，不推荐日常使用。 |
 | `spark` | `on` / `auto` / `off` | Spark 稀疏注意力开关，默认 `on`（所有底模启用，单步快 ~1.5×–1.8×，对比 Dense PSNR `40.46 dB`）；追求 100% Dense 零近似可切 `off`。 |
-| `auto_free_vram` | `True` | 推理前自动清 ComfyUI 显存，推理后调用 `POST /free` 释放引擎显存（v0.5.0 权重借用零落盘）。按宿主机内存自动分档 `--ram-budget`：`>72 GiB` 不限、`48–72 GiB` 默认 **`12gb`**、`<48 GiB` 默认 **`4gb`**（可用 `TELA_RAM_BUDGET=off|8gb|16gb` 与 `TELA_SPILL_DIR` 覆盖）；Windows 单卡需给桌面留显存防 WDDM 降速时可设 `TELA_VRAM_BUDGET`（如 `20gb`）。 |
+| `auto_free_vram` | `True` | 推理前自动清 ComfyUI 显存，推理后调用 `POST /free` 释放引擎显存（v0.5.0 权重借用零落盘）。当 spill 目录所在磁盘剩余空间 **`≥ 24 GiB`** 时，按宿主机内存自动分档 `--ram-budget`：`>72 GiB` 不限、`48–72 GiB` 默认 **`12gb`**、`<48 GiB` 默认 **`4gb`**（盘空间 `< 24 GiB` 时跳过自动预算；可用 `TELA_RAM_BUDGET=off|8gb|16gb` 与 `TELA_SPILL_DIR` 覆盖）；Windows 单卡需给桌面留显存防 WDDM 降速时可设 `TELA_VRAM_BUDGET`（如 `20gb` / `20480mb` / `off`）。 |
 
 ### 2.2 `TelaH3RemoteVAEProxy`（远程 / 双卡并行 INT8 Video VAE）
 
@@ -62,7 +62,7 @@
 | `clip_a` / `trim_a_steps_17f` | 前段镜头 A（可点「🎬 选镜头 A」打开可视化归档图库）。`trim_a_steps_17f = 0` 表示**直接续接不回退**；`≥ 1` 表示往前无损回退 `N × 17` 帧（可点 `⏮ 末帧` 预览衔接点或 `✂ 导出裁剪` 单独存片）。 |
 | `clip_b` / `trim_b_steps_17f` | 仅 `bidirectional_bridge` 生效：后段镜头 B（点「🎬 选后段 B」选片，支持 `⇄` 互换 A/B），`trim_b_steps_17f` 可跳过 B 开头 `M × 17` 帧。**要求 A 与 B 分辨率一致且均经 `MiniMaxH3Archive17F` 归档**。 |
 | `anchor_length` | 锁定潜空间锚点长度：默认 **`22f (7 tok, recommended)`**（推荐日常，~0.92s 动作/声景惯性，前后拼接需 `≥ 56f` 桥接，最佳 `73f/90f`）；**`39f (12 tok, long-context)`**（前后拼接需 `≥ 90f` 桥接，推荐 `107f/124f` 或 10 秒）；**`5f (2 tok)`** 紧凑锚点。 |
-| `bridge_output` | 仅前后拼接生效：`full_spliced`（默认，纯潜空间拼合 `A前 + 过渡 + B后` 一步解码出全片，A/B 零 VAE 二次编码 `PSNR = ∞`）；`bridge_only`（仅输出过渡段含锚点）；`bridge_trimmed`（裁掉双端锚点仅留纯中间段）。 |
+| `bridge_output` | 仅前后拼接生效：`full_spliced`（默认，纯潜空间拼合 `A前 + 过渡 + B后` 一步解码出全片，跳过 A/B 二次 VAE 编码，可继续归档/续接）；`bridge_only`（仅输出过渡段含锚点，可继续归档/续接）；`bridge_trimmed`（裁掉双端锚点仅导出纯中间过渡段供外部剪辑软件使用，归档为 `trimmed_<sha>.pt` 元数据档案，不参与二次 17f 回退续接）。 |
 | `bridge_duration` | 仅前后拼接生效：默认 `follow_planner`（直接跟随导演台时长，需导演台分段数为 `1`），也可手动指定 5-token 对齐桥接时长。 |
 
 > **兼容旧节点**：原 `MiniMaxH3Rollback17F`、`MiniMaxH3RollbackContinuePlan` 及面向自定义 KSampler 的低层节点 `MiniMaxH3BidirectionalBridgePrepare` / `MiniMaxH3BidirectionalBridgeSplice` 均保留注册，旧工作流无需修改即可打开。

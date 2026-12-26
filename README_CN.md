@@ -36,7 +36,7 @@ ComfyUI（原版 Songssx/ComfyUI-MiniMaxH3-TimelineDirector）
 v
 tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video-vae-decode ...)
 ├── TP2（<20 GiB 双卡默认）：56→28 头 + 14336→7168 FFN，每卡 ~10.5 GB（50/50 全常驻）
-├── SP2（≥20 GiB 双卡默认）：序列对半切分 + AllGather/AllToAll，每层激活通信量 -58.3%（与单卡逐位一致）
+├── SP2（≥20 GiB 双卡经验默认）：序列对半切分 + AllGather/AllToAll，理论每层激活通信量 -58.3%（与单卡逐位一致）
 ├── PeerChannel：CUDA P2P 自动探测 → 非 P2P 默认 host_exchange（16 MiB 双工流水线）+ Gate 融合
 └── ViT3DDecoder：原生双卡时间分块并行解码（5 帧 FP16 接缝融合，与单卡 max_abs=0 逐像素一致）
 ```
@@ -50,13 +50,13 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 | 硬件场景 | 并行模式（`auto`） | 非 P2P 双卡通信（`auto`） | LoRA 模式（`auto`） | Spark & SM75 优化 | 视频 VAE（`TelaH3RemoteVAEProxy`） |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **单卡**（如 2080 Ti 22G / 3090 / 4090 / 5090） | 单卡 GPU 0 | — | **`fold`（FP32 精确折叠 + `.telafold` 缓存）** | ON（SM75 自动启用 16 KiB Spark + 优化 INT8 GEMM） | Tela 原生 C++ INT8/FP16 VAE |
-| **双卡 ≥ 20 GiB**（双 2080 Ti 22G / 3090 / 4090 / 5090） | **SP2 序列并行**（`-58%` 通信 + 50/50 全常驻） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
+| **双卡 ≥ 20 GiB**（双 2080 Ti 22G / 3090 / 4090 / 5090） | **SP2 序列并行**（理论激活通信量 `-58.3%`，实测微基准 `-58.1%`；是否全驻留视分辨率/时长/LoRA 而定） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
 | **双卡 15–16 GiB**（双 T4 / 4060 Ti 16G / 4080 16G） | **TP2 张量并行**（保 50/50 权重全驻留） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
 | **异构双卡**（如 4090+3060 / 5090+3090） | **Split Mode**（主卡常驻 DiT，副卡 CLIP+VAE） | — | **`fold`（FP32 + 缓存）** | ON | 隔离模式下默认旁路（保主卡 DiT 热驻留） |
 
 > **关键调优与注意事项**：
 > 1. **双卡固定 Turbo LoRA 批量出片提速（`lora_mode = fold`）**：双卡 `auto` 刻意保守走 `branch`（零重定量化差异、无冷启折叠等待、不占 ~19.5 GiB 缓存盘）；若双卡固定使用同一底模 + Turbo 8 步 LoRA 连续批量出片，手动将 `lora_mode` 改为 **`fold`** 可额外提速 **~12%–13%**（首次会折叠并落盘 `.telafold` 缓存，后续重启 ~25s 秒命中）。若使用**预融合底模**并旁路 `LoraLoaderModelOnly`，`auto` 即为满速。
-> 2. **内存分档 `--ram-budget` 与 Windows WDDM 单卡提示**：托管启动按宿主机内存自动分档——`> 72 GiB` 不限、`48–72 GiB`（64 GB 内存）默认 **`12gb`**（防止 10 秒高分流式换入反复读盘）、`< 48 GiB`（32 GB 内存）默认 **`4gb`**，可用 `TELA_RAM_BUDGET`（如 `off` / `16gb`）覆盖。Windows 亮机单卡跑 10 秒高分二采（SelfLift）时，请避免浏览器挂过多高清预览占用显存触发 WDDM 共享内存降速，必要时可设 `TELA_VRAM_BUDGET`（如 `20gb`）预留显示余量。
+> 2. **内存分档 `--ram-budget` 与 Windows WDDM 单卡提示**：托管启动在 spill 目录所在磁盘剩余空间 **≥ 24 GiB** 时按宿主机内存自动分档——`> 72 GiB` 不限、`48–72 GiB`（64 GB 内存）默认 **`12gb`**（防止 10 秒高分流式换入反复读盘）、`< 48 GiB`（32 GB 内存）默认 **`4gb`**（若剩余空间不足 24 GiB 则跳过自动限额），可用 `TELA_RAM_BUDGET`（如 `off` / `16gb`）覆盖。Windows 亮机单卡跑 10 秒高分二采（SelfLift）时，请避免浏览器挂过多高清预览占用显存触发 WDDM 共享内存降速，必要时可设 `TELA_VRAM_BUDGET`（如 `20gb` / `20480mb`）预留显示余量。
 > 3. **步数搭配**：开启导演台二采（`secondPass = true`）推荐 **`12` 步**（8 低分 + 4 高分）；关闭二采单阶段配合 8 步 Turbo LoRA 改 **`8` 步**即可。
 
 ### 2. 三合一纯潜空间控制器（`MiniMaxH3LatentContinueBridge`）
@@ -64,7 +64,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 已集成至新版统一工作流 [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json)（原双节点 `MiniMaxH3Rollback17F` / `MiniMaxH3RollbackContinuePlan` 与独立 `Prepare/Splice` 节点全部保留向后兼容）：
 - **🟢 新镜头 OFF**：正常从头生成新镜头，零开销透传并自动跳过裁切预览 `SaveVideo`。
 - **➡ 直接续接 / 17 帧无损回退**：`trim_a_steps_17f = 0` 直接拿镜头 A 末尾潜变量无损续接；`≥ 1` 往前按 `N × 17` 帧精确回退，内置视频预览、末帧定位与一键 `✂ 导出裁剪`（`cut_stream_` H.264 裸流哈希匹配，改名/重封装不丢失）。
-- **🌉 前后纯潜空间拼接 A→B**：双栏预览前段 A（尾锚）+ 后段 B（头锚），直接锁定两段原片潜空间，跳过 VAE 二次编码；默认 **`full_spliced` 一步出全片**（纯潜空间拼合 `A前 + 过渡 + B后` 后一次性解码，`A/B` 区域像素相对原片 **`PSNR = ∞ dB`**），兼容 1-Pass 与 2-Pass SelfLift 及双卡并行 VAE。
+- **🌉 前后纯潜空间拼接 A→B**：双栏预览前段 A（尾锚）+ 后段 B（头锚），直接复用双端原始潜变量，跳过 VAE 二次编码；默认 **`full_spliced` 一步出全片**（纯潜空间拼合 `A前 + 过渡 + B后` 后一次性解码；在已测试的 175 帧桥接样例中，选取的 A/B 保留区间相对独立解码达到 `PSNR = ∞ dB`，靠近过渡区的接缝帧仍需单独主观评估），兼容 1-Pass 与 2-Pass SelfLift 及双卡并行 VAE；`bridge_trimmed` 为仅供外部剪辑软件使用的纯过渡片段导出模式。
 - **使用硬条件与锚点建议**：
   - 锚点长度默认 **`22f (7 tok)`**（~0.92s 动作/声音惯性，适配 `≥ 56f` 桥接，推荐 `73f/90f`）；长上下文 **`39f (12 tok)`** 需搭配 **`≥ 90f`** 桥接（推荐 `107f/124f` 或 10 秒）；紧凑 **`5f (2 tok)`** 适配极短过渡。
   - 前后拼接 A→B 要求镜头 A 与镜头 B **分辨率一致**且经 `MiniMaxH3Archive17F` 归档，导演台分段数设为 **`1`**（单段）。
@@ -82,7 +82,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 | **SP2 双卡序列并行（M2.5，含对称 Reblock 缓存协调）** | **❌ 零影响（与单卡逐位一致）** | 对比单卡 **MP4 SHA-256 100% 相同** | 不拆单头/MLP 归约顺序，连双卡浮点顺序差都消除。 |
 | **权重借用 `/free` 零落盘 & `.telafold` 缓存 & 内存分档（M2.7）** | **❌ 零影响（逐位无损）** | 冷/热/`/free` 前后 **MP4 SHA-256 相同** | 纯权重生命周期与磁盘缓存；可设 `TELA_FOLD_CACHE=off`。 |
 | **原生双卡并行 INT8 Video VAE（M2.8）** | **❌ 零影响（相对单卡 Tela VAE）** | U8 & F32 **`max_abs = 0`**，MP4 逐字节一致 | 保留原版 5 帧时序融合顺序；可设 `TELA_VAE_PARALLEL=0` 或关闭代理节点回原生 PyTorch VAE。 |
-| **17 帧回退 & 双向纯潜空间拼接 A→B（A/B 保留区）** | **✅ 正向保护画质** | `A前/A锚/B锚/B后` **`PSNR = ∞ dB`** | 绕过 MP4→RGB→VAE 重编码，无二代画质衰减。 |
+| **17 帧回退 & 双向纯潜空间拼接 A→B（A/B 保留区）** | **✅ 正向保护画质** | 175f 样例选取的 A/B 保留区间 **`PSNR = ∞ dB`**（接缝帧需单独评估） | 直接复用双端原始潜变量，避免 MP4→RGB→VAE 二次编码衰减。 |
 | **TP2 张量并行 vs 单卡** | **⚠️ 同档画质，存在微小数值偏移** | 对比单卡 PSNR `34.35 dB` / SSIM `0.950` | 跨卡 AllReduce 的 BF16 舍入与加法顺序差导致随机轨迹微漂，**非画质下降**；需逐位对齐单卡请选 `parallel_mode = sp2`。 |
 | **`spark = on` 稀疏注意力 vs `spark = off` Dense** | **⚠️ 极轻微近似（肉眼极难分辨）** | 5s 672p 对比 Dense PSNR `40.46 dB` / SSIM `0.9791` | 保留 Top-K 20% 关键块换 ~1.5×–1.8× 提速；极致保真可切 `spark = off`。 |
 | **`lora_mode = fold`（FP32 精确折叠）vs `branch`（BF16 旁路）** | **⚠️ 会改变画面细节分布与部分音频轨迹** | 对比 `branch` PSNR `19.5–21 dB`（原版 BF16 舍入 bug 仅 `14.3 dB`）；部分种子音频相似度偏低 | 折叠后必须重新做一次 INT8 量化带来重定量化噪声；FP32 累加已彻底修复原版模糊/失真，主体质感与动作接近，但背景细部和音轨会变化。画质基准优先请用 **`branch`**（双卡默认）。 |
@@ -129,7 +129,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 - **ComfyUI 导演台 10 秒 `1184×672` 二采（`243f`, `8+4` 步, 1 参考图 + 音频, Turbo LoRA `0.75`）**：
   - `.telafold` 缓存命中后后台启动就绪仅 **`24.8 s`**（首次建缓存 `120.0 s`）；
   - 开启 `--ram-budget 12gb`（64 GB 内存默认）+ `TelaH3RemoteVAEProxy`（243 帧解码 `32.1 s`），第 2 段 10 秒无损续接端到端 **`406.05 s`（`6 分 46 秒`）**，稳定快于早期 v0.1.0（`~7 分 10 秒`）及 ComfyUI 原生。
-- **双向纯潜空间拼接 E2E 验证（`--sp-emulate 2`, `22f` 双锚点, `73f` 桥接 → `175f` 一步拼合解码）**：`A前 / A锚 / B锚 / B后` 相对原片解码 **`PSNR = ∞ dB`**。
+- **双向纯潜空间拼接 E2E 验证（`--sp-emulate 2`, `22f` 双锚点, `73f` 桥接 → `175f` 一步拼合解码）**：选取的 A/B 保留区间（`A_prefix 0..50`、`A_anchor 51..67`、`B_anchor 107..123`、`B_suffix 124..174`）相对独立解码达到 **`PSNR = ∞ dB`**（紧邻过渡区的 `68..72` 与 `102..106` 接缝帧需单独观感评估）。
 
 ---
 

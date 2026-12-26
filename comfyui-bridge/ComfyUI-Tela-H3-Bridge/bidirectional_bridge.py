@@ -192,6 +192,15 @@ def _load_archive_latent(archive_path: str | Path, *, role: str) -> tuple[torch.
     if not isinstance(data, dict):
         raise ValueError(f"Invalid archive payload in {pt_path}")
 
+    if data.get("format") == "h3_bridge_trimmed_v1":
+        raise ValueError(
+            f"Shot {role} ({pt_path.name}) is a bridge_trimmed export-only middle transition "
+            f"({int(data.get('count') or 0)}f from {int(data.get('sampled_frames') or 0)}f bridge; "
+            f"head -{int(data.get('trim_head') or 0)}f / tail -{int(data.get('trim_tail') or 0)}f) "
+            "and is not 5-token phase-aligned for further bridging. "
+            "Use bridge_output='full_spliced' or 'bridge_only' if you plan to chain clips."
+        )
+
     # Direct cut payload (`video_latent` / `audio_latent`): try tracing back to full archive first
     # so `full_spliced` recovers full A_prefix / B_suffix with exact rollback trim applied!
     if "video_latent" in data:
@@ -846,8 +855,9 @@ class MiniMaxH3LatentContinueBridge:
                     {
                         "default": BRIDGE_OUTPUT_FULL,
                         "tooltip": (
-                            "仅前后拼接生效：full_spliced = 一步纯潜空间拼合 A前+过渡+B后 并一次性解码；"
-                            "bridge_only = 仅输出过渡段（含双端锚点）；bridge_trimmed = 仅输出纯中间段（裁掉双端锚点）。"
+                            "仅前后拼接生效：full_spliced = 一步纯潜空间拼合 A前+过渡+B后 并一次性解码（可继续归档/续接）；"
+                            "bridge_only = 仅输出过渡段（含双端锚点，可继续归档/续接）；"
+                            "bridge_trimmed = 仅导出纯中间过渡段（供外部剪辑软件使用，不参与二次 17f 回退续接）。"
                         ),
                     },
                 ),

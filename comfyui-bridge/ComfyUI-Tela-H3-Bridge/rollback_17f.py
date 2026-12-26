@@ -170,6 +170,38 @@ def save_full_archive(video: Any, latent: dict[str, Any]) -> tuple[str | None, i
         return None, n
     v, a, low, t, frames = unpacked
 
+    # 1b. Dual-end trimmed middle transition clip (`bridge_trimmed` -> saved separately as `trimmed_<key>.pt`
+    # so the full bridge latent + dual-trim metadata are preserved without polluting rollback gallery / latest shot)
+    trim_meta = latent.get("_h3_bridge_trimmed_meta")
+    if isinstance(trim_meta, dict):
+        th = int(trim_meta.get("trim_head") or 0)
+        tt = int(trim_meta.get("trim_tail") or 0)
+        if th > 0 and tt > 0 and (frames - th - tt) == n and n > 0:
+            trimmed_dst = archive_root() / f"trimmed_{key}.pt"
+            if not trimmed_dst.exists():
+                data = {
+                    "format": "h3_bridge_trimmed_v1",
+                    "video": _to_cpu_fp16(v),
+                    "audio": _to_cpu_fp16(a) if a is not None else None,
+                    "low": _to_cpu_fp16(low) if low is not None else None,
+                    "sampled_frames": int(frames),
+                    "trim_head": th,
+                    "trim_tail": tt,
+                    "count": int(n),
+                    "width": int(w),
+                    "height": int(h),
+                }
+                _write_cache_atomic(trimmed_dst, data)
+                logger.info(
+                    "[H3 Rollback17F] Archived bridge_trimmed clip (%df from %df bridge, -%df/-%df) -> %s",
+                    n,
+                    frames,
+                    th,
+                    tt,
+                    trimmed_dst.name,
+                )
+            return key, n
+
     # 2. Standard single-segment archive format (supports fresh 0f + 5f/22f/39f continuation overlaps)
     if (frames - n) in (0, 5, 22, 39) and n >= 22:
         if not dst.exists():
@@ -229,6 +261,13 @@ def _anchor_tokens_to_frames(anchor_tokens: int) -> int:
 
 def slice_rollback_window(data: dict[str, Any], steps: int, anchor_tokens: int = 7) -> dict[str, Any]:
     """Slice exact `anchor_tokens` (2=5f, 7=22f, 12=39f) continuation guide window at `keep = count - steps * 17`."""
+    if data.get("format") == "h3_bridge_trimmed_v1":
+        raise ValueError(
+            f"Clip is a bridge_trimmed export-only middle transition ({int(data.get('count') or 0)}f from "
+            f"{int(data.get('sampled_frames') or 0)}f bridge; head -{int(data.get('trim_head') or 0)}f / "
+            f"tail -{int(data.get('trim_tail') or 0)}f) and is not 5-token phase-aligned for 17f rollback. "
+            "Use bridge_output='full_spliced' or 'bridge_only' if you plan to continue or bridge it further."
+        )
     if not isinstance(steps, int) or steps < 0:
         raise ValueError("rollback_steps must be an integer >= 0")
     anchor_t = int(anchor_tokens)
@@ -417,6 +456,9 @@ def resolve_archive_for_video(video_path: str | Path) -> Path | None:
         cut_stream_pt = root / f"cut_stream_{skey}.pt"
         if cut_stream_pt.is_file():
             return cut_stream_pt
+        trimmed_pt = root / f"trimmed_{skey}.pt"
+        if trimmed_pt.is_file():
+            return trimmed_pt
     file_cut = root / f"cut_{sha256_file(p)}.pt"
     if file_cut.is_file():
         return file_cut
@@ -449,7 +491,7 @@ def scan_archived_history_items(max_scan: int = 200) -> list[dict[str, Any]]:
     if not root.is_dir():
         return []
 
-    full_keys = {p.stem for p in root.glob("*.pt") if not p.name.startswith("cut_")}
+    full_keys = {p.stem for p in root.glob("*.pt") if not p.name.startswith(("cut_", "trimmed_"))}
     cut_stream_keys = {p.stem[len("cut_stream_"):] for p in root.glob("cut_stream_*.pt")}
     cut_file_keys = {
         p.stem[len("cut_"):] for p in root.glob("cut_*.pt") if not p.name.startswith("cut_stream_")
@@ -825,6 +867,12 @@ def _install_timeline_director_hooks(node_registry: dict[str, Any] | None = None
                                 st["merged_audio"] = _trim_audio_head_tail_dict(st["merged_audio"], anc_f, anc_f)
                             net_f = max(0, br_f - 2 * anc_f)
                             st["written_frames"] = net_f
+                            st["_h3_bridge_trimmed_meta"] = {
+                                "sampled_frames": br_f,
+                                "trim_head": anc_f,
+                                "trim_tail": anc_f,
+                                "count": net_f,
+                            }
                             if isinstance(st.get("finite_plan"), dict):
                                 st["finite_plan"] = dict(st["finite_plan"], target_output_frames=net_f)
                             logger.info(
@@ -913,11 +961,15 @@ def _install_timeline_director_hooks(node_registry: dict[str, Any] | None = None
                 state_in = kwargs.get("state") if "state" in kwargs else (args[0] if len(args) > 0 else None)
                 res = orig_out(*args, **kwargs)
                 segs = state_in.get("_h3_multi_seg_latents") if isinstance(state_in, dict) else None
-                if isinstance(segs, list) and len(segs) >= 2:
+                trim_meta = state_in.get("_h3_bridge_trimmed_meta") if isinstance(state_in, dict) else None
+                if (isinstance(segs, list) and len(segs) >= 2) or isinstance(trim_meta, dict):
                     out_args = _get_node_output_args(res)
                     if out_args and isinstance(out_args[0], dict):
                         patched_lat = dict(out_args[0])
-                        patched_lat["_h3_multi_seg_archive"] = segs
+                        if isinstance(segs, list) and len(segs) >= 2:
+                            patched_lat["_h3_multi_seg_archive"] = segs
+                        if isinstance(trim_meta, dict):
+                            patched_lat["_h3_bridge_trimmed_meta"] = trim_meta
                         if hasattr(res, "args"):
                             return type(res)(patched_lat, *out_args[1:])
                         return (patched_lat, *out_args[1:])
@@ -952,7 +1004,14 @@ class MiniMaxH3Archive17F:
 
     def archive(self, video, latent):
         key, n = save_full_archive(video, latent)
-        if key:
+        trim_meta = latent.get("_h3_bridge_trimmed_meta") if isinstance(latent, dict) else None
+        if key and isinstance(trim_meta, dict):
+            sampled = int(trim_meta.get("sampled_frames") or n)
+            info = (
+                f"Archived bridge_trimmed {n}f ({key[:12]}) | preserved full {sampled}f bridge latent "
+                "(export-only clip; use full_spliced/bridge_only for further 17f rollback)"
+            )
+        elif key:
             max_steps = max(0, (n - 22) // 17)
             info = f"Archived {n}f ({key[:12]}) | max rollback steps: {max_steps} (-{max_steps * 17}f)"
         else:

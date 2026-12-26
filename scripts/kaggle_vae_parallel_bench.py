@@ -34,6 +34,7 @@ import csv
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -52,7 +53,7 @@ UPSTREAM_COMMIT = "3fe81c8"
 
 WORK = Path("/kaggle/working/vae_parallel_bench")
 LOGS = WORK / "logs"
-OUT_MP4_DIR = WORK / "mp4"
+OUT_MP4_DIR = WORK / "mp4" / str(time.time_ns())
 TE_OFFLOAD_DIR = Path("/kaggle/working/_te_tmp")
 CSV_PATH = WORK / "vae_parallel_results.csv"
 JSON_PATH = WORK / "vae_parallel_results.json"
@@ -150,6 +151,28 @@ def parse_st_meta(data: bytes) -> dict:
     return hdr.get("__metadata__", {})
 
 
+def checked_ms(meta, expected):
+    if meta.get("parallel") != expected:
+        raise RuntimeError(f"Expected {expected}, received {meta!r}")
+    ms = float(meta["elapsed_ms"])
+    if not math.isfinite(ms) or ms <= 0:
+        raise RuntimeError(f"Invalid decode time: {ms}")
+    return ms
+
+
+def check_request_log(log_path, start_offset, expected):
+    with log_path.open("rb") as f:
+        f.seek(start_offset)
+        text = f.read().decode("utf-8", errors="replace")
+    lines = [ln.strip() for ln in text.splitlines() if "[tela:vae]" in ln]
+    if expected == "2gpu":
+        if len(lines) != 1 or not re.search(r"parallel=2gpu devs=0,1\b", lines[0]):
+            raise RuntimeError(f"Missing physical dual VAE log for this render: {lines}")
+    elif lines:
+        raise RuntimeError(f"Unexpected parallel VAE log during single-GPU control: {lines}")
+    return lines[-1] if lines else ""
+
+
 def parse_last_vae_log(log_path: Path) -> str:
     if not log_path.exists():
         return ""
@@ -199,7 +222,7 @@ def prepare_repo_and_build() -> str:
             "  apt-get update -qq; "
             "  apt-get install -y -qq g++-13 > /dev/null; "
             "fi; "
-            "pip install -q 'cmake>=3.28' 'huggingface_hub[hf_transfer]'"
+            "pip install -q 'cmake>=3.28' 'huggingface_hub[hf_transfer]' safetensors"
         )
         log("[DEPS] Ensuring g++-13, cmake>=3.28, ninja, ffmpeg, huggingface_hub[hf_transfer]...")
         run_cmd(["bash", "-lc", deps_sh])
@@ -351,6 +374,9 @@ def start_serve(
             if st == 200:
                 info = json.loads(body.decode("utf-8"))
                 if info.get("ready"):
+                    actual = tuple(info.get(k) for k in ("tp_world", "tp_dev0", "tp_dev1", "tp_mode"))
+                    if actual != (2, 0, 1, "host_exchange"):
+                        raise AssertionError(f"Unexpected topology/transport: {actual}")
                     assert info.get("parallel_mode") == parallel_mode, f"Wrong parallel_mode: {info}"
                     assert info.get("has_vae_decode") is True, f"has_vae_decode missing: {info}"
                     return proc, lf, time.time() - t0
@@ -418,7 +444,7 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
             assert tuple(res_u8.shape) == (73, 672, 1184, 3), f"Unexpected shape {res_u8.shape}"
             out["resident_73f"][mode_label] = {
                 "wall_s": round(res_wall, 3),
-                "server_ms": float(res_meta["elapsed_ms"]),
+                "server_ms": checked_ms(res_meta, mode_label),
                 "parallel": res_meta["parallel"],
                 "sha256": hashlib.sha256(res_u8.numpy().tobytes()).hexdigest(),
             }
@@ -436,6 +462,7 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
                 u8_ms_list = []
                 last_u8 = None
                 last_meta: dict = {}
+                repeat_sha = None
                 for _ in range(reps):
                     req = st_save_bytes({"latent": lat}, metadata={"return_dtype": "u8"})
                     st, body = http_req(
@@ -443,8 +470,14 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
                     )
                     assert st == 200, f"{name} u8 HTTP {st}: {body[:300]!r}"
                     last_meta = parse_st_meta(body)
-                    u8_ms_list.append(float(last_meta["elapsed_ms"]))
+                    u8_ms_list.append(checked_ms(last_meta, mode_label))
                     last_u8 = st_load_bytes(body)["frames"]
+                    if last_u8.dtype != torch.uint8:
+                        raise RuntimeError(f"{name}: expected uint8, got {last_u8.dtype}")
+                    current_sha = hashlib.sha256(last_u8.numpy().tobytes()).hexdigest()
+                    if repeat_sha is not None and current_sha != repeat_sha:
+                        raise RuntimeError(f"{name}: U8 output changed across repetitions")
+                    repeat_sha = current_sha
                     assert tuple(last_u8.shape) == (exp_f, shape[3] * 16, shape[4] * 16, 3)
 
                 req_f = st_save_bytes({"latent": lat}, metadata={"return_dtype": "f32"})
@@ -454,6 +487,8 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
                 assert st == 200
                 f32_meta = parse_st_meta(body_f)
                 f32_t = st_load_bytes(body_f)["frames"]
+                if f32_t.dtype != torch.float32:
+                    raise RuntimeError(f"{name}: expected float32, got {f32_t.dtype}")
                 assert tuple(f32_t.shape) == (exp_f, shape[3] * 16, shape[4] * 16, 3)
 
                 u8_sha = hashlib.sha256(last_u8.numpy().tobytes()).hexdigest()
@@ -468,7 +503,7 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
                     "frames": exp_f,
                     "u8_ms_all": u8_ms_list,
                     "u8_ms_med": round(statistics.median(u8_ms_list), 2),
-                    "f32_ms": float(f32_meta["elapsed_ms"]),
+                    "f32_ms": checked_ms(f32_meta, mode_label),
                     "parallel": last_meta["parallel"],
                     "u8_sha256": u8_sha,
                     "f32_sha256": f32_sha,
@@ -486,7 +521,7 @@ def stage1_api_benchmark(ckpt: str, lora_name: str) -> dict:
     return out
 
 
-def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
+def stage2_e2e_benchmark(ckpt: str, lora_name: str, stage1: dict) -> list[dict]:
     log("=== STAGE 2: End-to-End 8-step 73f 1184x672 audio=generate A/B ===")
     rows = []
     mp4_shas: dict[str, dict[str, str]] = {}
@@ -513,11 +548,19 @@ def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
                         "seed": 42,
                         "audio": "generate",
                     }).encode("utf-8")
+                    offset = log_path.stat().st_size
+                    if out_mp4.exists():
+                        raise RuntimeError(f"Output already exists: {out_mp4}. Use a fresh run directory.")
                     t0 = time.time()
                     st, body = http_req(port, "POST", "/render", body=payload, content_type="application/json")
                     wall_s = time.time() - t0
                     assert st == 200, f"POST /render failed HTTP {st}: {body[:512]!r}"
                     rr = json.loads(body.decode("utf-8"))
+                    current_log = check_request_log(log_path, offset, "2gpu" if vval == "1" else "1gpu")
+                    if run_idx == 1 and not rr.get("cache_hit"):
+                        raise RuntimeError(f"Warm render did not hit prompt cache: {rr}")
+                    if any(not (0 < float(rr.get(k, 0)) < math.inf) for k in ("dit_ms", "decode_ms")):
+                        raise RuntimeError(f"Invalid timings: {rr}")
                     sha = hashlib.sha256(out_mp4.read_bytes()).hexdigest()
                     mp4_shas[pmode][f"{vlabel}_r{run_idx}"] = sha
                     rows.append({
@@ -531,7 +574,8 @@ def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
                         "encode_ms": round(float(rr.get("encode_ms", 0.0)), 1),
                         "io_ms": round(float(rr.get("io_ms", 0.0)), 1),
                         "sha256": sha,
-                        "vae_log": "",
+                        "vae_log": current_log.replace("|", " / "),
+                        "prompt_cache_hit": bool(rr.get("cache_hit")),
                     })
                     log(
                         f"  [{pmode}/{vlabel}/r{run_idx}] wall={wall_s:.2f}s dit={rr.get('dit_ms', 0)/1000:.2f}s "
@@ -539,12 +583,7 @@ def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
                     )
             finally:
                 stop_serve(proc, lf)
-            last_vae = parse_last_vae_log(log_path)
-            if last_vae:
-                rows[-1]["vae_log"] = last_vae
-                log(f"  [{pmode}/{vlabel}] {last_vae}")
-            if vval == "1":
-                assert "parallel=2gpu" in last_vae, f"Expected parallel=2gpu log for {pmode}/{vlabel}, got: {last_vae!r}"
+            JSON_PATH.write_text(json.dumps({"stage1_api": stage1, "stage2_e2e": rows, "complete": False}, indent=2), encoding="utf-8")
 
         # Compare r1 (warm prompt_cache=hit on both servers; r0 of the very first server is cold prompt_cache=miss)
         assert mp4_shas[pmode]["vae_1gpu_r1"] == mp4_shas[pmode]["vae_2gpu_r1"], (
@@ -555,6 +594,8 @@ def stage2_e2e_benchmark(ckpt: str, lora_name: str) -> list[dict]:
 
 
 def main() -> None:
+    if not __debug__:
+        raise RuntimeError("Assertions required. Run Python without -O.")
     try:
         prepare_repo_and_build()
         log("=== STAGE 0: CUDA Self-Tests on Physical SM75 T4 ===")
@@ -563,14 +604,15 @@ def main() -> None:
 
         ckpt, lora_name = ensure_models()
         s1 = stage1_api_benchmark(ckpt, lora_name)
-        s2 = stage2_e2e_benchmark(ckpt, lora_name)
+        JSON_PATH.write_text(json.dumps({"stage1_api": s1, "complete": False}, indent=2), encoding="utf-8")
+        s2 = stage2_e2e_benchmark(ckpt, lora_name, s1)
 
         with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(s2[0].keys()))
             w.writeheader()
             w.writerows(s2)
 
-        report = {"stage1_api": s1, "stage2_e2e": s2}
+        report = {"complete": True, "stage1_api": s1, "stage2_e2e": s2}
         JSON_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
         lines = ["# M2.8 Physical 2x T4 Video VAE Parallel Decode Results", ""]
