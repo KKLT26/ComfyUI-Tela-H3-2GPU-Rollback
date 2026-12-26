@@ -11,7 +11,7 @@
 | **Remote VAE 内存与拷贝优化**（`tela_bridge.py`） | 1. 单批次（`batch = 1`）直接返回张量，移除冗余 `torch.cat`（理论减少一次完整 FP32 张量分配：243 帧 768p 约 `3.01 GB`，362 帧 768p 约 `4.48 GB`）。<br>2. 新增 `TelaClient.vae_decode_raw()` + `_load_safetensors_tensor_zerocopy()`，使用预分配 `bytearray`（`readinto`）与 `torch.frombuffer` 减少 HTTP 响应与 Safetensors 解析中的额外复制。<br>3. 严格校验 `Content-Length`、截断响应（抛 `IncompleteRead` 并重置连接，避免 `BufferError`）与 Safetensors 偏移/形状/字节长度一致性。<br>4. 保留原版 `.div_(255.0)`，确保优化前后 U8 与 F32 输出 **100% 逐位一致**（`torch.equal == True`）。 | 数值逐位不变，仅减少额外内存复制与峰值分配 |
 | **`p2p-bench` 跨平台诊断修正**（`p2p_bench.cu`） | 修复 Linux 环境下误将驱动模式打印为 `WDDM/Driver` / `WDDM/Standard` 的显示瑕疵（仅 Windows 显示 `TCC/WDDM`，Linux 显示 `CUDA Driver` / `Linux/Native`），并更新 `≥ 20 GiB` 双卡的 `SP2` 推荐文案。 | 仅诊断文本修正 |
 | **显存钩子与注意力日志增强**（`tela_bridge.py` / `dit.cpp` / `pipeline.cpp`） | 1. `/v1/h3/eval` 响应新增 `attn_mode=dense|spark` 字段并在 ComfyUI 日志打印。<br>2. `_wrapped_free_memory` 触发 `/free` 前打印 `req / real_free / target / for_dynamic` 诊断信息（保留原 `4 GiB` 安全阈值不变）。 | 纯日志增强，零行为变化 |
-| **实验性 Pass 2 跳过 Dense 开关**（默认关闭） | 新增 `TELA_SPARK_PASS2_SKIP_DENSE=1`（**默认关闭**）：仅在显式开启、`spark != off` 且严格匹配 SelfLift Pass 2 特征（与前序 Pass 1 同帧数、空间放大且起始 sigma 衔接 `< 0.95`）时，向 `/v1/h3/eval` 传递 `spark_warmup=0`。普通低降噪重绘不受影响。*注：该实验开关尚未完成双 4090 D 成片主观画质复验，仅作可选实验项。* | **默认关闭**，开启才生效 |
+| **实验性 Pass 2 跳过 Dense 开关**（默认关闭） | 新增 `TELA_SPARK_PASS2_SKIP_DENSE=1`（**默认关闭**）：根据连续采样特征（与前序 Pass 1 同帧数、空间放大、衔接 sigma `< 0.95` 且间隔 `≤ 600 s`）启发式识别 SelfLift 第二阶段并在 `spark != off` 时传递 `spark_warmup=0`。*注：属实验功能，尚未完成双 4090 D 成片主观画质复验。* | **默认关闭**，开启才生效 |
 | **ComfyUI 2-Pass 压测日志解析脚本**（`scripts/bench_comfyui_2pass.py`） | 修正早期测试脚本的日志串轮问题（按最后一次 `got prompt` 边界切片）与新版 `prep/ref/eval/res/attn` 及 `Remote VAE decode OK` 正则，轮询间隔收敛至 `0.25 s`。 | 独立工具脚本 |
 
 ---

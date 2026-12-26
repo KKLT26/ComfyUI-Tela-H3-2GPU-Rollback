@@ -163,14 +163,10 @@ class TelaClient:
                 cl_raw = resp.getheader("Content-Length")
                 if cl_raw is not None:
                     cl_s = cl_raw.strip()
-                    try:
-                        total = int(cl_s)
-                    except ValueError as exc:
+                    if not cl_s.isascii() or not cl_s.isdecimal():
                         self._reset_conn()
-                        raise http.client.HTTPException(f"invalid Content-Length header: {cl_raw!r}") from exc
-                    if total < 0:
-                        self._reset_conn()
-                        raise http.client.HTTPException(f"negative Content-Length header: {total}")
+                        raise http.client.HTTPException(f"invalid Content-Length header: {cl_raw!r}")
+                    total = int(cl_s)
                     buf = bytearray(total)
                     pos = 0
                     mv = memoryview(buf)
