@@ -91,7 +91,7 @@ Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./ex
 
 ### 1. Physical `2× Tesla T4` Progression (`1184×672, 73f, 8 steps, Turbo LoRA 0.75`, `host_exchange 16 MiB`)
 
-| Milestone / Config | Parallel & LoRA Mode | Residency | Warm DiT Median | Warm E2E Median | `/free` Time & Spill | Notes |
+| Milestone / Config | Parallel & LoRA Mode | Residency | DiT | End-to-end | `/free` Time & Spill | Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | `v0.3.0-beta.1` Baseline | TP2 `:branch` (`host_bounce`) | `50/50` | `197.63 s` | `303.89 s` | — | Initial comm baseline |
 | `v0.3.0-beta.1` | TP2 `:branch` (`host_exchange`) | `50/50` | `187.42 s` | `294.04 s` | — | `-41%` comm, `PSNR = ∞` |
@@ -100,10 +100,11 @@ Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./ex
 | `v0.5.0` M2.5/M2.7 | SP2 `:branch` (`tela serve` warm) | `37/50` | `175.55 s` | `211.00 s` | `0.85 s` / `0 MiB` | `-43.2%` comm, bit-exact vs 1-GPU |
 | **`v0.5.0` M2.7** | **TP2 FP32 `:fold` + `.telafold`** | **`50/50`** | **`150.80 s`** | **`186.69 s`** | **`1.34 s` / `0 MiB`** | **`-25.1 s` (`-11.9%`) vs TP2 `:branch`** |
 | **`v0.5.0` M2.7** | **SP2 FP32 `:fold` + `.telafold`** | **`40/50`** | **`147.26 s`** | **`184.19 s`** | **`0.77 s` / `0 MiB`** | **`-26.8 s` (`-12.7%`) vs SP2 `:branch`** |
-| **`v0.5.0` M2.8** | **TP2 FP32 `:fold` + 2-GPU VAE** | **`50/50`** | **`144.49 s`** | **`164.06 s`** | **`0 MiB` spill** | **Decode `29.07s -> 15.11s` (`1.92×`), 4/4 byte-identical MP4 SHA-256** |
-| **`v0.5.0` M2.8** | **SP2 FP32 `:fold` + 2-GPU VAE** | **`40/50`** | **`141.87 s`** | **`162.57 s`** | **`0 MiB` spill** | **Decode `30.28s -> 15.01s` (`2.02×`), `1.87×` vs v0.3.0, byte-identical MP4** |
+| **`v0.5.0` M2.8** | **TP2 FP32 `:fold` + 2-GPU VAE** | — | **`144.49 s`** | **`164.06 s`** | — | **Decode `29.07s -> 15.11s` (`1.92×`), 4/4 byte-identical MP4 SHA-256** |
+| **`v0.5.0` M2.8** | **SP2 FP32 `:fold` + 2-GPU VAE** | — | **`141.87 s`** | **`162.57 s`** | — | **Decode `30.28s -> 15.01s` (`2.02×`), 4/4 matching MP4 hashes within SP2** |
 
-- **M2.8 Standalone `/v1/h3/vae_decode` on Physical `2× T4` (`1184×672`, U8 & F32 100% SHA-256 bit-exact)**: `73f` (×3 median) U8 `31.11 s -> 17.44 s` (**`1.78×`**, `-13.67 s`), F32 `31.14 s -> 16.96 s` (**`1.84×`**, `-14.17 s`); `47f/56f/90f` achieved **`1.58×–1.67×`**; DiT-resident `73f` achieved **`1.33×`** (`38.46 s -> 28.87 s`) with **`9.4 ms`** seam blend (`0.06%`). See [`docs/V050_M28_VAE_PARALLEL.md`](./docs/V050_M28_VAE_PARALLEL.md) for full tables and first-call warmup notes.
+- **M2.8 on two Tesla T4s (Linux, 1184×672, 73 frames, 8 steps, FP32 Fold).** Switching from one to two VAE devices reduced render wall time from 180.69 to 164.06 s with TP2 and from 178.63 to 162.57 s with SP2. Each configuration had one warm run after one initial request. These times exclude startup. Earlier milestones used different settings.
+- **Standalone VAE, DiT parked.** The 73-frame U8 server time fell from 31.11 to 17.44 s (1.78×, median of three). F32 fell from 31.14 to 16.96 s (1.84×, one run). The first 39-frame U8 call after release was slower on two GPUs (21.80 vs 17.46 s). [Full results](./docs/V050_M28_VAE_PARALLEL.md)
 
 ### 2. Single-GPU `RTX 2080 Ti 22 GB` Reference
 

@@ -114,7 +114,7 @@ if ($gpuCount -gt 0) {
 Write-Host ""
 
 if ($gpuCount -eq 1) {
-    Write-Host "[温馨提示] 当前仅检测到 1 张显卡；单卡用 :fold 画质弱于 ComfyUI 原生 BF16，日常生产建议留守原生，双卡再开启本项目。" -ForegroundColor Yellow
+    Write-Host "[温馨提示] 当前仅检测到 1 张显卡；v0.5.0 已默认开启 FP32 精确折叠 + .telafold 缓存，可直接配合 ComfyUI 节点托管启动，无需单独开本窗口。" -ForegroundColor Yellow
     Write-Host ""
 }
 
@@ -297,7 +297,12 @@ if ($cfg.Spark) {
     $argsList += @("--spark", "off")
 }
 
-# Protect <=64 GiB hosts from dual-process RAM paging alongside ComfyUI Qwen3-VL
+# Enable FP32 INT8 Fold by default unless caller explicitly overrides it
+if (-not $env:TELA_H3_INT8_FOLD_FP32) {
+    $env:TELA_H3_INT8_FOLD_FP32 = "1"
+}
+
+# Protect <=72 GiB hosts from dual-process RAM paging alongside ComfyUI Qwen3-VL
 if ($action -eq "1") {
     $envRam = "$env:TELA_RAM_BUDGET".Trim()
     $envSpill = "$env:TELA_SPILL_DIR".Trim().Trim('"')
@@ -315,7 +320,8 @@ if ($action -eq "1") {
                     $driveRoot = [System.IO.Path]::GetPathRoot((Resolve-Path $spillDir).Path)
                     $freeGiB = ([System.IO.DriveInfo]::new($driveRoot)).AvailableFreeSpace / 1GB
                     if ($freeGiB -ge 24) {
-                        $argsList += @("--ram-budget", "4gb", "--spill-dir", $spillDir)
+                        $autoBudget = if ($totalRamGiB -ge 48) { "12gb" } else { "4gb" }
+                        $argsList += @("--ram-budget", $autoBudget, "--spill-dir", $spillDir)
                     }
                 }
             } catch {}

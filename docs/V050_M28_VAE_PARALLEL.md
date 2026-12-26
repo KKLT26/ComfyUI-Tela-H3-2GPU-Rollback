@@ -140,22 +140,22 @@ Executed via [`scripts/kaggle_vae_parallel_bench.py`](../scripts/kaggle_vae_para
 
 ### 6.2 Stage 1: Standalone `POST /v1/h3/vae_decode` (`1-GPU` vs Physical `2-GPU`)
 
-All 5 parked-DiT shapes (`1184×672`, U8 & F32) plus DiT-resident 73f U8 achieved **100% identical U8 & F32 SHA-256** between 1-GPU and physical 2-GPU:
+The recorded output hashes match between one and two VAE devices for all five parked-DiT shapes (U8 and F32) and for the resident 73-frame U8 check. The table reports server-side elapsed time.
 
-| Case | Frames | Chunks (`split`) | `1-GPU` U8 (ms) | `2-GPU` U8 (ms) | U8 Speedup | `1-GPU` F32 (ms) | `2-GPU` F32 (ms) | F32 Speedup | `[tela:vae]` U8 Kernel (`gpu0 \| gpu1 \| seam` ms) | Parity |
+| Case | Frames | Chunks (`split`) | `1-GPU` U8 (ms) | `2-GPU` U8 (ms) | U8 Speedup | `1-GPU` F32 (ms) | `2-GPU` F32 (ms) | F32 Speedup | `[tela:vae]` U8 decoder timer (`gpu0 \| gpu1 \| seam` ms) | Parity |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---|---|
 | `t12_39f_672p` * | 39 | `0 \| 1` | `17,462.9` | `21,801.3` | `0.80×` (`+24.8%`) | `17,056.9` | `21,379.8` | `0.80×` (`+25.3%`) | `10,633.0` (`10,492.4 \| 9,172.6 \| 9.3`) | **bit-exact** |
 | `t14_47f_672p_pad3` | 47 | `0 \| 1..2` | `23,197.1` | `14,704.1` | **`1.58×`** (`-36.6%`) | `24,047.1` | `15,202.5` | **`1.58×`** (`-36.8%`) | `13,346.3` (`8,428.1 \| 13,196.7 \| 9.1`) | **bit-exact** |
 | `t17_56f_672p_odd` | 56 | `0 \| 1..2` | `23,939.3` | `15,052.8` | **`1.59×`** (`-37.1%`) | `23,864.0` | `15,925.7` | **`1.50×`** (`-33.3%`) | `13,665.7` (`7,800.5 \| 13,517.2 \| 9.1`) | **bit-exact** |
-| **`t22_73f_672p_x3`** (×3 med) | **73** | **`0..1 \| 2..3`** | **`31,110.0`** | **`17,435.2`** | **`1.78×`** (`-44.0%`, `-13.67 s`) | **`31,136.6`** | **`16,964.6`** | **`1.84×`** (`-45.5%`, `-14.17 s`) | **`15,049.1–16,480.8`** (`14,863.6 \| 13,872.5 \| 9.3`) | **bit-exact** |
+| **`t22_73f_672p_x3`** (U8 ×3 median) | **73** | **`0..1 \| 2..3`** | **`31,110.0`** | **`17,435.2`** | **`1.78×`** (`-44.0%`, `-13.67 s`) | **`31,136.6`** | **`16,964.6`** | **`1.84×`** (`-45.5%`, `-14.17 s`) | **`15,049.1–16,480.8`** (`14,863.6 \| 13,872.5 \| 9.3`) | **bit-exact** |
 | `t27_90f_672p_odd` | 90 | `0..1 \| 2..4` | `38,959.1` | `23,398.0` | **`1.67×`** (`-39.9%`, `-15.56 s`) | `38,126.1` | `23,919.6` | **`1.59×`** (`-37.3%`, `-14.21 s`) | `22,009.0` (`15,667.5 \| 21,780.2 \| 9.8`) | **bit-exact** |
 | `resident_73f` (cold VAE + DiT) | 73 | `0..1 \| 2..3` | `38,461.3` | `28,867.0` | **`1.33×`** (`-24.9%`, `-9.59 s`) | — | — | — | `17,592.5` (`17,406.5 \| 14,994.4 \| 9.3`) | **bit-exact** |
 
-> \* **Transparency note on `t12_39f_672p`**: `t12` was the very first pair of calls immediately after `POST /free` parked the DiT, so `server_ms` (`21,801.3 ms` U8 / `21,379.8 ms` F32) included ~`9.3–11.2 s` of one-time post-`/free` peer staging/restaging overhead outside the decoder kernel. Inside `ViT3DDecoder`, the actual `[tela:vae]` kernel time on `t12` was **`10,633.0 ms`** (`1.64×` faster than `1-GPU`'s `17,462.9 ms`), and every subsequent shape (`t14`, `t17`, `t22`, `t27`) immediately realized **`1.50×–1.84×`** end-to-end HTTP speedup with only `~1.3–1.4 s` framing/copy overhead.
+> The first 39-frame request after `/free` was slower on two GPUs for both U8 and F32. The dual-GPU decoder logged 10.63 s for U8 within 21.80 s of server time. The difference includes work outside that timer. Its cause and repeatability need a separate test. Only 73-frame parked U8 used three measurements. Other standalone results are single observations.
 
 ### 6.3 Stage 2: End-to-End 8-Step 73f `1184×672` `audio=generate` (`:fold`, `host_exchange 16 MiB`)
 
-Every group ran `r0` (fresh server, `prompt_cache_hit=false`) followed by `r1` (steady-state warm, `prompt_cache_hit=true`). All 4 TP2 renders (`1gpu r0/r1`, `2gpu r0/r1`) produced **100% byte-identical MP4 SHA-256** (`57e89e676dd615bab4c4b3c697f67c1de32cf492d7b6105812e07d76e531b926`), and all 4 SP2 renders produced **100% byte-identical MP4 SHA-256** (`a65738e8a2d840bc441df00db66db4776c81cea2649f2b1aa57e01d271c8e50a`):
+Every group ran `r0` (fresh server, `prompt_cache_hit=false`) followed by `r1` (one warm measurement, `prompt_cache_hit=true`). All 4 TP2 renders (`1gpu r0/r1`, `2gpu r0/r1`) produced **100% byte-identical MP4 SHA-256** (`57e89e676dd615bab4c4b3c697f67c1de32cf492d7b6105812e07d76e531b926`), and all 4 SP2 renders produced **100% byte-identical MP4 SHA-256** (`a65738e8a2d840bc441df00db66db4776c81cea2649f2b1aa57e01d271c8e50a`):
 
 | Mode | VAE | Run | Ready (s) | DiT (s) | Decode (s) | Wall (s) | `[tela:vae]` Kernel (`gpu0 \| gpu1 \| seam` ms) | MP4 SHA-256 (12 hex) |
 |---|---|---:|---:|---:|---:|---:|---|---|
@@ -169,6 +169,6 @@ Every group ran `r0` (fresh server, `prompt_cache_hit=false`) followed by `r1` (
 | **SP2 `:fold`** | **`vae_2gpu`** | **`r1` (warm)** | **`32.10`** | **`141.87`** | **`15.01`** (**`2.02×`**, `-50.4%`, `-15.27 s`) | **`162.57`** (**`-9.0%`**, `-16.06 s`) | **`14,753.5`** (`14,588.3 \| 14,251.0 \| 9.4`) | **`a65738e8a2d8`** |
 
 - **Key Takeaways**:
-  1. **Steady-state decode speedup**: **`1.92×` on TP2** (`29.07 s -> 15.11 s`, `-13.97 s`) and **`2.02×` on SP2** (`30.28 s -> 15.01 s`, `-15.27 s`), with only **`9.4 ms` seam blend (`0.06%`)** and **100% byte-identical MP4 output**.
-  2. **First-call (`r0`) warmup**: On a newly started server, `r0` decode took `22.82 s` (TP2, `1.28×`) / `24.07 s` (SP2, `1.25×`) due to one-time CUDA/cuBLASLt/peer initialization on GPU 1, before settling to `~15.0–15.1 s` (`~1.92×–2.02×`) from `r1` onward.
-  3. **End-to-end milestone result**: Physical `2× Tesla T4` 8-step 73f `1184×672` warm generation dropped to **`164.06 s` (TP2)** / **`162.57 s` (SP2)** — **`-47.73 s` (`-22.5%`) / `-48.43 s` (`-23.0%`)** faster than `v0.5.0` `:branch`, and **`1.85×–1.87×` faster (`-46.0%` to `-46.5%`)** than the `v0.3.0-beta.1` `host_bounce` baseline (`303.89 s`).
+  1. **Observed warm decode speedup**: **`1.92×` on TP2** (`29.07 s -> 15.11 s`, `-13.97 s`) and **`2.02×` on SP2** (`30.28 s -> 15.01 s`, `-15.27 s`), with only **`9.4 ms` seam blend (`0.06%`)** and **100% byte-identical MP4 output**.
+  2. **First request.** Two-GPU decode took 22.82 s for TP2 and 24.07 s for SP2. The following request took 15.11 s and 15.01 s respectively. Initialization costs were not timed separately.
+  3. **Render wall time.** TP2 saved 16.63 s (9.2%) and SP2 saved 16.06 s (9.0%). Decode accounted for 13.97 s and 15.27 s of those changes. DiT also varied by 2.70 s and 1.55 s. Service startup is excluded. The older 303.89 s result used Branch and host_bounce under different conditions.
