@@ -1,4 +1,4 @@
-# ComfyUI-Tela-H3-Bridge (v0.5.0)
+# ComfyUI-Tela-H3-Bridge (v0.5.2)
 
 Standalone MIT ComfyUI plugin providing pure-latent MiniMax H3 DiT execution (`POST /v1/h3/eval`) for 1-GPU / 2-GPU Zero-NCCL `tela serve` (**TP2 + SP2 + Split Mode**), remote **1-GPU / 2-GPU parallel INT8 Video VAE decode** (`POST /v1/h3/vae_decode`), and an **all-in-one pure-latent Continue / 17-Frame Rollback / Bidirectional A→B Shot Bridge** for unmodified [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector).
 
@@ -19,7 +19,7 @@ Standalone MIT ComfyUI plugin providing pure-latent MiniMax H3 DiT execution (`P
 ## Installation
 
 1. Install unmodified [Songssx/ComfyUI-MiniMaxH3-TimelineDirector](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector) into `ComfyUI/custom_nodes/`.
-2. Copy `ComfyUI-Tela-H3-Bridge/` into `ComfyUI/custom_nodes/` and restart ComfyUI.
+2. Copy `ComfyUI-Tela-H3-Bridge/` into `ComfyUI/custom_nodes/` and restart ComfyUI (**Windows dual-GPU users on ComfyUI v0.49+**: add `--cuda-device all` to your ComfyUI startup command unless you already expose multiple GPUs via `CUDA_VISIBLE_DEVICES` or other flags).
 3. For Tela execution, place `tela.exe` (or Linux `tela`) into `ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/` or set `TELA_EXE`.
 4. Load `examples/director_2pass_tela_continue_bridge_workflow.json` (or legacy `examples/director_2pass_tela_rollback17f_workflow.json`).
 

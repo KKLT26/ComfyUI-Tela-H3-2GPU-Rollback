@@ -18,7 +18,7 @@ Zero-NCCL 2-GPU **TP2 (Megatron Tensor Parallelism) + SP2 (Ulysses Sequence Para
 
 ---
 
-## Architecture (v0.5.1)
+## Architecture (v0.5.2)
 
 ```text
 ComfyUI (Stock Songssx/ComfyUI-MiniMaxH3-TimelineDirector)
@@ -43,7 +43,7 @@ tela serve (--tp-devices 0,1 or --sp-devices 0,1, --preload-codecs off, --video-
 
 ---
 
-## v0.5.1 Default Policies & Practical Tips
+## v0.5.2 Default Policies & Practical Tips
 
 ### 1. Hardware-Adaptive Defaults (Out of the Box)
 
@@ -54,11 +54,19 @@ tela serve (--tp-devices 0,1 or --sp-devices 0,1, --preload-codecs off, --video-
 | **Dual GPU 15–16 GiB** (2× T4 / 4060 Ti 16G / 4080 16G) | **TP2 Tensor Parallel** (`50/50` weight residency under tested 2× T4 workload) | **`host_exchange` + Gate fusion** | **`branch`** (BF16 bypass, bit-exact baseline) | ON | **Tela 2-GPU temporal parallel decode** (`max_abs=0`) |
 | **Heterogeneous Pair** (e.g. 4090+3060 / 5090+3090) | **Split Mode** (Main GPU DiT, Aux GPU CLIP+VAE) | — | **`fold` (FP32 + cache)** | ON | Bypassed by default when isolated (keeps DiT hot) |
 
+> **⚠️ Windows Dual-GPU Startup Notice (ComfyUI `v0.49+`)**:
+> On Windows, stock ComfyUI `main.py` sets `CUDA_VISIBLE_DEVICES=0` whenever no explicit device flag or environment variable is passed, hiding GPU 1+. Launch ComfyUI with:
+> ```bat
+> --cuda-device all
+> ```
+> Users who already expose multiple GPUs via `CUDA_VISIBLE_DEVICES=0,1` or other flags do not need to duplicate this option. **If only one GPU is still visible after adding `--cuda-device all`, check whether `CUDA_VISIBLE_DEVICES=0` is set in your launch script or environment variables.** Starting in `v0.5.2`, the bridge also emits a console warning if physical multi-GPU hardware is detected while only GPU 0 is exposed.
+
 > **Operational Notes**:
-> 1. **Dual-GPU Fixed Turbo LoRA Batch Speedup (`lora_mode = fold`)**: Dual-GPU `auto` intentionally defaults to `branch` (zero re-quantization drift, fast cold start, no ~19.5 GiB disk cache). For repeated batch runs on a fixed base + Turbo 8-step LoRA, switch `lora_mode` to **`fold`** for an extra **~12%–13%** E2E speedup (first run builds `.telafold` disk cache; subsequent restarts hit cache in ~25 s). Pre-fused checkpoints (with `LoraLoaderModelOnly` bypassed) run at full speed under `auto`.
-> 2. **Tiered Host `--ram-budget` & Windows WDDM Single-GPU Tip**: When the spill disk has **≥ 24 GiB free**, managed `tela serve` automatically tiers `--ram-budget` by host RAM — `> 72 GiB`: unlimited, `48–72 GiB` (64 GB hosts): **`12gb`** (prevents high-res streaming NVMe thrashing), `< 48 GiB` (32 GB hosts): **`4gb`** (auto-budget is skipped if `< 24 GiB` free), overridable via `TELA_RAM_BUDGET` (`off` / `16gb` / etc.). On a Windows display-driving single GPU running 10 s 2-pass SelfLift, avoid keeping multiple HD preview players open in the browser; if WDDM shared-memory paging occurs, set `TELA_VRAM_BUDGET` (e.g. `20gb` / `20480mb`) to reserve display headroom.
-> 3. **Step Count Pairing**: Use **`12` steps** (`8` low-res + `4` high-res) with TimelineDirector 2-pass SelfLift enabled; switch to **`8` steps** for single-pass Turbo LoRA generation.
-> 4. **v0.5.1 Maintenance Refinements**: Eliminates redundant single-batch `torch.cat` in `TelaH3RemoteVAEProxy` (`~3.01 GB` / `~4.48 GB` FP32 allocation avoided at 243f / 362f 768p) and reduces HTTP/safetensors copies via `readinto` + `torch.frombuffer` while keeping **100% bit-exact U8/F32 parity** (`div_(255.0)`); fixes `p2p-bench` Linux `WDDM` label; adds VRAM hook diagnostics, per-step `attn=dense|spark` logging, and an opt-in experimental `TELA_SPARK_PASS2_SKIP_DENSE=1` flag (default OFF). [Details & 2× 4090 D Report](./docs/V051_4090D_BENCHMARK.md)
+> 1. **v0.5.2 Windows File-Cache Optimization (P0, `TELA_WIN_CACHED_READ=auto`)**: Fixes a Windows-specific `FILE_FLAG_NO_BUFFERING` Direct I/O bypass that forced full physical disk re-reads on every `/free` recovery and single-GPU streamed block. The OS file-cache decision checks real physical available RAM independently of the engine's private `--ram-budget` cap (so 64 GB hosts under managed `--ram-budget 12gb` still hit Windows Standby RAM cache, while low-RAM hosts safely fall back to Direct I/O). On a slow `~145 MB/s` cloud disk, `/free` recovery dropped from `104.35 s` to `4.81 s` (`16.32 GiB -> 0.0 GiB` physical disk read; local NVMe gains depend on disk speed), with 5/5 byte-identical 64-char SHA-256 outputs. Override via `TELA_WIN_CACHED_READ=auto|1|0`. [Full Windows 2× 4090 Report](./docs/V052_WIN_2X4090_BENCHMARK.md)
+> 2. **Dual-GPU Fixed Turbo LoRA Batch Speedup (`lora_mode = fold`)**: Dual-GPU `auto` keeps **`branch`** as default (zero re-quantization drift, fast cold start, no ~19.5 GiB disk cache). For repeated batch runs on a fixed base + Turbo LoRA, switch `lora_mode` to **`fold`** (`128.39 s -> 115.31 s` warm on Windows 2× 4090; initial cold build `~306 s`). Pre-fused checkpoints (with `LoraLoaderModelOnly` bypassed) run at full speed under `auto`.
+> 3. **Tiered Host `--ram-budget` & Windows WDDM Single-GPU Tip**: When the spill disk has **≥ 24 GiB free**, managed `tela serve` automatically tiers `--ram-budget` by host RAM — `> 72 GiB`: unlimited, `48–72 GiB` (64 GB hosts): **`12gb`**, `< 48 GiB` (32 GB hosts): **`4gb`** (skipped if `< 24 GiB` free), overridable via `TELA_RAM_BUDGET`. On a Windows display-driving single GPU running 10 s 2-pass SelfLift, avoid keeping multiple HD previews open in the browser; if WDDM shared-memory paging occurs, set `TELA_VRAM_BUDGET` (e.g. `20gb` / `20480mb`).
+> 4. **Step Count Pairing**: Use **`12` steps** (`8` low-res + `4` high-res) with TimelineDirector 2-pass SelfLift enabled; switch to **`8` steps** for single-pass Turbo LoRA generation.
+> 5. **v0.5.1 Refinements (Included)**: Single-batch Remote VAE proxy copy reduction (`~3.01 / 4.48 GB` FP32 allocation avoided), Linux `p2p-bench` label fix, VRAM hook & per-step `attn=dense|spark` diagnostics, and opt-in experimental `TELA_SPARK_PASS2_SKIP_DENSE=1` (default OFF). [2× 4090 D Linux Report](./docs/V051_4090D_BENCHMARK.md)
 
 ### 2. Unified Pure-Latent Controller (`MiniMaxH3LatentContinueBridge`)
 
@@ -78,8 +86,9 @@ Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./ex
 | **SM75 Spark `16 KiB` SMEM Kernel (M1)** | **None (Bit-Exact)** | Video `PSNR = ∞ dB`, Audio `max_abs = 0` | Identical block selection & INT8 math; override `TELA_SM75_SPARK_MODE=baseline`. |
 | **SM75 INT8 MMA GEMM `v2_auto` (M2)** | **None (Bit-Exact)** | Video `PSNR = ∞ dB`, Audio `max_abs = 0` | Double-buffered pipeline + L2 swizzle; override `TELA_SM75_GEMM_MODE=baseline`. |
 | **SM75 `:branch` LoRA Kernel Opt (M2.4)** | **None (Bit-Exact)** | Video & audio bit-identical | Shared-memory & pipeline optimization; override `TELA_SM75_LORA_OPT=off`. |
-| **SP2 Dual-GPU Sequence Parallel (M2.5 + Symmetric Reblock Cache)** | **None (Bit-Exact vs 1-GPU)** | **100% identical MP4 SHA-256** vs single GPU | Preserves per-head & MLP reduction order identically to 1-GPU. |
-| **Weight Borrowing `/free` & `.telafold` Cache & RAM Tiers (M2.7)** | **None (Bit-Exact)** | **Identical MP4 SHA-256** across cold/warm/`/free` | Pure weight lifecycle & disk cache; override `TELA_FOLD_CACHE=off`. |
+| **Windows P0 File-Cache Fix (`v0.5.2`, `TELA_WIN_CACHED_READ=auto`)** | **None (Byte-Identical)** | **5/5 pairs exact 64-char SHA-256 match** before/after fix | Pure OS file-cache I/O routing; zero math/quant changes; override `TELA_WIN_CACHED_READ=0`. |
+| **SP2 Dual-GPU Sequence Parallel (M2.5 + Symmetric Reblock Cache)** | **Bit-exact under matched residency; cross-backend/streaming outputs differ** | Full 243f Windows 4090 PSNR: Tela 1-GPU Branch vs SP2 Branch `20.64 dB`, Native 1-GPU vs SP2 Branch `15.94 dB` | Cross-backend & residency/operator differences shift trajectories (lowering pixelwise PSNR without implying quality loss); **do not claim lossless parity vs. Native ComfyUI / Fold**. |
+| **Weight Borrowing `/free` & `.telafold` Cache & RAM Tiers (M2.7)** | **None (Identical AV streams & decoded pixels/PCM)** | Cold vs warm Fold **encoded & decoded video/audio SHA-256 100% identical** (only container metadata differs) | Pure weight lifecycle & disk cache; override `TELA_FOLD_CACHE=off`. |
 | **Native 2-GPU Parallel INT8 Video VAE (M2.8)** | **None (vs 1-GPU Tela VAE)** | U8 & F32 **`max_abs = 0`**, byte-identical MP4 | Exact 5-frame temporal blend order; override `TELA_VAE_PARALLEL=0`. |
 | **17f Rollback & Bidirectional A→B Pure-Latent Splice (A/B regions)** | **Preserves Quality** | Inspected A/B intervals in 175f test sample **`PSNR = ∞ dB`** (seam frames evaluated separately) | Directly reuses raw latents; eliminates MP4→RGB→VAE generational loss. |
 | **TP2 Tensor Parallel vs 1-GPU** | **Same quality tier, minor numeric drift** | PSNR `34.35 dB` / SSIM `0.950` vs 1-GPU | Cross-GPU AllReduce BF16 rounding / reduction order variance; use `parallel_mode = sp2` for 1-GPU bit-exactness. |
@@ -90,7 +99,22 @@ Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./ex
 
 ## Benchmarks
 
-### 1. Physical `2× Tesla T4` Progression (`1184×672, 73f, 8 steps, Turbo LoRA 0.75`, `host_exchange 16 MiB`)
+### 1. Physical Windows Native `2× RTX 4090` (WDDM / No P2P / No NVLink) — Full ComfyUI 768p 2-Pass (`v0.5.2`)
+
+Windows Server 2022 64-bit, Driver `610.47` (CUDA UMD `13.3`), PCIe Gen4 ×16, **no CUDA P2P**, ComfyUI `--cuda-device all`, `1344×768` (768p) · `243f (10.125 s)` · 2-Pass (`8+4=12` steps) · Spark ON · Audio ON · Turbo LoRA `0.75` · Seed `20261203`:
+
+| Configuration | Residency | Pass 1 Step | Pass 2 Step | Video VAE (Server / Wall) | Total Wall | vs. Native 1-GPU |
+| :--- | :---: | ---: | ---: | :---: | ---: | :---: |
+| **ComfyUI Native 1-GPU** *(isolated process, OS cache warm)* | — | `3.88 s/it` *(stage avg)* | `14.00 s/it` *(stage avg)* | Native | **`142.21 s`** | Baseline |
+| **Tela 1-GPU Branch** *(v0.5.2 warm server)* | `48→37/50` | `5.81 s/it` *(steady)* | `15.75 s/it` *(steady)* | `9.36 s / 11.31 s` (1gpu) | `173.12 s` | `+21.7%` slower |
+| **Tela 2-GPU SP2 Branch** *(v0.5.2 warm server)* | `50+50` | **`3.05 s/it`** *(steady)* | **`10.37 s/it`** *(steady)* | **`5.61 s / 8.27 s`** (2gpu) | **`128.39 s`** | **`-9.7%` (`-13.82 s`)** |
+| **Tela 2-GPU SP2 Fold** *(v0.5.2 warm server)* | `50+50` | **`2.60 s/it`** *(steady)* | **`9.05 s/it`** *(steady)* | **`5.49 s / 7.60 s`** (2gpu) | **`115.31 s`** | **`-18.9%` (`-26.90 s`)** |
+
+- **Windows No-P2P 12-Step CUDA-Event Comm Profile** (`host_exchange`, GPU 0 stream weighted): TP2 `35.91 s (39.33%)` → **SP2 `15.83 s (22.63%)` (`-55.9%`)**, Pass 2 768p comm only **`19.99%`**; **94%** of SP2's GPU stream speedup over TP2 came from cutting communication.
+- **P0 Windows File-Cache Fix** (isolated TP2 6-step `/free` recovery): Forced Direct I/O `prep = 104.35 s` / physical disk read `16.32 GiB` → `v0.5.2 auto` **`prep = 4.81 s` / physical disk read `0.0 GiB`** *(cloud-disk ~145 MB/s environment; local NVMe gain depends on disk throughput)*.
+- **Methodology & Stability Notes**: Native 1-GPU hit a 24 GB OOM on Run 2, so `142.21 s` was measured in a freshly restarted ComfyUI process with OS file cache warm (Tela runs use a warm server); Native step times are `stage_time / steps` while Tela reports steady-state averages. Three consecutive `v0.5.1` SP2 runs showed no continuous VRAM growth, and `v0.5.2` passed two consecutive SP2 regression runs. [Full Windows 2× 4090 Report](./docs/V052_WIN_2X4090_BENCHMARK.md)
+
+### 2. Physical `2× Tesla T4` Progression (`1184×672, 73f, 8 steps, Turbo LoRA 0.75`, `host_exchange 16 MiB`)
 
 | Milestone / Config | Parallel & LoRA Mode | Residency | DiT | End-to-end | `/free` Time & Spill | Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -107,7 +131,7 @@ Pre-wired in [`examples/director_2pass_tela_continue_bridge_workflow.json`](./ex
 - **M2.8 on two Tesla T4s (Linux, 1184×672, 73 frames, 8 steps, FP32 Fold).** Switching from one to two VAE devices reduced render wall time from 180.69 to 164.06 s with TP2 and from 178.63 to 162.57 s with SP2. Each configuration had one warm run after one initial request. These times exclude startup. Earlier milestones used different settings.
 - **Standalone VAE, DiT parked.** The 73-frame U8 server time fell from 31.11 to 17.44 s (1.78×, median of three). F32 fell from 31.14 to 16.96 s (1.84×, one run). The first 39-frame U8 call after release was slower on two GPUs (21.80 vs 17.46 s). [Full results](./docs/V050_M28_VAE_PARALLEL.md)
 
-### 2. Physical `2× RTX 4090 D` (SM89 / Linux / CUDA P2P) — Full ComfyUI 768p 2-Pass Workflow
+### 3. Physical `2× RTX 4090 D` (SM89 / Linux / CUDA P2P) — Full ComfyUI 768p 2-Pass Workflow
 
 Measured with the official unified workflow (`1344×768` 768p, 2-Pass SelfLift `8+4=12` steps, Spark ON, Audio ON, Turbo 768p LoRA `0.75`, INT8 Video VAE, ComfyUI `v0.50.0` with native `spark-attn` active):
 
@@ -125,7 +149,7 @@ Measured with the official unified workflow (`1344×768` 768p, 2-Pass SelfLift `
 
 > Notes: Measured on Linux with hardware P2P (not directly equivalent to non-P2P Windows WDDM). On 10s, `r0` (`20261202`) and `r1` (`20261203`) differ by seed +1, and no single-GPU `1× 4090 D Tela Fold` control was run, so gains vs. ComfyUI Native combine engine/Fold and 2-GPU SP2 effects. Initial `10s SP2 Fold r0` cold run including startup and `.telafold` build took `257.50 s` (`134.20 s` delta vs `r1`). [Full 4090 D Report](./docs/V051_4090D_BENCHMARK.md)
 
-### 3. Single-GPU `RTX 2080 Ti 22 GB` Reference
+### 4. Single-GPU `RTX 2080 Ti 22 GB` Reference
 
 - **SM75 M1+M2 Ablation (`1184×672, 129f, 8 steps`, Profiler OFF)**: Baseline DiT `173.4 s` / Total `203.6 s` → Combined default **`156.7 s` (`-9.6%`) / `185.3 s` (`-9.0%`)**, video `PSNR = ∞ dB`, audio `max_abs = 0`.
 - **ComfyUI TimelineDirector 10 s `1184×672` 2-Pass SelfLift (`243f`, `8+4` steps, 1 Ref Image + Audio, Turbo LoRA `0.75`)**:
@@ -156,7 +180,7 @@ Measured with the official unified workflow (`1344×768` 768p, 2-Pass SelfLift `
    ```text
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
-4. Restart ComfyUI and load the unified v0.5.0 workflow [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json) (legacy [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json) remains fully supported).
+4. **Restart ComfyUI (add `--cuda-device all` for Windows dual-GPU)**: On Windows, ComfyUI `v0.49+` hides GPU 1+ by default unless started with `--cuda-device all` (skip if you already expose multiple GPUs via `CUDA_VISIBLE_DEVICES` or other launch flags). Load [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json) (legacy [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json) remains fully supported).
 5. For open-source infinite-canvas frontends, see [`integrations/infinite-canvas/README.md`](./integrations/infinite-canvas/README.md).
 
 ---
@@ -174,7 +198,7 @@ Measured with the official unified workflow (`1344×768` 768p, 2-Pass SelfLift `
 ├── tela-patch/
 │   ├── LICENSE-BUSL-1.1
 │   ├── NOTICE.md
-│   └── tela_2gpu_tp_eval.patch          # 68 files on upstream 3fe81c8
+│   └── tela_2gpu_tp_eval.patch          # 69 files on upstream 3fe81c8
 ├── comfyui-bridge/ComfyUI-Tela-H3-Bridge/
 │   ├── __init__.py
 │   ├── tela_bridge.py                   # TP2 / SP2 / Split / Remote VAE Proxy

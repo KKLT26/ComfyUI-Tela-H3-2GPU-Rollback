@@ -1,4 +1,4 @@
-# 安装与参数说明（v0.5.0）
+# 安装与参数说明（v0.5.2）
 
 ## 1. 部署步骤
 
@@ -9,7 +9,7 @@
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
    若暂不放置 `tela.exe`，工作流默认 `backend = auto` 也会零报错自动回退原生 `spark-attn` 链路运行（或手动切到 `backend = native`）。同构双卡自动启用 TP2/SP2，异构双卡自动启用 Split Mode。
-4. 重启 ComfyUI，推荐导入全新三合一工作流 [`examples/director_2pass_tela_continue_bridge_workflow.json`](../examples/director_2pass_tela_continue_bridge_workflow.json)（旧版双节点工作流 [`examples/director_2pass_tela_rollback17f_workflow.json`](../examples/director_2pass_tela_rollback17f_workflow.json) 亦完全兼容）。
+4. **重启 ComfyUI（Windows 双卡重要提示）**：Windows 下 ComfyUI `v0.49+` 默认会把 `CUDA_VISIBLE_DEVICES` 设为 `0`（仅暴露第一张卡），请务必在启动命令中添加 **`--cuda-device all`**（若已通过环境变量或启动参数暴露双卡则无需重复设置；**如果添加启动参数后仍只识别一张显卡，请检查启动脚本中的 `CUDA_VISIBLE_DEVICES` 环境变量**）。重启后推荐导入全新三合一工作流 [`examples/director_2pass_tela_continue_bridge_workflow.json`](../examples/director_2pass_tela_continue_bridge_workflow.json)（旧版双节点工作流 [`examples/director_2pass_tela_rollback17f_workflow.json`](../examples/director_2pass_tela_rollback17f_workflow.json) 亦完全兼容）。
 
 如需独立进程或远程节点方式运行，手动命令示例：
 ```bash
@@ -35,7 +35,7 @@
 | `parallel_mode` | `auto` / `tp2` / `sp2` | 双卡并行算法（可选输入）：`auto`（默认）在两卡显存均 `≥ 20 GiB`（经验阈值，如双 2080 Ti 22G / 3090 / 4090 / 5090）自动启用 **SP2（`--sp-devices 0,1`，理论激活通信量 `-58.3%`、实测模拟微基准 `-58.1%`、双 T4 实测 DiT 通信 `-43.2%`，与单卡逐位一致；实际驻留率仍取决于分辨率/时长/LoRA）**；任一卡 `< 20 GiB`（如双 T4 / 4060 Ti 16G）自动启用 **TP2（`--tp-devices 0,1`，优先保权重驻留）**。亦可用环境变量 `TELA_PARALLEL_MODE` 覆盖。 |
 | `lora_mode` | `auto` / `branch` / `fold` / `fold_legacy` | 默认 `auto`：单卡自动走 **FP32 `fold` + `.telafold` 持久化缓存**；双卡默认走 **`branch`（BF16 旁路，画质逐位基准，无冷启折叠耗时）**。**双卡固定 Turbo LoRA 连续批量出片**时，手动切 **`fold`** 可额外提速 ~12%–13%（首次生成 `.telafold` 缓存后重启 ~25s 秒命中）。`fold_legacy` 仅为旧版 BF16 舍入兼容调试项，不推荐日常使用。 |
 | `spark` | `on` / `auto` / `off` | Spark 稀疏注意力开关，默认 `on`（所有底模启用，单步快 ~1.5×–1.8×，对比 Dense PSNR `40.46 dB`）；追求 100% Dense 零近似可切 `off`。 |
-| `auto_free_vram` | `True` | 推理前自动清 ComfyUI 显存，推理后调用 `POST /free` 释放引擎显存（v0.5.0 权重借用零落盘）。当 spill 目录所在磁盘剩余空间 **`≥ 24 GiB`** 时，按宿主机内存自动分档 `--ram-budget`：`>72 GiB` 不限、`48–72 GiB` 默认 **`12gb`**、`<48 GiB` 默认 **`4gb`**（盘空间 `< 24 GiB` 时跳过自动预算；可用 `TELA_RAM_BUDGET=off|8gb|16gb` 与 `TELA_SPILL_DIR` 覆盖）；Windows 单卡需给桌面留显存防 WDDM 降速时可设 `TELA_VRAM_BUDGET`（如 `20gb` / `20480mb` / `off`）。 |
+| `auto_free_vram` | `True` | 推理前自动清 ComfyUI 显存，推理后调用 `POST /free` 释放引擎显存（v0.5.0 权重借用零落盘）。**v0.5.2 新增 Windows 系统文件缓存自适应策略（`TELA_WIN_CACHED_READ=auto|1|0`）**：内存充足时自动复用 Windows OS 文件缓存加速 `/free` 恢复与流式加载，低内存主机自动回退 Direct I/O。当 spill 目录所在磁盘剩余空间 **`≥ 24 GiB`** 时，按宿主机内存自动分档 `--ram-budget`：`>72 GiB` 不限、`48–72 GiB` 默认 **`12gb`**、`<48 GiB` 默认 **`4gb`**（盘空间 `< 24 GiB` 时跳过自动预算；可用 `TELA_RAM_BUDGET=off|8gb|16gb` 与 `TELA_SPILL_DIR` 覆盖）；Windows 单卡需给桌面留显存防 WDDM 降速时可设 `TELA_VRAM_BUDGET`（如 `20gb` / `20480mb` / `off`）。 |
 
 ### 2.2 `TelaH3RemoteVAEProxy`（远程 / 双卡并行 INT8 Video VAE）
 
@@ -97,7 +97,8 @@
 | :--- | :--- | :--- |
 | `tela.exe not found` | 未在默认目录找到可执行文件 | 将 `tela.exe` 置于插件 `bin/` 目录或配置环境变量 `TELA_EXE`。 |
 | `No full-latent archive found` | 输入视频未经 `MiniMaxH3Archive17F` 归档或已被重新编码 | 选择经归档链路生成的原片或由节点导出的裁剪视频。 |
-| Windows 单卡跑 10s 高分二采第 2 段突然变慢 | 浏览器挂多段高清预览导致亮机卡撞上 WDDM 显存墙，或低 `--ram-budget` 导致流式层反复读盘 | 升级至 v0.5.0（64 GB 内存自动给 `--ram-budget 12gb`）；减少浏览器常驻视频预览标签，必要时设 `TELA_VRAM_BUDGET=20gb` 留出显示余量。 |
+| Windows 双卡只识别到 1 张卡（仅用 GPU 0） | ComfyUI `v0.49+` 在 Windows 默认设置 `CUDA_VISIBLE_DEVICES=0`，或启动脚本里手动写了 `CUDA_VISIBLE_DEVICES=0` | 在 ComfyUI 启动脚本中加入 **`--cuda-device all`**；如果添加后仍只识别一张显卡，请检查启动脚本或系统环境变量中的 `CUDA_VISIBLE_DEVICES`。 |
+| Windows 单卡跑 10s 高分二采第 2 段突然变慢 | 浏览器挂多段高清预览导致亮机卡撞上 WDDM 显存墙，或旧版 Direct I/O 反复读盘 | 升级至 **`v0.5.2`**（默认 `TELA_WIN_CACHED_READ=auto` 自动走系统文件缓存）；减少浏览器常驻视频预览标签，必要时设 `TELA_VRAM_BUDGET=20gb` 留出显示余量。 |
 | A→B 拼接报分辨率不一致 / 桥接时长过短 / 多分段报错 | A 与 B 分辨率不同、`39f` 锚点配了 `<90f` 时长，或导演台分段数 `≥ 2` | 确保 A/B 同分辨率；`22f` 锚点配 `≥ 56f`，`39f` 锚点配 `≥ 90f`；导演台分段数设为 `1`。 |
 | 缺少 `cublasLt64_13.dll` 或 `MSVCP140*.dll` | 预编译 `tela.exe` 依赖 CUDA 13 运行库与 VC++ 2015–2022 Redistributable | `backend = auto` 会自动提示并回退原生 ComfyUI；需启用 Tela 时装 PyTorch `cu130+`、`pip install nvidia-cublas`（CUDA 13）或 CUDA Toolkit 13.x。 |
 | 复用外部 `tela serve` 出现 `TP` 不一致告警 | 手动提前启动的服务占用了 8765 端口 | 关掉外部残留 `tela serve` 进程，或以期望的 `--tp-devices` / `--sp-devices` 重启。 |

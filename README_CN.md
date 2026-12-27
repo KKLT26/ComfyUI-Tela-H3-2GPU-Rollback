@@ -18,7 +18,7 @@
 
 ---
 
-## 系统架构（v0.5.1）
+## 系统架构（v0.5.2）
 
 ```text
 ComfyUI（原版 Songssx/ComfyUI-MiniMaxH3-TimelineDirector）
@@ -43,7 +43,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 
 ---
 
-## v0.5.1 核心特性与默认策略
+## v0.5.2 核心特性与默认策略
 
 ### 1. 硬件自适应默认配置（开箱即用）
 
@@ -54,11 +54,19 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 | **双卡 15–16 GiB**（双 T4 / 4060 Ti 16G / 4080 16G） | **TP2 张量并行**（双 T4 指定测试配置下实现 `50/50` 权重常驻） | **`host_exchange` + Gate 融合** | **`branch`**（BF16 旁路，无损画质基准） | ON | **Tela 双卡时间分块并行解码**（`max_abs=0`） |
 | **异构双卡**（如 4090+3060 / 5090+3090） | **Split Mode**（主卡常驻 DiT，副卡 CLIP+VAE） | — | **`fold`（FP32 + 缓存）** | ON | 隔离模式下默认旁路（保主卡 DiT 热驻留） |
 
+> **⚠️ Windows 双卡启动必读（ComfyUI `v0.49+`）**：
+> Windows 下新版 ComfyUI 在未显式指定显卡参数或环境变量时，`main.py` 默认会设置 `CUDA_VISIBLE_DEVICES=0` 从而屏蔽第二张显卡。请在启动脚本中添加：
+> ```bat
+> --cuda-device all
+> ```
+> 若您已通过 `CUDA_VISIBLE_DEVICES=0,1` 或其他启动参数正常暴露双卡，则无需重复设置；**如果添加启动参数后仍只识别一张显卡，请检查启动脚本或系统环境变量中是否已手动设置 `CUDA_VISIBLE_DEVICES=0`**。`v0.5.2` 起插件若检测到物理多卡但仅暴露 1 张卡，也会在控制台打印明确提醒。
+
 > **关键调优与注意事项**：
-> 1. **双卡固定 Turbo LoRA 批量出片提速（`lora_mode = fold`）**：双卡 `auto` 刻意保守走 `branch`（零重定量化差异、无冷启折叠等待、不占 ~19.5 GiB 缓存盘）；若双卡固定使用同一底模 + Turbo 8 步 LoRA 连续批量出片，手动将 `lora_mode` 改为 **`fold`** 可额外提速 **~12%–13%**（首次会折叠并落盘 `.telafold` 缓存，后续重启 ~25s 秒命中）。若使用**预融合底模**并旁路 `LoraLoaderModelOnly`，`auto` 即为满速。
-> 2. **内存分档 `--ram-budget` 与 Windows WDDM 单卡提示**：托管启动在 spill 目录所在磁盘剩余空间 **≥ 24 GiB** 时按宿主机内存自动分档——`> 72 GiB` 不限、`48–72 GiB`（64 GB 内存）默认 **`12gb`**（防止 10 秒高分流式换入反复读盘）、`< 48 GiB`（32 GB 内存）默认 **`4gb`**（若剩余空间不足 24 GiB 则跳过自动限额），可用 `TELA_RAM_BUDGET`（如 `off` / `16gb`）覆盖。Windows 亮机单卡跑 10 秒高分二采（SelfLift）时，请避免浏览器挂过多高清预览占用显存触发 WDDM 共享内存降速，必要时可设 `TELA_VRAM_BUDGET`（如 `20gb` / `20480mb`）预留显示余量。
-> 3. **步数搭配**：开启导演台二采（`secondPass = true`）推荐 **`12` 步**（8 低分 + 4 高分）；关闭二采单阶段配合 8 步 Turbo LoRA 改 **`8` 步**即可。
-> 4. **v0.5.1 维护优化**：单批次 Remote VAE 解码移除冗余 `torch.cat`（243f/362f 768p 理论减少 `3.01 GB / 4.48 GB` 单次 FP32 张量分配）并优化 HTTP 预分配与零拷贝解析（U8/F32 与 v0.5.0 逐位一致）；修复 `p2p-bench` 在 Linux 下误显 `WDDM`；新增显存钩子诊断日志、每步 `attn=dense/spark` 日志以及默认关闭的实验性开关 `TELA_SPARK_PASS2_SKIP_DENSE=1`（[详见 v0.5.1 说明](./docs/V051_4090D_BENCHMARK.md)）。
+> 1. **v0.5.2 Windows 文件缓存优化（P0，`TELA_WIN_CACHED_READ=auto`）**：修复了旧版 Windows 始终绕过系统文件缓存（`FILE_FLAG_NO_BUFFERING` Direct I/O）导致 `/free` 恢复与单卡流式换入反复读物理盘的瓶颈。文件缓存策略独立参考宿主机真实物理可用内存（与引擎私有内存上限 `--ram-budget` 解耦，64 GB 主机在默认托管 `--ram-budget 12gb` 下同样命中系统缓存，低内存主机自动回退 Direct I/O），物理双 4090 慢速云盘实测 `/free` 恢复 `104.35s → 4.81s`、物理读盘 `16.32 GiB → 0.0 GiB`（本地高速 SSD 收益视磁盘速度而定），5/5 组成片完整 64 位 SHA-256 逐字节一致，支持 `TELA_WIN_CACHED_READ=auto|1|0` 手动切换。[完整 Windows 双 4090 实测报告](./docs/V052_WIN_2X4090_BENCHMARK.md)
+> 2. **双卡固定 Turbo LoRA 批量出片提速（`lora_mode = fold`）**：双卡 `auto` 保持默认 **`branch`**（零重定量化差异、无首轮折叠等待、不占 ~19.5 GiB 缓存盘）；固定同一底模 + Turbo LoRA 连续批量出片时，手动将 `lora_mode` 改为 **`fold`** 可进一步提速（Windows 双 4090 热跑由 `128.39s` 降至 `115.31s`，但首次冷启建缓存约需 `306s`）。使用**预融合底模**并旁路 `LoraLoaderModelOnly` 时，`auto` 即为满速。
+> 3. **内存分档 `--ram-budget` 与 Windows WDDM 单卡提示**：托管启动在 spill 目录所在磁盘剩余空间 **≥ 24 GiB** 时按宿主机内存自动分档——`> 72 GiB` 不限、`48–72 GiB`（64 GB 内存）默认 **`12gb`**、`< 48 GiB`（32 GB 内存）默认 **`4gb`**（盘空间不足 24 GiB 则跳过自动限额），可用 `TELA_RAM_BUDGET`（如 `off` / `16gb`）覆盖。Windows 亮机单卡跑 10 秒高分二采（SelfLift）时，请避免浏览器挂过多高清预览占用显存触发 WDDM 共享内存降速，必要时可设 `TELA_VRAM_BUDGET`（如 `20gb` / `20480mb`）预留显示余量。
+> 4. **步数搭配**：开启导演台二采（`secondPass = true`）推荐 **`12` 步**（8 低分 + 4 高分）；关闭二采单阶段配合 8 步 Turbo LoRA 改 **`8` 步**即可。
+> 5. **v0.5.1 维护优化（已包含）**：单批次 Remote VAE 解码移除冗余 `torch.cat` 并优化 HTTP 预分配与零拷贝解析；修复 `p2p-bench` 在 Linux 下误显 `WDDM`；新增显存钩子诊断日志、每步 `attn=dense/spark` 日志以及默认关闭的实验性开关 `TELA_SPARK_PASS2_SKIP_DENSE=1`（[4090 D 实测报告](./docs/V051_4090D_BENCHMARK.md)）。
 
 ### 2. 三合一纯潜空间控制器（`MiniMaxH3LatentContinueBridge`）
 
@@ -80,8 +88,9 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 | **SM75 Spark `16 KiB` 共享内存内核（M1）** | **❌ 零影响（逐位无损）** | 视频 `PSNR = ∞ dB`，音频 `max_abs = 0` | 保持原版选块与 INT8 数学不变，仅降 SMEM 提占用率；可设 `TELA_SM75_SPARK_MODE=baseline`。 |
 | **SM75 INT8 MMA GEMM `v2_auto`（M2）** | **❌ 零影响（逐位无损）** | 视频 `PSNR = ∞ dB`，音频 `max_abs = 0` | 双缓冲与 L2 Swizzle 优化；可设 `TELA_SM75_GEMM_MODE=baseline`。 |
 | **SM75 `:branch` LoRA 算子优化（M2.4）** | **❌ 零影响（逐位无损）** | 视频/音频逐位一致 | 纯共享内存与访存流水优化；可设 `TELA_SM75_LORA_OPT=off`。 |
-| **SP2 双卡序列并行（M2.5，含对称 Reblock 缓存协调）** | **❌ 零影响（与单卡逐位一致）** | 对比单卡 **MP4 SHA-256 100% 相同** | 不拆单头/MLP 归约顺序，连双卡浮点顺序差都消除。 |
-| **权重借用 `/free` 零落盘 & `.telafold` 缓存 & 内存分档（M2.7）** | **❌ 零影响（逐位无损）** | 冷/热/`/free` 前后 **MP4 SHA-256 相同** | 纯权重生命周期与磁盘缓存；可设 `TELA_FOLD_CACHE=off`。 |
+| **Windows P0 文件缓存修复（v0.5.2，`TELA_WIN_CACHED_READ=auto`）** | **❌ 零影响（逐字节一致）** | 修复前后 5/5 组成片 **完整 64 位 SHA-256 逐字节一致** | 纯磁盘/OS 文件缓存路径优化，不触碰任何计算与量化；可设 `TELA_WIN_CACHED_READ=0` 回退 Direct I/O。 |
+| **SP2 双卡序列并行（M2.5，含对称 Reblock 缓存协调）** | **⚠️ 同引擎同驻留逐位对齐；跨引擎/流式条件存在数值差异** | 同配置对比单卡实测可逐位对齐；Windows 4090 全 243 帧对照：Tela 单卡 Branch vs SP2 Branch `20.64 dB`，原生单卡 vs SP2 Branch `15.94 dB` | 跨推理后端与不同显存驻留/算子实现会带来实际画面轨迹差异（动作偏移会拉低像素级 PSNR，不代表画质劣变），**不宣传 SP2/Fold 与原生 ComfyUI 完全无损一致**。 |
+| **权重借用 `/free` 零落盘 & `.telafold` 缓存 & 内存分档（M2.7）** | **❌ 零影响（音视频流与解码像素一致）** | Fold 冷/热跑编码流与解码像素/PCM **SHA-256 100% 一致**（仅 MP4 容器工作流元数据不同） | 纯权重生命周期与磁盘缓存；可设 `TELA_FOLD_CACHE=off`。 |
 | **原生双卡并行 INT8 Video VAE（M2.8）** | **❌ 零影响（相对单卡 Tela VAE）** | U8 & F32 **`max_abs = 0`**，MP4 逐字节一致 | 保留原版 5 帧时序融合顺序；可设 `TELA_VAE_PARALLEL=0` 或关闭代理节点回原生 PyTorch VAE。 |
 | **17 帧回退 & 双向纯潜空间拼接 A→B（A/B 保留区）** | **✅ 正向保护画质** | 175f 样例选取的 A/B 保留区间 **`PSNR = ∞ dB`**（接缝帧需单独评估） | 直接复用双端原始潜变量，避免 MP4→RGB→VAE 二次编码衰减。 |
 | **TP2 张量并行 vs 单卡** | **⚠️ 同档画质，存在微小数值偏移** | 对比单卡 PSNR `34.35 dB` / SSIM `0.950` | 跨卡 AllReduce 的 BF16 舍入与加法顺序差导致随机轨迹微漂，**非画质下降**；需逐位对齐单卡请选 `parallel_mode = sp2`。 |
@@ -92,7 +101,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 
 ## 引擎与插件组件明细
 
-### 引擎补丁（`tela-patch/`，`68` 个文件，基于上游 `3fe81c8`）
+### 引擎补丁（`tela-patch/`，`69` 个文件，基于上游 `3fe81c8`）
 - **零 NCCL 通信层（`PeerChannel`）**：Windows / Linux 跨平台，自动探测直连 CUDA P2P（256B 探针自检）；无 P2P / PHB 拓扑下 `auto` **默认启用 `host_exchange`（16 MiB 分块双工流水线 + AR#2/MLP Gate 融合）**，同时保留 `host_pipeline` / `host_bounce` 切换（`--tp-transport` / `TELA_TP_TRANSPORT`）。
 - **双模式并行（TP2 + SP2）**：`--tp-devices 0,1`（权重对半切分，双 16 GB 全驻留）与 `--sp-devices 0,1`（Ulysses 序列并行，通信量 `-58.3%`，带对称 Reblock 缓存协调与单卡逐位一致）。
 - **FP32 精确 INT8 Fold & `.telafold` 持久化缓存（M2.6 / M2.7）**：修复原版 INT8 ConvRot `:fold` 的 BF16 累加吞噬 LoRA 缺陷（`TELA_H3_INT8_FOLD_FP32=1`），并在 `/free` 挂起期间直接借用 `.telafold` / 原底模实现 **0 MiB 磁盘重写**。
@@ -110,7 +119,22 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 
 ## 基准测试结果
 
-### 1. 物理 `2× Tesla T4` 端到端演进（`1184×672, 73f, 8 步, Turbo LoRA 0.75`, `host_exchange 16 MiB`）
+### 1. 物理 Windows 原生 `2× RTX 4090`（WDDM / 无 P2P / 无 NVLink）ComfyUI 完整 768p 2-Pass 实测（`v0.5.2`）
+
+Windows Server 2022 64-bit、驱动 `610.47`（CUDA UMD `13.3`）、PCIe Gen4 ×16、**无 CUDA P2P**，ComfyUI `--cuda-device all`，统一工作流 `1344×768` (768p) · `243 帧 (10.125s)` · 2-Pass (`8+4=12` 步) · Spark ON · Audio ON · Turbo LoRA `0.75` · 种子 `20261203`：
+
+| 配置 | 驻留 | Pass 1 单步 | Pass 2 单步 | Video VAE（服务端 / 墙钟） | 整片耗时 | 相对原生单卡 |
+| :--- | :---: | ---: | ---: | :---: | ---: | :---: |
+| **ComfyUI 原生单卡** *(OS 缓存预热，独立进程)* | — | `3.88 s/it` *(阶段均值)* | `14.00 s/it` *(阶段均值)* | 原生 | **`142.21 s`** | 基准 |
+| **Tela 单卡 Branch** *(v0.5.2 服务热跑)* | `48→37/50` | `5.81 s/it` *(稳态)* | `15.75 s/it` *(稳态)* | `9.36 s / 11.31 s` (1gpu) | `173.12 s` | 慢 `21.7%` |
+| **Tela 双卡 SP2 Branch** *(v0.5.2 服务热跑)* | `50+50` | **`3.05 s/it`** *(稳态)* | **`10.37 s/it`** *(稳态)* | **`5.61 s / 8.27 s`** (2gpu) | **`128.39 s`** | **省 `9.7%`（`-13.82 s`）** |
+| **Tela 双卡 SP2 Fold** *(v0.5.2 服务热跑)* | `50+50` | **`2.60 s/it`** *(稳态)* | **`9.05 s/it`** *(稳态)* | **`5.49 s / 7.60 s`** (2gpu) | **`115.31 s`** | **省 `18.9%`（`-26.90 s`）** |
+
+- **Windows 无 P2P 12 步硬件 CUDA 通信剖析**（`host_exchange`, GPU0 单步流耗时加权）：TP2 通信耗时 `35.91 s (39.33%)` → **SP2 降至 `15.83 s (22.63%)`（`-55.9%`）**，高分 Pass 2 通信占比仅 **`19.99%`**；SP2 相对 TP2 节省的 GPU 流时间中约 **94%** 来自通信下降。
+- **P0 Windows 文件缓存修复实证**（受控隔离 TP2 6 步 `/free` 恢复）：强制 Direct I/O 对照组 `prep = 104.35 s` / 物理读盘 `16.32 GiB` → `v0.5.2 auto` **`prep = 4.81 s` / 物理读盘 `0.0 GiB`**（注：该收益受慢速云盘 `~145 MB/s` 影响显著，本地 NVMe 收益视磁盘速度而定）。
+- **统计口径与稳定性说明**：原生单卡在连续第 2 轮出现 24 GB 显存 OOM，故 `142.21 s` 为系统文件缓存预热后的独立进程实测（Tela 组为服务热跑），且原生单步为阶段总时长除以步数、Tela 为剔除首步后的稳态值；`v0.5.1` 基线连续 3 轮 SP2 未观察到显存持续增长，`v0.5.2` 已完成 2 轮 SP2 回归验证。[完整 Windows 双 4090 实测报告](./docs/V052_WIN_2X4090_BENCHMARK.md)
+
+### 2. 物理 `2× Tesla T4` 端到端演进（`1184×672, 73f, 8 步, Turbo LoRA 0.75`, `host_exchange 16 MiB`）
 
 | 里程碑 / 配置 | 并行与 LoRA 模式 | 权重驻留 | DiT 耗时 | 整片端到端 | `/free` 耗时 & 落盘 | 备注 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -127,7 +151,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 - **M2.8 物理双 T4 实测（Linux，1184×672，73 帧，8 步，FP32 Fold）。** 从单卡 VAE 切到双卡 VAE，TP2 整片耗时从 180.69 秒降至 164.06 秒，SP2 从 178.63 秒降至 162.57 秒。各配置均取首次请求后的一次热跑，耗时不含服务启动。历史版本的运行配置存在差异。
 - **独立 VAE 接口（已释放 DiT）。** 73 帧 U8 服务端耗时从 31.11 秒降至 17.44 秒（1.78×，三次中位数），F32 从 31.14 秒降至 16.96 秒（1.84×，单次）。释放后首个 39 帧 U8 请求双卡较慢（21.80 秒，单卡 17.46 秒）。[完整报告](./docs/V050_M28_VAE_PARALLEL.md)
 
-### 2. 物理 `2× RTX 4090 D`（SM89 / Linux / P2P）ComfyUI 完整 768p 2-Pass 工作流实测
+### 3. 物理 `2× RTX 4090 D`（SM89 / Linux / P2P）ComfyUI 完整 768p 2-Pass 工作流实测
 
 使用官方统一工作流（`1344×768` 768p、2-Pass SelfLift `8+4=12` 步、Spark ON、Audio ON、Turbo 768p LoRA `0.75`、INT8 Video VAE，ComfyUI `v0.50.0` 原生已开启真实 `spark-attn`）：
 
@@ -145,7 +169,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
 
 > 注：以上均在 Linux + CUDA P2P 环境测得（不等同于无 P2P 的 Windows WDDM）；10s 组 `r0` 与 `r1` 种子相差 1，且本轮未加测单卡 `1× 4090 D Tela Fold`，因此较原生单卡的收益含引擎差异与双卡并行共同作用；`10s SP2 Fold` 首次冷启含建 `.telafold` 缓存整片 `257.50 s`（差值 `134.20 s`）。[完整 4090 D 实测与口径说明](./docs/V051_4090D_BENCHMARK.md)
 
-### 3. 单卡 `RTX 2080 Ti 22 GB` 实测参考
+### 4. 单卡 `RTX 2080 Ti 22 GB` 实测参考
 
 - **SM75 M1+M2 消融（`1184×672, 129f, 8 步`, Profiler OFF）**：原版 DiT `173.4 s` / 总 `203.6 s` → 默认组合 **`156.7 s`（`-9.6%`）/ `185.3 s`（`-9.0%`）**，视频 PSNR `∞ dB`，音频 `max_abs = 0`。
 - **ComfyUI 导演台 10 秒 `1184×672` 二采（`243f`, `8+4` 步, 1 参考图 + 音频, Turbo LoRA `0.75`）**：
@@ -178,7 +202,7 @@ tela serve (--tp-devices 0,1 或 --sp-devices 0,1, --preload-codecs off, --video
    ```text
    ComfyUI/custom_nodes/ComfyUI-Tela-H3-Bridge/bin/tela.exe
    ```
-4. 重启 ComfyUI，推荐导入全新合一工作流 [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json)（原版双节点工作流 [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json) 亦保留兼容）。
+4. **重启 ComfyUI（Windows 双卡必加 `--cuda-device all`）**：Windows 下 ComfyUI `v0.49+` 默认仅暴露 GPU 0，请使用 `--cuda-device all` 启动（若已通过环境变量或启动参数暴露双卡则无需重复设置）；推荐导入全新合一工作流 [`examples/director_2pass_tela_continue_bridge_workflow.json`](./examples/director_2pass_tela_continue_bridge_workflow.json)（原版双节点工作流 [`examples/director_2pass_tela_rollback17f_workflow.json`](./examples/director_2pass_tela_rollback17f_workflow.json) 亦保留兼容）。
 5. 如需接入开源无限画布，见 [`integrations/infinite-canvas/README_CN.md`](./integrations/infinite-canvas/README_CN.md)。
 
 ---

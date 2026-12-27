@@ -1149,6 +1149,39 @@ def _select_split_plan(log: bool = True) -> tuple[int, int] | None:
     return (dit_item[0], aux_item[0])
 
 
+_WIN_HIDDEN_GPU_WARNED = False
+
+
+def _warn_windows_hidden_gpus_once(visible_count: int) -> None:
+    """Warn once on Windows when ComfyUI v0.49+ hides GPU 1+ via CUDA_VISIBLE_DEVICES=0."""
+    global _WIN_HIDDEN_GPU_WARNED
+    if _WIN_HIDDEN_GPU_WARNED or os.name != "nt" or visible_count != 1:
+        return
+    cvd = (os.environ.get("CUDA_VISIBLE_DEVICES") or "").strip()
+    if cvd not in ("0", "0,"):
+        return
+    _WIN_HIDDEN_GPU_WARNED = True
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-L"],
+            text=True,
+            timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        phys_cnt = sum(1 for ln in out.splitlines() if ln.strip().startswith("GPU "))
+    except Exception:
+        return
+    if phys_cnt >= 2:
+        logger.warning(
+            "[TelaBridge] Detected %d physical NVIDIA GPUs via nvidia-smi, but ComfyUI exposed only GPU 0 "
+            "(CUDA_VISIBLE_DEVICES=%s). On Windows ComfyUI v0.49+, start ComfyUI with `--cuda-device all` "
+            "to enable 2-GPU TP2/SP2/Split acceleration (skip if you already expose multiple GPUs via "
+            "CUDA_VISIBLE_DEVICES or other launch flags).",
+            phys_cnt,
+            cvd,
+        )
+
+
 def _resolve_tp_topology_detail(tp_devices: str, log: bool = True) -> tuple[str, int, tuple[int, int] | None]:
     """Resolve `(resolved_tp, expected_tp_world, split_plan)` without allocating a CUDA context on GPU 1.
 
@@ -1165,6 +1198,8 @@ def _resolve_tp_topology_detail(tp_devices: str, log: bool = True) -> tuple[str,
             gpu_count = int(torch.cuda.device_count())
         except Exception:
             gpu_count = 0
+    if log and gpu_count == 1:
+        _warn_windows_hidden_gpus_once(gpu_count)
 
     def _inspect_pair(d0: int, d1: int) -> tuple[list[str], str]:
         reasons: list[str] = []
